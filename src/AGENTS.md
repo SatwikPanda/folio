@@ -15,7 +15,8 @@
 
 ## Root Files in `src/`
 
-- **`main.rs`**: Crate entrypoint. Declares top-level modules (`app`, `components`, `latex`, `models`, `render`, `services`, `ui`, `views`), registers `PrismAssets`, loads embedded DM Sans fonts, binds global/editor/input keymaps (`bind_app_keys`, `bind_text_input_keys`, `bind_code_editor_keys`), and opens the 1440×900 transparent-titlebar GPUI window.
+- **`main.rs`**: Crate entrypoint. Declares top-level modules (`app`, `components`, `hot_reload`, `latex`, `models`, `render`, `services`, `ui`, `views`), registers `PrismAssets`, loads embedded DM Sans fonts, binds global/editor/input keymaps (`bind_app_keys`, `bind_text_input_keys`, `bind_code_editor_keys`), calls `hot_reload::init(cx)`, and opens the 1440×900 transparent-titlebar GPUI window.
+- **`hot_reload.rs`**: True in-process hot-reload bridge (`#[cfg(feature = "hot-reload")]` via `subsecond` + `dioxus-devtools`, plus live `assets/` watcher triggering `cx.refresh_windows()`; zero-cost no-op in normal/release builds).
 - **`app.rs`**: Central application state (`PrismApp`, `WorkspaceState`, `AppScreen`, `ActiveMenu`, `ActiveModal`, `SplitterKind`, `PdfSelectionDrag`, `PreviewInlineEdit`, `PendingAiDiff`) and controller logic:
   - Screen switching (`Dashboard` <-> `Workspace`), project CRUD, tab/file switching, and splitter dragging (`MIN_SIDEBAR_WIDTH`, `MIN_EDITOR_WIDTH`, `MIN_RIGHT_PANE_WIDTH`).
   - Debounced compilation, off-thread PDF rasterization (`PreviewRenderCache`), and progressive blur cache (`PreviewBlurCache`).
@@ -23,7 +24,7 @@
   - Keyboard shortcuts via `bind_app_keys`.
 - **`models.rs`**: Shared domain types serialized across storage, AI, and UI:
   - Enums: `TexEngine`, `ViewMode`, `SortField`, `SidebarTab`, `ToolsTab`, `CommentFilter`, `ZoomLevel`, `PageSize`, `PreviewLayout`, `OpenTab`, `ChatRole`, `DiagnosticSeverity`, `AiProvider`.
-  - Structs: `ProjectSummary`, `ProjectMeta`, `ProjectData`, `VersionSnapshot`, `CommentItem`, `DiagnosticItem`, `DocumentStats`, `OutlineEntry`, `ChatMessage`, `ChatThread`, `AppSettings`.
+  - Structs: `ProjectSummary`, `ProjectMeta`, `ProjectData` (includes `folders: Vec<String>`), `VersionSnapshot`, `CommentItem`, `DiagnosticItem`, `DocumentStats`, `OutlineEntry`, `ChatMessage`, `ChatThread`, `AppSettings`.
   - Helpers: `format_relative_time`, `format_relative_long`, `is_image_file`.
 
 ## Dependency Flow

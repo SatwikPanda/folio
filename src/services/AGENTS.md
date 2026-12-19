@@ -5,7 +5,7 @@ Handles all external I/O: local project storage, Windows DPAPI encrypted secret 
 ## Files
 
 - **`mod.rs`**: Exports `ai`, `secure_store`, `storage`.
-- **`storage.rs`**: Local disk manager (`LocalStorage`) storing projects, `.tex`/image assets, version snapshots, and `AppSettings` JSON under the user's local app data directory. Also holds `EXAMPLE_MAIN_TEX`, `BLANK_MAIN_TEX`, and `generate_diagram_jpeg`.
+- **`storage.rs`**: Local disk manager (`LocalStorage`) storing projects, nested `.tex`/image assets & folders, version snapshots, and `AppSettings` JSON under the user's local app data directory. Provides `normalize_rel_path`, `validate_single_segment`, `create_folder`, `move_file`, `move_folder`, `rename_item`, `delete_folder`, and `import_external_paths_into_project`. Also holds `EXAMPLE_MAIN_TEX`, `BLANK_MAIN_TEX`, and `generate_diagram_jpeg`.
 - **`secure_store.rs`**: Encrypted API key vault (`SecureStore`, `SecretVault`) backed by Windows DPAPI (`CryptProtectData` / `CryptUnprotectData` via `protect_bytes` / `unprotect_bytes`). Keeps each `AiProvider`'s API key encrypted independently on disk.
 - **`ai.rs`**: Multi-provider AI client over a persistent thread-safe WinHTTP HTTP/2 session supporting **Gemini**, **OpenAI**, **Anthropic**, and **Ollama**:
   - Request/response builders & parsers: `build_gemini_request_body` / `_ex` (omits `thinkingLevel: "low"` on Gemini 4 and Fast mode Gemini 3 to prevent v1beta stalls; supports `fast_mode` and `selection_context`), `build_openai_request_body` / `_ex` (`reasoning_effort` scaled by `fast_mode` + JSON mode), `build_anthropic_request_body`, `parse_*_response`.

@@ -1230,6 +1230,39 @@ pub fn capture_blurred_window_backdrop(sigma: f32, darken_alpha: f32) -> Option<
             fn GetActiveWindow() -> Hwnd;
             fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
             fn PrintWindow(hwnd: Hwnd, hdc_blt: Hdc, n_flags: u32) -> i32;
+            fn EnumThreadWindows(
+                dw_thread_id: u32,
+                lpfn: unsafe extern "system" fn(Hwnd, isize) -> i32,
+                l_param: isize,
+            ) -> i32;
+            fn IsWindowVisible(hwnd: Hwnd) -> i32;
+        }
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentThreadId() -> u32;
+        }
+
+        unsafe extern "system" fn find_visible_thread_hwnd(hwnd: Hwnd, l_param: isize) -> i32 {
+            unsafe {
+                if IsWindowVisible(hwnd) != 0 {
+                    let mut rc = Rect {
+                        left: 0,
+                        top: 0,
+                        right: 0,
+                        bottom: 0,
+                    };
+                    if GetClientRect(hwnd, &mut rc) != 0
+                        && (rc.right - rc.left) >= 16
+                        && (rc.bottom - rc.top) >= 16
+                    {
+                        let out = l_param as *mut Hwnd;
+                        *out = hwnd;
+                        return 0;
+                    }
+                }
+                1
+            }
         }
 
         #[link(name = "gdi32")]
@@ -1250,7 +1283,16 @@ pub fn capture_blurred_window_backdrop(sigma: f32, darken_alpha: f32) -> Option<
         }
 
         unsafe {
-            let hwnd = GetActiveWindow();
+            let mut hwnd = GetActiveWindow();
+            if hwnd.is_null() {
+                let mut found: Hwnd = null_mut();
+                EnumThreadWindows(
+                    GetCurrentThreadId(),
+                    find_visible_thread_hwnd,
+                    (&mut found as *mut Hwnd) as isize,
+                );
+                hwnd = found;
+            }
             if hwnd.is_null() {
                 return None;
             }

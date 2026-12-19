@@ -13,7 +13,7 @@ All binary/vector assets bundled into `prism-local.exe` at compile time.
   - `DMSans-Italic-VariableFont_opsz,wght.ttf`
   - Embedded in `src/ui/assets.rs` and registered on startup in `src/main.rs`.
 - **`icons/`**:
-  - Monochrome UI SVGs (`arrow_up.svg`, `chat_agent.svg`, `check.svg`, `chevron_*.svg`, `close.svg`, `copy.svg`, `download.svg`, `error.svg`, `external_link.svg`, `eye*.svg`, `file_*.svg`, `folder.svg`, `fullscreen_*.svg`, `grid_view.svg`, `info.svg`, `list_view.svg`, `lock.svg`, `minus.svg`, `more_horizontal.svg`, `page_layout.svg`, `pencil.svg`, `plus*.svg`, `prism_logo.svg`, `refresh.svg`, `rotate_*.svg`, `search.svg`, `settings.svg`, `sidebar_toggle.svg`, `sort.svg`, `sparkles.svg`, `tools_grid.svg`, `trash.svg`, `warning.svg`, `waveform.svg`, `window_*.svg`, `zoom_fit.svg`).
+  - Monochrome UI SVGs (`arrow_up.svg`, `chat_agent.svg`, `check.svg`, `chevron_*.svg`, `close.svg`, `copy.svg`, `download.svg`, `drop_files.svg`, `error.svg`, `external_link.svg`, `eye*.svg`, `file_*.svg`, `folder.svg`, `folder_plus.svg`, `fullscreen_*.svg`, `grid_view.svg`, `info.svg`, `list_view.svg`, `lock.svg`, `minus.svg`, `more_horizontal.svg`, `page_layout.svg`, `pencil.svg`, `plus*.svg`, `prism_logo.svg`, `refresh.svg`, `rotate_*.svg`, `search.svg`, `settings.svg`, `sidebar_toggle.svg`, `sort.svg`, `sparkles.svg`, `tools_grid.svg`, `trash.svg`, `warning.svg`, `waveform.svg`, `window_*.svg`, `zoom_fit.svg`).
   - AI provider icons: monochrome SVGs (`provider_*.svg`) and color PNG badges (`provider_*_color.png` for Gemini, OpenAI, Anthropic, Ollama).
 
 ## Adding or Replacing Assets

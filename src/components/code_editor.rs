@@ -2443,6 +2443,12 @@ impl Element for CodeEditorElement {
 
 impl Render for LatexCodeEditor {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::hot_reload::call(|| self.render_inner(window, cx))
+    }
+}
+
+impl LatexCodeEditor {
+    fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let max_y = self.max_scroll_y();
         self.scroll_y = self.scroll_y.clamp(0.0, max_y);
         self.target_scroll_y = self.target_scroll_y.clamp(0.0, max_y);
@@ -2626,6 +2632,7 @@ impl Render for LatexCodeEditor {
                             .child("Reject"),
                     )
             }))
+            .into_any_element()
     }
 }
 

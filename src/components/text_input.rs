@@ -768,7 +768,13 @@ impl Element for SingleLineTextElement {
 }
 
 impl Render for TextInput {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::hot_reload::call(|| self.render_inner(window, cx))
+    }
+}
+
+impl TextInput {
+    fn render_inner(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
         let lh = (self.font_size * 1.4).round();
         div()
             .key_context("PrismTextInput")
@@ -797,6 +803,7 @@ impl Render for TextInput {
             .text_size(px(self.font_size))
             .line_height(px(lh))
             .child(SingleLineTextElement { input: cx.entity() })
+            .into_any_element()
     }
 }
 

@@ -219,6 +219,7 @@ pub fn popover_shadow() -> Vec<BoxShadow> {
     ]
 }
 
+#[allow(dead_code)]
 pub fn active_tab_shadow() -> Vec<BoxShadow> {
     vec![BoxShadow {
         color: rgba(0xffffff2e).into(),

@@ -3,7 +3,7 @@ use gpui::{
     prelude::*, px,
 };
 
-use crate::app::{AppScreen, PrismApp};
+use crate::app::{AppScreen, PrismApp, SettingsFolderField};
 use crate::models::{AiProvider, PageSize, PreviewLayout, TexEngine, is_image_file};
 use crate::services::ai::parse_http_url;
 use crate::ui::anim;
@@ -662,15 +662,6 @@ pub fn render_settings_modal(
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .px(px(10.0))
-                                        .pb(px(4.0))
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(color(TEXT_TERTIARY))
-                                        .child("GLOBAL SETTINGS"),
-                                )
                                 .children(visible_tabs.into_iter().enumerate().map(|(idx, tab)| {
                                     let active = !is_searching && app.settings_tab == tab;
                                     div()
@@ -964,21 +955,6 @@ pub fn render_settings_modal(
                                 .flex_col()
                                 .items_start()
                                 .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .h(px(22.0))
-                                        .px(px(9.0))
-                                        .rounded(radius_pill())
-                                        .bg(color(SEGMENT_TRACK_BG))
-                                        .border_1()
-                                        .border_color(color(CARD_BORDER))
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color(TEXT_SECONDARY))
-                                        .child(scope_label),
-                                )
                                 .child(
                                     div()
                                         .flex()
@@ -2420,20 +2396,55 @@ fn render_export_locations_section(
                     div()
                         .w_full()
                         .min_w_0()
-                        .h(px(36.0))
-                        .px(px(12.0))
-                        .rounded(px(9.0))
-                        .bg(color(INPUT_BG))
-                        .border_1()
-                        .border_color(color(INPUT_BORDER))
-                        .overflow_hidden()
                         .flex()
+                        .flex_row()
                         .items_center()
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            window.focus(&export_focus);
-                        })
-                        .child(app.settings_export_dir_input.clone()),
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(36.0))
+                                .px(px(12.0))
+                                .rounded(px(9.0))
+                                .bg(color(INPUT_BG))
+                                .border_1()
+                                .border_color(color(INPUT_BORDER))
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.focus(&export_focus);
+                                })
+                                .child(app.settings_export_dir_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("settings-browse-export-dir")
+                                .flex_shrink_0()
+                                .size(px(36.0))
+                                .rounded(px(9.0))
+                                .bg(color(SEGMENT_TRACK_BG))
+                                .border_1()
+                                .border_color(color(INPUT_BORDER))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(NAV_HOVER_BG)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.browse_settings_folder(
+                                            SettingsFolderField::ExportDir,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(icon("folder", 15.0, color(TEXT_SECONDARY))),
+                        ),
                 ),
         );
     }
@@ -2464,20 +2475,55 @@ fn render_export_locations_section(
                     div()
                         .w_full()
                         .min_w_0()
-                        .h(px(36.0))
-                        .px(px(12.0))
-                        .rounded(px(9.0))
-                        .bg(color(INPUT_BG))
-                        .border_1()
-                        .border_color(color(INPUT_BORDER))
-                        .overflow_hidden()
                         .flex()
+                        .flex_row()
                         .items_center()
-                        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                            cx.stop_propagation();
-                            window.focus(&pdf_focus);
-                        })
-                        .child(app.settings_pdf_dir_input.clone()),
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .h(px(36.0))
+                                .px(px(12.0))
+                                .rounded(px(9.0))
+                                .bg(color(INPUT_BG))
+                                .border_1()
+                                .border_color(color(INPUT_BORDER))
+                                .overflow_hidden()
+                                .flex()
+                                .items_center()
+                                .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                                    cx.stop_propagation();
+                                    window.focus(&pdf_focus);
+                                })
+                                .child(app.settings_pdf_dir_input.clone()),
+                        )
+                        .child(
+                            div()
+                                .id("settings-browse-pdf-dir")
+                                .flex_shrink_0()
+                                .size(px(36.0))
+                                .rounded(px(9.0))
+                                .bg(color(SEGMENT_TRACK_BG))
+                                .border_1()
+                                .border_color(color(INPUT_BORDER))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(NAV_HOVER_BG)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.browse_settings_folder(
+                                            SettingsFolderField::PdfDir,
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(icon("folder", 15.0, color(TEXT_SECONDARY))),
+                        ),
                 ),
         );
     }

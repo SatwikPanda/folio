@@ -1,5 +1,6 @@
 mod app;
 mod components;
+mod hot_reload;
 mod latex;
 mod models;
 mod render;
@@ -30,6 +31,7 @@ fn main() {
             bind_app_keys(cx);
             bind_text_input_keys(cx);
             bind_code_editor_keys(cx);
+            hot_reload::init(cx);
 
             let bounds = Bounds::centered(None, size(px(1440.0), px(900.0)), cx);
             cx.open_window(

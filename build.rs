@@ -57,6 +57,11 @@ fn main() {
         return;
     }
 
+    // dx serve --hot-patch embeds its own Windows resource.lib; skip duplicate icon linking.
+    if env::var_os("CARGO_FEATURE_HOT_RELOAD").is_some() {
+        return;
+    }
+
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let ico_path = manifest_dir.join("assets").join("prism_logo.ico");
     if !ico_path.is_file() {

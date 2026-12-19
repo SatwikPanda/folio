@@ -89,6 +89,8 @@ impl PrismAssets {
             "icons/chat_agent.svg" => Some(include_icon!("chat_agent")),
             "icons/sort.svg" => Some(include_icon!("sort")),
             "icons/folder.svg" => Some(include_icon!("folder")),
+            "icons/folder_plus.svg" => Some(include_icon!("folder_plus")),
+            "icons/drop_files.svg" => Some(include_icon!("drop_files")),
             "icons/external_link.svg" => Some(include_icon!("external_link")),
             "icons/window_minimize.svg" => Some(include_icon!("window_minimize")),
             "icons/window_maximize.svg" => Some(include_icon!("window_maximize")),
@@ -115,6 +117,15 @@ impl PrismAssets {
 
 impl AssetSource for PrismAssets {
     fn load(&self, path: &str) -> Result<Option<Cow<'static, [u8]>>> {
+        #[cfg(feature = "hot-reload")]
+        {
+            let disk_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("assets")
+                .join(path);
+            if let Ok(bytes) = std::fs::read(disk_path) {
+                return Ok(Some(Cow::Owned(bytes)));
+            }
+        }
         Ok(Self::get_bytes(path).map(Cow::Borrowed))
     }
 
@@ -155,6 +166,8 @@ impl AssetSource for PrismAssets {
                 "chat_agent.svg".into(),
                 "sort.svg".into(),
                 "folder.svg".into(),
+                "folder_plus.svg".into(),
+                "drop_files.svg".into(),
                 "external_link.svg".into(),
                 "window_minimize.svg".into(),
                 "window_maximize.svg".into(),

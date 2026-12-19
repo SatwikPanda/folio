@@ -1,5 +1,5 @@
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::Range;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -101,6 +101,66 @@ pub fn bind_app_keys(cx: &mut App) {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SidebarDragItem {
+    File(String),
+    Folder(String),
+}
+
+pub struct SidebarDragGhost {
+    pub label: String,
+    pub is_folder: bool,
+}
+
+impl Render for SidebarDragGhost {
+    fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(10.0))
+            .py(px(6.0))
+            .rounded(px(8.0))
+            .bg(color(BG_PANEL))
+            .border_1()
+            .border_color(color(BORDER_INPUT))
+            .shadow(menu_shadow())
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(6.0))
+            .child(crate::ui::assets::icon(
+                if self.is_folder { "folder" } else { "file_tex" },
+                13.0,
+                color(TEXT_PRIMARY),
+            ))
+            .child(
+                div()
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(TEXT_PRIMARY))
+                    .child(self.label.clone()),
+            )
+    }
+}
+
+pub fn remap_path_prefix(
+    path: &str,
+    old_prefix: &str,
+    new_prefix: &str,
+    is_folder: bool,
+) -> Option<String> {
+    if !is_folder {
+        if path == old_prefix {
+            return Some(new_prefix.to_string());
+        }
+        return None;
+    }
+    if path == old_prefix {
+        return Some(new_prefix.to_string());
+    }
+    let with_slash = format!("{old_prefix}/");
+    path.strip_prefix(&with_slash)
+        .map(|rest| format!("{new_prefix}/{rest}"))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveMenu {
     DashboardNew,
     DashboardImport,
@@ -108,14 +168,23 @@ pub enum ActiveMenu {
     ProjectMenu,
     PageStyleOptions,
     PreviewMoreOptions,
+    SidebarFileMenu(String),
+    SidebarFolderMenu(String),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ActiveModal {
     RenameProject(String),
+    RenameSidebarItem { rel_path: String, is_folder: bool },
     ImportFolder,
     ImportTexFile,
     ExportProject(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsFolderField {
+    ExportDir,
+    PdfDir,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -221,6 +290,10 @@ pub struct WorkspaceState {
     pub file_search_input: Entity<TextInput>,
     pub new_file_open: bool,
     pub new_file_input: Entity<TextInput>,
+    pub new_folder_open: bool,
+    pub new_folder_input: Entity<TextInput>,
+    pub create_target_folder: Option<String>,
+    pub expanded_folders: BTreeSet<String>,
     pub outline: Vec<OutlineEntry>,
     pub stats: DocumentStats,
     pub compile_result: CompileResult,
@@ -573,10 +646,14 @@ pub struct PrismApp {
     pub screen_transition_seq: u64,
     pub toast_seq: u64,
     pub smooth_scrolls: SmoothScrollRegistry,
+    pub external_drag_active: bool,
+    pub external_drag_file_count: usize,
+    pub external_drag_backdrop_blur: Option<Arc<RenderImage>>,
     pending_dropped_images: Vec<Arc<RenderImage>>,
     _toast_task: Option<Task<()>>,
     _ai_test_task: Option<Task<()>>,
     _ai_models_task: Option<Task<()>>,
+    _folder_picker_task: Option<Task<()>>,
     _app_subscriptions: Vec<Subscription>,
 }
 
@@ -707,10 +784,14 @@ impl PrismApp {
             screen_transition_seq: 0,
             toast_seq: 0,
             smooth_scrolls: SmoothScrollRegistry::default(),
+            external_drag_active: false,
+            external_drag_file_count: 0,
+            external_drag_backdrop_blur: None,
             pending_dropped_images: Vec::new(),
             _toast_task: None,
             _ai_test_task: None,
             _ai_models_task: None,
+            _folder_picker_task: None,
             _app_subscriptions: vec![
                 sub_search,
                 sub_modal,
@@ -1151,6 +1232,48 @@ impl PrismApp {
         cx.notify();
     }
 
+    pub fn browse_settings_folder(
+        &mut self,
+        field: SettingsFolderField,
+        cx: &mut Context<Self>,
+    ) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Select folder".into()),
+        });
+        self._folder_picker_task = Some(cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(dir) = paths.into_iter().next() else {
+                return;
+            };
+            let chosen = dir.to_string_lossy().to_string();
+            let _ = this.update(cx, |this, cx| {
+                match field {
+                    SettingsFolderField::ExportDir => {
+                        this.settings_export_dir_input
+                            .update(cx, |ti, cx| ti.set_text(chosen.clone(), cx));
+                        this.settings.default_export_dir = chosen;
+                        this.persist_settings_live(cx);
+                        this.show_toast("Default project export folder updated", cx);
+                    }
+                    SettingsFolderField::PdfDir => {
+                        this.settings_pdf_dir_input
+                            .update(cx, |ti, cx| ti.set_text(chosen.clone(), cx));
+                        this.settings.pdf_download_dir = chosen;
+                        this.persist_settings_live(cx);
+                        this.show_toast("PDF download folder updated", cx);
+                    }
+                }
+                this._folder_picker_task = None;
+                cx.notify();
+            });
+        }));
+    }
+
     pub fn test_ai_settings_connection(&mut self, cx: &mut Context<Self>) {
         let provider = self.settings.ai_provider;
         let api_key = self.settings_api_key_input.read(cx).text().trim().to_string();
@@ -1257,6 +1380,16 @@ impl PrismApp {
                     Ok(out) => self.show_toast(format!("Exported to {}", out.display()), cx),
                     Err(e) => self.show_toast(format!("Export failed: {e}"), cx),
                 }
+            }
+            ActiveModal::RenameSidebarItem {
+                rel_path,
+                is_folder,
+            } => {
+                if val.is_empty() {
+                    return;
+                }
+                self.rename_sidebar_item(&rel_path, is_folder, &val, cx);
+                return;
             }
         }
         cx.notify();
@@ -1402,6 +1535,8 @@ impl PrismApp {
             cx.new(|cx| TextInput::new(cx, "Filter files or chats...").with_font_size(12.5));
         let new_file_input =
             cx.new(|cx| TextInput::new(cx, "filename.tex (Enter)").with_font_size(12.5));
+        let new_folder_input =
+            cx.new(|cx| TextInput::new(cx, "folder name (Enter)").with_font_size(12.5));
         let dock_input = cx.new(|cx| TextInput::new(cx, "Ask anything").with_font_size(14.5));
         let chat_tab_input = cx.new(|cx| TextInput::new(cx, "Ask anything").with_font_size(14.5));
         let comment_search_input = cx.new(|cx| TextInput::new(cx, "Search").with_font_size(12.5));
@@ -1442,6 +1577,18 @@ impl PrismApp {
             TextInputEvent::Cancel => {
                 if let AppScreen::Workspace(w) = &mut this.screen {
                     w.new_file_open = false;
+                    w.create_target_folder = None;
+                }
+                cx.notify();
+            }
+            _ => {}
+        });
+        let sub_nfo = cx.subscribe(&new_folder_input, |this, _, ev: &TextInputEvent, cx| match ev {
+            TextInputEvent::Submit(name) => this.create_workspace_folder(name.clone(), cx),
+            TextInputEvent::Cancel => {
+                if let AppScreen::Workspace(w) = &mut this.screen {
+                    w.new_folder_open = false;
+                    w.create_target_folder = None;
                 }
                 cx.notify();
             }
@@ -1570,6 +1717,7 @@ impl PrismApp {
 
         let blur_config = ProgressiveBlurConfig::default();
         let initial_win_w = f32::from(window.bounds().size.width).max(900.0);
+        let expanded_folders: BTreeSet<String> = project.folders.iter().cloned().collect();
         let mut ws_state = WorkspaceState {
             project,
             sidebar_open: true,
@@ -1585,6 +1733,10 @@ impl PrismApp {
             file_search_input,
             new_file_open: false,
             new_file_input,
+            new_folder_open: false,
+            new_folder_input,
+            create_target_folder: None,
+            expanded_folders,
             outline,
             stats,
             compile_result,
@@ -1667,7 +1819,8 @@ impl PrismApp {
             _ai_chat_task: None,
             _ai_edit_task: None,
             _subscriptions: vec![
-                sub_ed, sub_fs, sub_nf, sub_dock, sub_chat, sub_cs, sub_cd, sub_ats, sub_ps, sub_pe,
+                sub_ed, sub_fs, sub_nf, sub_nfo, sub_dock, sub_chat, sub_cs, sub_cd, sub_ats,
+                sub_ps, sub_pe,
             ],
         };
 
@@ -4265,6 +4418,94 @@ impl PrismApp {
         }
     }
 
+    pub fn open_new_file_input(
+        &mut self,
+        target_folder: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.sidebar_open = true;
+            w.sidebar_tab = SidebarTab::Files;
+            if let Some(ref f) = target_folder {
+                let mut cur = String::new();
+                for seg in f.split('/') {
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(seg);
+                    w.expanded_folders.insert(cur.clone());
+                }
+            }
+            let same_target = w.new_file_open && w.create_target_folder == target_folder;
+            if same_target {
+                w.new_file_open = false;
+                w.create_target_folder = None;
+            } else {
+                w.new_folder_open = false;
+                w.new_file_open = true;
+                w.create_target_folder = target_folder;
+                w.new_file_input.update(cx, |ti, cx| ti.clear(cx));
+                window.focus(&w.new_file_input.focus_handle(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn open_new_folder_input(
+        &mut self,
+        target_folder: Option<String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.sidebar_open = true;
+            w.sidebar_tab = SidebarTab::Files;
+            if let Some(ref f) = target_folder {
+                let mut cur = String::new();
+                for seg in f.split('/') {
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(seg);
+                    w.expanded_folders.insert(cur.clone());
+                }
+            }
+            let same_target = w.new_folder_open && w.create_target_folder == target_folder;
+            if same_target {
+                w.new_folder_open = false;
+                w.create_target_folder = None;
+            } else {
+                w.new_file_open = false;
+                w.new_folder_open = true;
+                w.create_target_folder = target_folder;
+                w.new_folder_input.update(cx, |ti, cx| ti.clear(cx));
+                window.focus(&w.new_folder_input.focus_handle(cx));
+            }
+        }
+        cx.notify();
+    }
+
+    fn expand_folder_ancestors(expanded: &mut BTreeSet<String>, rel_path: &str, include_self: bool) {
+        let mut parts: Vec<&str> = rel_path.split('/').collect();
+        if !include_self && !parts.is_empty() {
+            parts.pop();
+        }
+        let mut cur = String::new();
+        for seg in parts {
+            if seg.is_empty() {
+                continue;
+            }
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(seg);
+            expanded.insert(cur.clone());
+        }
+    }
+
     pub fn create_workspace_file(&mut self, name: String, cx: &mut Context<Self>) {
         let AppScreen::Workspace(w) = &mut self.screen else {
             return;
@@ -4272,14 +4513,24 @@ impl PrismApp {
         let trimmed = name.trim().to_string();
         if trimmed.is_empty() {
             w.new_file_open = false;
+            w.create_target_folder = None;
             cx.notify();
             return;
         }
-        match self.storage.create_file(&w.project.summary.id, &trimmed) {
-            Ok(()) => {
+        let rel_path = if trimmed.contains('/') || trimmed.contains('\\') {
+            trimmed
+        } else if let Some(ref folder) = w.create_target_folder {
+            format!("{folder}/{trimmed}")
+        } else {
+            trimmed
+        };
+        match self.storage.create_file(&w.project.summary.id, &rel_path) {
+            Ok(created) => {
                 if let Ok(reloaded) = self.storage.load_project(&w.project.summary.id) {
                     w.project.files = reloaded.files;
+                    w.project.folders = reloaded.folders;
                 }
+                Self::expand_folder_ancestors(&mut w.expanded_folders, &created, false);
                 let active_tex = match w.open_tabs.get(w.active_tab) {
                     Some(OpenTab::File(f))
                         if *f == w.project.summary.active_main_file || f.ends_with(".tex") =>
@@ -4292,11 +4543,300 @@ impl PrismApp {
                     refresh_live_diagnostics_for_file(w, &active_tex, &tex_src);
                 }
                 w.new_file_open = false;
+                w.create_target_folder = None;
                 w.new_file_input.update(cx, |ti, cx| ti.clear(cx));
-                self.show_toast(format!("Created {trimmed}"), cx);
+                self.show_toast(format!("Created {created}"), cx);
             }
             Err(e) => self.show_toast(format!("Create file failed: {e}"), cx),
         }
+        cx.notify();
+    }
+
+    pub fn create_workspace_folder(&mut self, name: String, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            w.new_folder_open = false;
+            w.create_target_folder = None;
+            cx.notify();
+            return;
+        }
+        let rel_path = if trimmed.contains('/') || trimmed.contains('\\') {
+            trimmed
+        } else if let Some(ref folder) = w.create_target_folder {
+            format!("{folder}/{trimmed}")
+        } else {
+            trimmed
+        };
+        match self.storage.create_folder(&w.project.summary.id, &rel_path) {
+            Ok(created) => {
+                if let Ok(reloaded) = self.storage.load_project(&w.project.summary.id) {
+                    w.project.files = reloaded.files;
+                    w.project.folders = reloaded.folders;
+                }
+                Self::expand_folder_ancestors(&mut w.expanded_folders, &created, true);
+                w.new_folder_open = false;
+                w.create_target_folder = None;
+                w.new_folder_input.update(cx, |ti, cx| ti.clear(cx));
+                self.show_toast(format!("Created folder {created}"), cx);
+            }
+            Err(e) => self.show_toast(format!("Create folder failed: {e}"), cx),
+        }
+        cx.notify();
+    }
+
+    fn apply_path_remap(
+        w: &mut WorkspaceState,
+        old_prefix: &str,
+        new_prefix: &str,
+        is_folder: bool,
+    ) {
+        for tab in &mut w.open_tabs {
+            if let OpenTab::File(f) = tab
+                && let Some(remapped) = remap_path_prefix(f, old_prefix, new_prefix, is_folder)
+            {
+                *f = remapped;
+            }
+        }
+        let mut updated_buffers = BTreeMap::new();
+        for (k, v) in std::mem::take(&mut w.file_buffers) {
+            let new_k = remap_path_prefix(&k, old_prefix, new_prefix, is_folder).unwrap_or(k);
+            updated_buffers.insert(new_k, v);
+        }
+        w.file_buffers = updated_buffers;
+        if let Some(remapped_main) =
+            remap_path_prefix(&w.project.summary.active_main_file, old_prefix, new_prefix, is_folder)
+        {
+            w.project.summary.active_main_file = remapped_main;
+        }
+        if let Some(dirty) = w.dirty_file.take() {
+            w.dirty_file = Some(
+                remap_path_prefix(&dirty, old_prefix, new_prefix, is_folder).unwrap_or(dirty),
+            );
+        }
+        if let Some(diff) = &mut w.pending_ai_diff
+            && let Some(remapped) =
+                remap_path_prefix(&diff.file_name, old_prefix, new_prefix, is_folder)
+        {
+            diff.file_name = remapped;
+        }
+        if is_folder {
+            let mut next_expanded = BTreeSet::new();
+            for f in std::mem::take(&mut w.expanded_folders) {
+                next_expanded.insert(
+                    remap_path_prefix(&f, old_prefix, new_prefix, true).unwrap_or(f),
+                );
+            }
+            w.expanded_folders = next_expanded;
+        }
+    }
+
+    pub fn move_sidebar_item(
+        &mut self,
+        item: SidebarDragItem,
+        dest_folder: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        self.save_active_buffer(cx);
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let pid = w.project.summary.id.clone();
+        let (old_rel, is_folder, result) = match item {
+            SidebarDragItem::File(src) => {
+                let res = self.storage.move_file(&pid, &src, dest_folder.as_deref());
+                (src, false, res)
+            }
+            SidebarDragItem::Folder(src) => {
+                let res = self.storage.move_folder(&pid, &src, dest_folder.as_deref());
+                (src, true, res)
+            }
+        };
+        match result {
+            Ok(new_rel) => {
+                if new_rel == old_rel {
+                    return;
+                }
+                Self::apply_path_remap(w, &old_rel, &new_rel, is_folder);
+                let _ = self.storage.save_project_summary(&w.project.summary);
+                if let Ok(reloaded) = self.storage.load_project(&pid) {
+                    w.project.files = reloaded.files;
+                    w.project.folders = reloaded.folders;
+                }
+                if let Some(ref dest) = dest_folder {
+                    Self::expand_folder_ancestors(&mut w.expanded_folders, dest, true);
+                }
+                self.show_toast(
+                    match dest_folder {
+                        Some(ref d) => format!("Moved to {d}/"),
+                        None => "Moved to project root".to_string(),
+                    },
+                    cx,
+                );
+            }
+            Err(e) => self.show_toast(format!("Move failed: {e}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn rename_sidebar_item(
+        &mut self,
+        old_rel: &str,
+        is_folder: bool,
+        new_name: &str,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        self.save_active_buffer(cx);
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let pid = w.project.summary.id.clone();
+        match self.storage.rename_item(&pid, old_rel, new_name) {
+            Ok(new_rel) => {
+                if new_rel != old_rel {
+                    Self::apply_path_remap(w, old_rel, &new_rel, is_folder);
+                    let _ = self.storage.save_project_summary(&w.project.summary);
+                    if let Ok(reloaded) = self.storage.load_project(&pid) {
+                        w.project.files = reloaded.files;
+                        w.project.folders = reloaded.folders;
+                    }
+                }
+                self.show_toast(format!("Renamed to {new_rel}"), cx);
+            }
+            Err(e) => self.show_toast(format!("Rename failed: {e}"), cx),
+        }
+        cx.notify();
+    }
+
+    pub fn delete_sidebar_file(
+        &mut self,
+        file_rel: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        let (pid, can_delete, tab_idx) = match &self.screen {
+            AppScreen::Workspace(w) => (
+                w.project.summary.id.clone(),
+                w.project.files.len() > 1,
+                w.open_tabs
+                    .iter()
+                    .position(|t| matches!(t, OpenTab::File(f) if f == file_rel)),
+            ),
+            _ => return,
+        };
+        if !can_delete {
+            self.show_toast("Cannot delete the last file in the project", cx);
+            return;
+        }
+        if let Err(e) = self.storage.delete_file(&pid, file_rel) {
+            self.show_toast(format!("Delete failed: {e}"), cx);
+            return;
+        }
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.file_buffers.remove(file_rel);
+            if let Ok(reloaded) = self.storage.load_project(&pid) {
+                w.project.files = reloaded.files;
+                w.project.folders = reloaded.folders;
+            }
+            if w.project.summary.active_main_file == file_rel
+                && let Some(next_main) = w
+                    .project
+                    .files
+                    .iter()
+                    .find(|f| !is_image_file(f))
+                    .cloned()
+                    .or_else(|| w.project.files.first().cloned())
+            {
+                w.project.summary.active_main_file = next_main;
+                let _ = self.storage.save_project_summary(&w.project.summary);
+            }
+            if let Some(idx) = tab_idx {
+                if w.open_tabs.len() == 1 {
+                    let replacement = w.project.summary.active_main_file.clone();
+                    w.open_tabs[0] = OpenTab::File(replacement.clone());
+                    w.active_tab = 0;
+                    self.open_file_tab(&replacement, window, cx);
+                } else {
+                    self.close_tab(idx, window, cx);
+                }
+            }
+        }
+        self.show_toast(format!("Deleted {file_rel}"), cx);
+        cx.notify();
+    }
+
+    pub fn delete_sidebar_folder(
+        &mut self,
+        folder_rel: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_menu = None;
+        let prefix = format!("{folder_rel}/");
+        let (pid, remaining_files) = match &self.screen {
+            AppScreen::Workspace(w) => {
+                let rem = w
+                    .project
+                    .files
+                    .iter()
+                    .filter(|f| !f.starts_with(&prefix))
+                    .count();
+                (w.project.summary.id.clone(), rem)
+            }
+            _ => return,
+        };
+        if remaining_files == 0 {
+            self.show_toast("Cannot delete folder containing the last project file", cx);
+            return;
+        }
+        if let Err(e) = self.storage.delete_folder(&pid, folder_rel) {
+            self.show_toast(format!("Delete folder failed: {e}"), cx);
+            return;
+        }
+        let mut need_open_file = None;
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.file_buffers.retain(|k, _| !k.starts_with(&prefix));
+            w.expanded_folders
+                .retain(|f| f != folder_rel && !f.starts_with(&prefix));
+            w.open_tabs
+                .retain(|t| !matches!(t, OpenTab::File(f) if f.starts_with(&prefix)));
+            if let Ok(reloaded) = self.storage.load_project(&pid) {
+                w.project.files = reloaded.files;
+                w.project.folders = reloaded.folders;
+            }
+            if w.project.summary.active_main_file.starts_with(&prefix)
+                && let Some(next_main) = w
+                    .project
+                    .files
+                    .iter()
+                    .find(|f| !is_image_file(f))
+                    .cloned()
+                    .or_else(|| w.project.files.first().cloned())
+            {
+                w.project.summary.active_main_file = next_main;
+                let _ = self.storage.save_project_summary(&w.project.summary);
+            }
+            if w.open_tabs.is_empty() {
+                let fallback = w.project.summary.active_main_file.clone();
+                w.open_tabs.push(OpenTab::File(fallback.clone()));
+                w.active_tab = 0;
+                need_open_file = Some(fallback);
+            } else if w.active_tab >= w.open_tabs.len() {
+                w.active_tab = w.open_tabs.len() - 1;
+                if let Some(OpenTab::File(f)) = w.open_tabs.get(w.active_tab).cloned() {
+                    need_open_file = Some(f);
+                }
+            }
+        }
+        if let Some(f) = need_open_file {
+            self.open_file_tab(&f, window, cx);
+        }
+        self.show_toast(format!("Deleted folder {folder_rel}"), cx);
         cx.notify();
     }
 
@@ -5457,6 +5997,123 @@ impl PrismApp {
         }
     }
 
+    fn start_external_drag_overlay(&mut self, file_count: usize, cx: &mut Context<Self>) {
+        if !self.external_drag_active {
+            self.external_drag_active = true;
+            self.external_drag_file_count = file_count;
+            if let Some(old) = self.external_drag_backdrop_blur.take() {
+                self.pending_dropped_images.push(old);
+            }
+            self.external_drag_backdrop_blur =
+                crate::render::blur::capture_blurred_window_backdrop(3.8, 0.48);
+            cx.notify();
+        } else if self.external_drag_file_count != file_count {
+            self.external_drag_file_count = file_count;
+            cx.notify();
+        }
+    }
+
+    fn clear_external_drag_overlay(&mut self, cx: &mut Context<Self>) {
+        if !self.external_drag_active && self.external_drag_backdrop_blur.is_none() {
+            return;
+        }
+        self.external_drag_active = false;
+        self.external_drag_file_count = 0;
+        if let Some(old) = self.external_drag_backdrop_blur.take() {
+            self.pending_dropped_images.push(old);
+        }
+        cx.notify();
+    }
+
+    fn handle_external_paths_drop(
+        &mut self,
+        paths: &[PathBuf],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.clear_external_drag_overlay(cx);
+        if paths.is_empty() {
+            return;
+        }
+        match &self.screen {
+            AppScreen::Workspace(_) => {
+                self.save_active_buffer(cx);
+                let pid = match &self.screen {
+                    AppScreen::Workspace(w) => w.project.summary.id.clone(),
+                    _ => return,
+                };
+                match self
+                    .storage
+                    .import_external_paths_into_project(&pid, paths, None)
+                {
+                    Ok(added) => {
+                        if let AppScreen::Workspace(w) = &mut self.screen {
+                            if let Ok(reloaded) = self.storage.load_project(&pid) {
+                                w.project.files = reloaded.files;
+                                w.project.folders = reloaded.folders;
+                            }
+                            for rel in &added {
+                                if !is_image_file(rel)
+                                    && let Ok(txt) = self.storage.load_file_text(&pid, rel)
+                                {
+                                    w.file_buffers.insert(rel.clone(), txt);
+                                }
+                                Self::expand_folder_ancestors(&mut w.expanded_folders, rel, false);
+                            }
+                            w.sidebar_open = true;
+                            w.sidebar_tab = SidebarTab::Files;
+                            let active_tex = match w.open_tabs.get(w.active_tab) {
+                                Some(OpenTab::File(f))
+                                    if *f == w.project.summary.active_main_file
+                                        || f.ends_with(".tex") =>
+                                {
+                                    f.clone()
+                                }
+                                _ => w.project.summary.active_main_file.clone(),
+                            };
+                            if let Some(src) = w.file_buffers.get(&active_tex).cloned() {
+                                refresh_live_diagnostics_for_file(w, &active_tex, &src);
+                            }
+                        }
+                        let msg = if added.len() == 1 {
+                            format!("Added {}", added[0])
+                        } else if added.is_empty() {
+                            "No new files added".to_string()
+                        } else {
+                            format!("Added {} items to project", added.len())
+                        };
+                        self.show_toast(msg, cx);
+                    }
+                    Err(e) => self.show_toast(format!("Drop import failed: {e}"), cx),
+                }
+            }
+            AppScreen::Dashboard => {
+                if paths.len() == 1 && paths[0].is_dir() {
+                    match self.storage.import_folder(&paths[0]) {
+                        Ok(data) => {
+                            self.refresh_projects();
+                            self.open_project(&data.summary.id, window, cx);
+                            self.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
+                        }
+                        Err(e) => self.show_toast(format!("Import failed: {e}"), cx),
+                    }
+                } else if paths.len() == 1 && paths[0].is_file() {
+                    match self.storage.import_tex_file(&paths[0]) {
+                        Ok(data) => {
+                            self.refresh_projects();
+                            self.open_project(&data.summary.id, window, cx);
+                            self.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
+                        }
+                        Err(e) => self.show_toast(format!("Import failed: {e}"), cx),
+                    }
+                } else {
+                    self.show_toast("Open a project to drop files into it", cx);
+                }
+            }
+        }
+        cx.notify();
+    }
+
     fn ensure_preview_rendered(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let window_width = f32::from(window.bounds().size.width);
         let (
@@ -5583,6 +6240,19 @@ impl PrismApp {
 
 impl Render for PrismApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        crate::hot_reload::call(|| self.render_inner(window, cx))
+    }
+}
+
+impl PrismApp {
+    fn render_inner(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        if self.external_drag_active && !cx.has_active_drag() {
+            self.external_drag_active = false;
+            self.external_drag_file_count = 0;
+            if let Some(old) = self.external_drag_backdrop_blur.take() {
+                self.pending_dropped_images.push(old);
+            }
+        }
         if !self.pending_dropped_images.is_empty() {
             for img in self.pending_dropped_images.drain(..) {
                 cx.drop_image(img, Some(window));
@@ -5609,6 +6279,7 @@ impl Render for PrismApp {
 
         let modal_el = render_modal(self, cx);
         let settings_el = render_settings_modal(self, window_width, window_height, cx);
+        let drop_overlay_el = render_external_drop_overlay(self, cx);
         let toast_text = self.toast.clone();
         let (light_top_right, controls_top, controls_right) = if self.settings_open {
             (false, 18.0, 16.0)
@@ -5639,6 +6310,17 @@ impl Render for PrismApp {
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_toggle_fullscreen))
+            .on_drag_move::<gpui::ExternalPaths>(cx.listener(
+                |this, ev: &gpui::DragMoveEvent<gpui::ExternalPaths>, _, cx| {
+                    let n = ev.drag(cx).paths().len();
+                    this.start_external_drag_overlay(n, cx);
+                },
+            ))
+            .on_drop::<gpui::ExternalPaths>(cx.listener(
+                |this, paths: &gpui::ExternalPaths, window, cx| {
+                    this.handle_external_paths_drop(paths.paths(), window, cx);
+                },
+            ))
             .on_mouse_move(cx.listener(Self::on_root_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::on_root_mouse_up))
             .on_mouse_down(
@@ -5659,6 +6341,7 @@ impl Render for PrismApp {
             .when_some(overlay, |d, ov| d.child(ov))
             .when_some(modal_el, |d, m| d.child(m))
             .when_some(settings_el, |d, s| d.child(s))
+            .when_some(drop_overlay_el, |d, drop_el| d.child(drop_el))
             .when_some(toast_text, |d, msg| {
                 let toast_el = div()
                     .absolute()
@@ -5709,13 +6392,144 @@ impl Render for PrismApp {
                 controls_top,
                 controls_right,
             ))
+            .into_any_element()
     }
+}
+
+fn render_external_drop_overlay(app: &PrismApp, cx: &mut Context<PrismApp>) -> Option<AnyElement> {
+    if !app.external_drag_active {
+        return None;
+    }
+    let app_entity = cx.entity().clone();
+    let is_workspace = matches!(&app.screen, AppScreen::Workspace(_));
+    let count = app.external_drag_file_count;
+    let headline = if is_workspace {
+        if count > 1 {
+            format!("Drop {count} items to add")
+        } else {
+            "Drop to add to project".to_string()
+        }
+    } else {
+        "Drop to import project".to_string()
+    };
+    let subtitle = if is_workspace {
+        "Release anywhere to add them to the Files sidebar"
+    } else {
+        "Release anywhere to import a folder or .tex file"
+    };
+
+    let backdrop_visual = if let Some(blur_img) = app.external_drag_backdrop_blur.clone() {
+        div()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .child(
+                gpui::canvas(
+                    |_, _, _| {},
+                    move |bounds, (), window, _| {
+                        let _ = window.paint_image(
+                            bounds,
+                            gpui::Corners::default(),
+                            blur_img.clone(),
+                            0,
+                            false,
+                        );
+                    },
+                )
+                .size_full(),
+            )
+            .child(div().absolute().inset_0().bg(color_alpha(0x00000048)))
+    } else {
+        div()
+            .absolute()
+            .inset_0()
+            .size_full()
+            .bg(color_alpha(0x000000c2))
+    };
+
+    let exit_watcher = gpui::canvas(
+        |_, _, _| {},
+        move |_, (), window, _| {
+            let e = app_entity.clone();
+            window.on_mouse_event::<gpui::FileDropEvent>(move |ev, _, _, cx| {
+                if matches!(ev, gpui::FileDropEvent::Exited) {
+                    e.update(cx, |this, cx| {
+                        this.clear_external_drag_overlay(cx);
+                    });
+                }
+            });
+        },
+    )
+    .absolute()
+    .inset_0()
+    .size_full();
+
+    let center_card = div()
+        .px(px(44.0))
+        .py(px(34.0))
+        .rounded(px(22.0))
+        .bg(color_alpha(0x15161ae8))
+        .border_1()
+        .border_color(color_alpha(0xade8f066))
+        .shadow(menu_shadow())
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(14.0))
+        .child(crate::ui::assets::icon(
+            "drop_files",
+            64.0,
+            color(crate::ui::theme::TOOLS_TEXT),
+        ))
+        .child(
+            div()
+                .text_size(px(20.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color(TEXT_PRIMARY))
+                .child(headline),
+        )
+        .child(
+            div()
+                .text_size(px(13.0))
+                .text_color(color(TEXT_SECONDARY))
+                .child(subtitle),
+        );
+
+    Some(
+        div()
+            .id("external-file-drop-overlay")
+            .absolute()
+            .inset_0()
+            .size_full()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_drop::<gpui::ExternalPaths>(cx.listener(
+                |this, paths: &gpui::ExternalPaths, window, cx| {
+                    cx.stop_propagation();
+                    this.handle_external_paths_drop(paths.paths(), window, cx);
+                },
+            ))
+            .child(backdrop_visual)
+            .child(exit_watcher)
+            .child(anim::pop_up_fade("drop-card-anim", 150, 8.0, center_card))
+            .into_any_element(),
+    )
 }
 
 fn render_modal(app: &PrismApp, cx: &mut Context<PrismApp>) -> Option<AnyElement> {
     let modal = app.modal.as_ref()?;
     let (title, hint, confirm_label) = match modal {
         ActiveModal::RenameProject(_) => ("Rename project", "Enter project name", "Rename"),
+        ActiveModal::RenameSidebarItem { is_folder, .. } => {
+            if *is_folder {
+                ("Rename folder", "Enter new folder name", "Rename")
+            } else {
+                ("Rename file", "Enter new file name", "Rename")
+            }
+        }
         ActiveModal::ImportFolder => (
             "Import project folder",
             "Paste local folder path (e.g. C:\\papers\\my_paper)",
@@ -5868,5 +6682,26 @@ mod tests {
     #[test]
     fn default_right_pane_width_is_at_least_minimum() {
         assert!(DEFAULT_RIGHT_PANE_WIDTH >= MIN_RIGHT_PANE_WIDTH);
+    }
+
+    #[test]
+    fn remap_path_prefix_handles_files_and_folders() {
+        assert_eq!(
+            remap_path_prefix("a.tex", "a.tex", "b.tex", false),
+            Some("b.tex".to_string())
+        );
+        assert_eq!(remap_path_prefix("other.tex", "a.tex", "b.tex", false), None);
+        assert_eq!(
+            remap_path_prefix("sections", "sections", "chapters", true),
+            Some("chapters".to_string())
+        );
+        assert_eq!(
+            remap_path_prefix("sections/ch1/a.tex", "sections", "chapters", true),
+            Some("chapters/ch1/a.tex".to_string())
+        );
+        assert_eq!(
+            remap_path_prefix("sections_extra/a.tex", "sections", "chapters", true),
+            None
+        );
     }
 }

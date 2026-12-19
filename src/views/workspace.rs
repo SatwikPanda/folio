@@ -8,7 +8,7 @@ use gpui::{
 use crate::ui::anim;
 use crate::app::{
     ActiveMenu, ActiveModal, MIN_EDITOR_WIDTH, MIN_RIGHT_PANE_WIDTH, PendingAiDiff, PrismApp,
-    SplitterKind, WorkspaceState, clamp_right_pane_width,
+    SidebarDragGhost, SidebarDragItem, SplitterKind, WorkspaceState, clamp_right_pane_width,
 };
 use crate::ui::assets::icon;
 use crate::components::ai_dock::{
@@ -27,7 +27,7 @@ use crate::ui::theme::{
     AI_COMPOSER_BG, AI_COMPOSER_BORDER, AI_SURFACE_ELEVATED, AI_SURFACE_HOVER, BG_ACTIVE, BG_APP,
     BG_CODE, BG_HOVER, BG_PANEL, BORDER_CODE, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N700, N800,
     N900, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT,
-    active_tab_shadow, color, menu_shadow, popover_shadow, radius_pill,
+    color, color_alpha, menu_shadow, popover_shadow, radius_pill,
 };
 use crate::views::dashboard::menu_row;
 
@@ -221,7 +221,7 @@ pub fn render_workspace(
                             .overflow_hidden()
                             .child(if let Some(chat_id) = match &active_tab_item {
                                 Some(OpenTab::Chat(id)) => Some(id.clone()),
-                                _ => None,
+        _ => None,
                             } {
                                 let (thread_title, msgs) = ws
                                     .project
@@ -1273,6 +1273,30 @@ fn render_left_sidebar(
                                         )
                                         .child(icon("search", 14.0, color(TEXT_SECONDARY))),
                                 )
+                                .when(ws.sidebar_tab == SidebarTab::Files, |d| {
+                                    d.child(
+                                        div()
+                                            .id("sidebar-add-folder-btn")
+                                            .size(px(28.0))
+                                            .rounded(px(8.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(color(N800)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    this.open_new_folder_input(None, window, cx);
+                                                }),
+                                            )
+                                            .child(icon(
+                                                "folder_plus",
+                                                14.0,
+                                                color(TEXT_SECONDARY),
+                                            )),
+                                    )
+                                })
                                 .child(
                                     div()
                                         .id("sidebar-add-btn")
@@ -1287,19 +1311,15 @@ fn render_left_sidebar(
                                             MouseButton::Left,
                                             cx.listener(|this, _, window, cx| {
                                                 let tab = match &this.screen {
-                                                    crate::app::AppScreen::Workspace(w) => w.sidebar_tab,
+                                                    crate::app::AppScreen::Workspace(w) => {
+                                                        w.sidebar_tab
+                                                    }
                                                     _ => return,
                                                 };
                                                 if tab == SidebarTab::Chats {
                                                     this.open_new_chat_tab(window, cx);
-                                                } else if let crate::app::AppScreen::Workspace(w) =
-                                                    &mut this.screen
-                                                {
-                                                    w.new_file_open = !w.new_file_open;
-                                                    if w.new_file_open {
-                                                        window.focus(&w.new_file_input.focus_handle(cx));
-                                                    }
-                                                    cx.notify();
+                                                } else {
+                                                    this.open_new_file_input(None, window, cx);
                                                 }
                                             }),
                                         )
@@ -1327,20 +1347,70 @@ fn render_left_sidebar(
                 })
                 // Optional New File Inline Input
                 .when(ws.new_file_open && ws.sidebar_tab == SidebarTab::Files, |d| {
+                    let target_hint = ws.create_target_folder.clone();
                     d.child(anim::slide_down_fade(
                         "ws-new-file-anim",
                         150,
                         6.0,
                         div()
-                            .h(px(34.0))
-                            .px(px(10.0))
-                            .rounded(px(10.0))
-                            .bg(color(BG_PANEL))
-                            .border_1()
-                            .border_color(color(TEXT_SECONDARY))
                             .flex()
-                            .items_center()
-                            .child(ws.new_file_input.clone()),
+                            .flex_col()
+                            .gap(px(4.0))
+                            .when_some(target_hint, |col, folder| {
+                                col.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .text_size(px(10.5))
+                                        .text_color(color(TEXT_TERTIARY))
+                                        .child(format!("New file in {folder}/")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(10.0))
+                                    .bg(color(BG_PANEL))
+                                    .border_1()
+                                    .border_color(color(TEXT_SECONDARY))
+                                    .flex()
+                                    .items_center()
+                                    .child(ws.new_file_input.clone()),
+                            ),
+                    ))
+                })
+                // Optional New Folder Inline Input
+                .when(ws.new_folder_open && ws.sidebar_tab == SidebarTab::Files, |d| {
+                    let target_hint = ws.create_target_folder.clone();
+                    d.child(anim::slide_down_fade(
+                        "ws-new-folder-anim",
+                        150,
+                        6.0,
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .when_some(target_hint, |col, folder| {
+                                col.child(
+                                    div()
+                                        .px(px(6.0))
+                                        .text_size(px(10.5))
+                                        .text_color(color(TEXT_TERTIARY))
+                                        .child(format!("New folder in {folder}/")),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .h(px(34.0))
+                                    .px(px(10.0))
+                                    .rounded(px(10.0))
+                                    .bg(color(BG_PANEL))
+                                    .border_1()
+                                    .border_color(color(TEXT_SECONDARY))
+                                    .flex()
+                                    .items_center()
+                                    .child(ws.new_folder_input.clone()),
+                            ),
                     ))
                 })
                 // Sidebar Body (Files Tree + Outline OR Chats List)
@@ -1358,64 +1428,7 @@ fn render_left_sidebar(
                             smooth_scroll_y(
                                 "file-tree-scroll",
                                 app.smooth_scrolls.get("file-tree-scroll"),
-                                div()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(2.0))
-                                    .children(
-                                        ws.project
-                                            .files
-                                            .iter()
-                                            .filter(|f| {
-                                                file_q.is_empty()
-                                                    || f.to_ascii_lowercase().contains(&file_q)
-                                            })
-                                            .enumerate()
-                                            .map(|(idx, fname)| {
-                                                let is_active =
-                                                    active_file_name.as_deref() == Some(fname.as_str());
-                                                let fname_open = fname.clone();
-                                                div()
-                                                    .id(("file-item", idx))
-                                                    .h(px(34.0))
-                                                    .px(px(12.0))
-                                                    .rounded(px(10.0))
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(8.0))
-                                                    .cursor_pointer()
-                                                    .when(is_active, |d| d.bg(color(BG_ACTIVE)))
-                                                    .when(!is_active, |d| {
-                                                        d.hover(|s| s.bg(color(BG_HOVER)))
-                                                    })
-                                                    .on_mouse_down(
-                                                        MouseButton::Left,
-                                                        cx.listener(move |this, _, window, cx| {
-                                                            this.open_file_tab(
-                                                                &fname_open,
-                                                                window,
-                                                                cx,
-                                                            );
-                                                        }),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(13.0))
-                                                            .font_weight(if is_active {
-                                                                FontWeight::MEDIUM
-                                                            } else {
-                                                                FontWeight::NORMAL
-                                                            })
-                                                            .text_color(if is_active {
-                                                                color(TEXT_PRIMARY)
-                                                            } else {
-                                                                color(TEXT_SECONDARY)
-                                                            })
-                                                            .child(fname.clone()),
-                                                    )
-                                            }),
-                                    ),
+                                render_file_tree_rows(ws, &file_q, active_file_name.as_deref(), cx),
                             )
                             .flex_1(),
                         )
@@ -1423,6 +1436,7 @@ fn render_left_sidebar(
                         .child(
                             div()
                                 .pt(px(8.0))
+                                .pb(px(12.0))
                                 .border_t_1()
                                 .border_color(color(BORDER_DIVIDER))
                                 .flex()
@@ -1666,57 +1680,472 @@ fn render_left_sidebar(
         // Settings menu button in left sidebar
         .child(
             div()
-                .id("ws-sidebar-settings-btn")
-                .h(px(34.0))
-                .px(px(8.0))
-                .rounded(px(9.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .cursor_pointer()
-                .hover(|s| s.bg(color(BG_HOVER)))
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, window, cx| {
-                        cx.stop_propagation();
-                        this.open_settings(SettingsTab::General, window, cx);
-                    }),
-                )
+                .mt(px(10.0))
+                .pt(px(10.0))
+                .border_t_1()
+                .border_color(color(BORDER_DIVIDER))
                 .child(
                     div()
+                        .id("ws-sidebar-settings-btn")
+                        .h(px(34.0))
+                        .px(px(8.0))
+                        .rounded(px(9.0))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(8.0))
-                        .child(icon("settings", 14.0, color(TEXT_SECONDARY)))
+                        .justify_between()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(BG_HOVER)))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.open_settings(SettingsTab::General, window, cx);
+                            }),
+                        )
                         .child(
                             div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(color(TEXT_PRIMARY))
-                                .child("Settings"),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(8.0))
+                                .child(icon("settings", 14.0, color(TEXT_SECONDARY)))
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(color(TEXT_PRIMARY))
+                                        .child("Settings"),
+                                ),
+                        )
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .text_color(color(TEXT_TERTIARY))
-                                .child(if app.ai_configured {
-                                    app.settings.ai_provider.short_label()
-                                } else {
-                                    "Setup AI"
-                                }),
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .child(
+                                    div()
+                                        .text_size(px(11.0))
+                                        .text_color(color(TEXT_TERTIARY))
+                                        .child(if app.ai_configured {
+                                            app.settings.ai_provider.short_label()
+                                        } else {
+                                            "Setup AI"
+                                        }),
+                                ),
                         ),
                 ),
         );
     anim::expand_width_fade("ws-sidebar-anim", 200, ws.sidebar_width, sidebar_div)
+}
+
+fn build_tree_visible_rows(
+    ws: &WorkspaceState,
+    file_q: &str,
+) -> Vec<(bool, String, usize)> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    let filtering = !file_q.is_empty();
+    let mut all_folders: BTreeSet<String> = ws.project.folders.iter().cloned().collect();
+    for f in &ws.project.files {
+        let mut parts = f.split('/').collect::<Vec<_>>();
+        parts.pop();
+        let mut cur = String::new();
+        for seg in parts {
+            if !cur.is_empty() {
+                cur.push('/');
+            }
+            cur.push_str(seg);
+            all_folders.insert(cur.clone());
+        }
+    }
+
+    let mut visible_folders: BTreeSet<String> = BTreeSet::new();
+    let mut visible_files: Vec<String> = Vec::new();
+    if filtering {
+        for folder in &all_folders {
+            if folder.to_ascii_lowercase().contains(file_q) {
+                let mut cur = String::new();
+                for seg in folder.split('/') {
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(seg);
+                    visible_folders.insert(cur.clone());
+                }
+            }
+        }
+        for file in &ws.project.files {
+            if file.to_ascii_lowercase().contains(file_q) {
+                visible_files.push(file.clone());
+                let mut parts = file.split('/').collect::<Vec<_>>();
+                parts.pop();
+                let mut cur = String::new();
+                for seg in parts {
+                    if !cur.is_empty() {
+                        cur.push('/');
+                    }
+                    cur.push_str(seg);
+                    visible_folders.insert(cur.clone());
+                }
+            }
+        }
+    } else {
+        visible_folders = all_folders;
+        visible_files = ws.project.files.clone();
+    }
+
+    let mut folder_children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for folder in &visible_folders {
+        let parent = folder
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default();
+        folder_children
+            .entry(parent)
+            .or_default()
+            .push(folder.clone());
+    }
+    for list in folder_children.values_mut() {
+        list.sort_by_key(|s| s.to_ascii_lowercase());
+    }
+
+    let mut file_children: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for file in &visible_files {
+        let parent = file
+            .rsplit_once('/')
+            .map(|(p, _)| p.to_string())
+            .unwrap_or_default();
+        file_children.entry(parent).or_default().push(file.clone());
+    }
+    for list in file_children.values_mut() {
+        list.sort_by_key(|s| s.to_ascii_lowercase());
+    }
+
+    fn walk(
+        parent: &str,
+        depth: usize,
+        filtering: bool,
+        expanded: &BTreeSet<String>,
+        folder_children: &BTreeMap<String, Vec<String>>,
+        file_children: &BTreeMap<String, Vec<String>>,
+        out: &mut Vec<(bool, String, usize)>,
+    ) {
+        if let Some(dirs) = folder_children.get(parent) {
+            for dir in dirs {
+                out.push((true, dir.clone(), depth));
+                if filtering || expanded.contains(dir) {
+                    walk(dir, depth + 1, filtering, expanded, folder_children, file_children, out);
+                }
+            }
+        }
+        if let Some(files) = file_children.get(parent) {
+            for f in files {
+                out.push((false, f.clone(), depth));
+            }
+        }
+    }
+
+    let mut out = Vec::new();
+    walk(
+        "",
+        0,
+        filtering,
+        &ws.expanded_folders,
+        &folder_children,
+        &file_children,
+        &mut out,
+    );
+    out
+}
+
+fn render_file_tree_rows(
+    ws: &WorkspaceState,
+    file_q: &str,
+    active_file_name: Option<&str>,
+    cx: &mut Context<PrismApp>,
+) -> Div {
+    let rows = build_tree_visible_rows(ws, file_q);
+    let filtering = !file_q.is_empty();
+    let app_entity = cx.entity().clone();
+
+    let mut list = div().flex().flex_col().gap(px(2.0)).min_h(px(120.0));
+
+    for (idx, (is_folder, rel_path, depth)) in rows.into_iter().enumerate() {
+        let base_name = rel_path
+            .rsplit_once('/')
+            .map(|(_, n)| n)
+            .unwrap_or(rel_path.as_str())
+            .to_string();
+        let pad_left = px(8.0 + depth as f32 * 14.0);
+
+        if is_folder {
+            let expanded = filtering || ws.expanded_folders.contains(&rel_path);
+            let f_toggle = rel_path.clone();
+            let f_drag = rel_path.clone();
+            let f_drop = rel_path.clone();
+            let f_add = rel_path.clone();
+            let f_menu = rel_path.clone();
+            let ghost_label = base_name.clone();
+            let e_drop = app_entity.clone();
+            list = list.child(
+                div()
+                    .id(("folder-item", idx))
+                    .group("tree-row")
+                    .h(px(32.0))
+                    .pl(pad_left)
+                    .pr(px(4.0))
+                    .rounded(px(9.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color(BG_HOVER)))
+                    .drag_over::<SidebarDragItem>(|s, _, _, _| {
+                        s.bg(color_alpha(0xade8f020))
+                            .border_1()
+                            .border_color(color(TOOLS_TEXT))
+                    })
+                    .on_drag(SidebarDragItem::Folder(f_drag), move |_, _, _, cx| {
+                        let label = ghost_label.clone();
+                        cx.new(|_| SidebarDragGhost {
+                            label,
+                            is_folder: true,
+                        })
+                    })
+                    .on_drop::<SidebarDragItem>(move |item, _, cx| {
+                        let dest = f_drop.clone();
+                        let moved = item.clone();
+                        e_drop.update(cx, |this, cx| {
+                            this.move_sidebar_item(moved, Some(dest), cx);
+                        });
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                                if !w.expanded_folders.remove(&f_toggle) {
+                                    w.expanded_folders.insert(f_toggle.clone());
+                                }
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(icon(
+                                if expanded {
+                                    "chevron_down"
+                                } else {
+                                    "chevron_right"
+                                },
+                                12.0,
+                                color(TEXT_TERTIARY),
+                            ))
+                            .child(icon("folder", 14.0, color(TEXT_SECONDARY)))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(TEXT_SECONDARY))
+                                    .child(base_name),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(2.0))
+                            .opacity(0.0)
+                            .group_hover("tree-row", |s| s.opacity(1.0))
+                            .child(
+                                div()
+                                    .id(("folder-add-file", idx))
+                                    .size(px(22.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(color(N700)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_new_file_input(
+                                                Some(f_add.clone()),
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(icon("plus", 12.0, color(TEXT_TERTIARY))),
+                            )
+                            .child(
+                                div()
+                                    .id(("folder-more", idx))
+                                    .size(px(22.0))
+                                    .rounded(px(6.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .hover(|s| s.bg(color(N700)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_menu(
+                                                ActiveMenu::SidebarFolderMenu(f_menu.clone()),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(icon("more_horizontal", 12.0, color(TEXT_TERTIARY))),
+                            ),
+                    ),
+            );
+        } else {
+            let is_active = active_file_name == Some(rel_path.as_str());
+            let f_open = rel_path.clone();
+            let f_drag = rel_path.clone();
+            let f_menu = rel_path.clone();
+            let ghost_label = base_name.clone();
+            let file_icon = if is_image_file(&rel_path) {
+                "file_image"
+            } else {
+                "file_tex"
+            };
+            list = list.child(
+                div()
+                    .id(("file-item", idx))
+                    .group("tree-row")
+                    .h(px(32.0))
+                    .pl(pad_left + px(14.0))
+                    .pr(px(4.0))
+                    .rounded(px(9.0))
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .when(is_active, |d| d.bg(color(BG_ACTIVE)))
+                    .when(!is_active, |d| d.hover(|s| s.bg(color(BG_HOVER))))
+                    .on_drag(SidebarDragItem::File(f_drag), move |_, _, _, cx| {
+                        let label = ghost_label.clone();
+                        cx.new(|_| SidebarDragGhost {
+                            label,
+                            is_folder: false,
+                        })
+                    })
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            this.open_file_tab(&f_open, window, cx);
+                        }),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(icon(
+                                file_icon,
+                                13.5,
+                                if is_active {
+                                    color(TEXT_PRIMARY)
+                                } else {
+                                    color(TEXT_TERTIARY)
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(12.5))
+                                    .font_weight(if is_active {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if is_active {
+                                        color(TEXT_PRIMARY)
+                                    } else {
+                                        color(TEXT_SECONDARY)
+                                    })
+                                    .child(base_name),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id(("file-more", idx))
+                            .flex_shrink_0()
+                            .size(px(22.0))
+                            .rounded(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .opacity(0.0)
+                            .group_hover("tree-row", |s| s.opacity(1.0))
+                            .hover(|s| s.bg(color(N700)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_menu(
+                                        ActiveMenu::SidebarFileMenu(f_menu.clone()),
+                                        cx,
+                                    );
+                                }),
+                            )
+                            .child(icon("more_horizontal", 12.0, color(TEXT_TERTIARY))),
+                    ),
+            );
+        }
+    }
+
+    // Root drop target strip at bottom of tree so nested items can be dragged back to root
+    let e_root = app_entity.clone();
+    list = list.child(
+        div()
+            .id("file-tree-root-drop")
+            .w_full()
+            .min_h(px(40.0))
+            .flex_1()
+            .mt(px(4.0))
+            .rounded(px(8.0))
+            .drag_over::<SidebarDragItem>(|s, _, _, _| {
+                s.bg(color_alpha(0xade8f016))
+                    .border_1()
+                    .border_color(color(TOOLS_TEXT))
+            })
+            .on_drop::<SidebarDragItem>(move |item, _, cx| {
+                let moved = item.clone();
+                e_root.update(cx, |this, cx| {
+                    this.move_sidebar_item(moved, None, cx);
+                });
+            }),
+    );
+
+    list
 }
 
 fn render_editor_tab_bar(ws: &WorkspaceState, cx: &mut Context<PrismApp>) -> Div {
@@ -1780,14 +2209,17 @@ fn render_editor_tab_bar(ws: &WorkspaceState, cx: &mut Context<PrismApp>) -> Div
                 .children(ws.open_tabs.iter().enumerate().map(|(idx, tab)| {
                     let is_active = idx == ws.active_tab;
                     let (label, icon_name) = match tab {
-                        OpenTab::File(f) => (
-                            f.clone(),
-                            if is_image_file(f) {
-                                "file_image"
-                            } else {
-                                "file_tex"
-                            },
-                        ),
+                        OpenTab::File(f) => {
+                            let short = f.rsplit_once('/').map(|(_, n)| n).unwrap_or(f.as_str());
+                            (
+                                short.to_string(),
+                                if is_image_file(f) {
+                                    "file_image"
+                                } else {
+                                    "file_tex"
+                                },
+                            )
+                        }
                         OpenTab::Chat(id) => (
                             ws.project
                                 .meta
@@ -1809,17 +2241,8 @@ fn render_editor_tab_bar(ws: &WorkspaceState, cx: &mut Context<PrismApp>) -> Div
                         .items_center()
                         .gap(px(8.0))
                         .cursor_pointer()
-                        .when(is_active, |d| {
-                            d.bg(color(BG_PANEL))
-                                .border_1()
-                                .border_color(color(TEXT_PRIMARY))
-                                .shadow(active_tab_shadow())
-                        })
-                        .when(!is_active, |d| {
-                            d.border_1()
-                                .border_color(color(BG_CODE))
-                                .hover(|s| s.bg(color(BG_PANEL)))
-                        })
+                        .when(is_active, |d| d.bg(color(BG_PANEL)))
+                        .when(!is_active, |d| d.hover(|s| s.bg(color(BG_HOVER))))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, window, cx| {
@@ -2239,6 +2662,239 @@ pub fn render_workspace_overlays(
                         ),
                 ),
         )),
+        ActiveMenu::SidebarFolderMenu(folder_rel) => {
+            let f_new_file = folder_rel.clone();
+            let f_new_sub = folder_rel.clone();
+            let f_root = folder_rel.clone();
+            let f_ren = folder_rel.clone();
+            let f_del = folder_rel.clone();
+            let base_name = folder_rel
+                .rsplit_once('/')
+                .map(|(_, n)| n)
+                .unwrap_or(folder_rel.as_str())
+                .to_string();
+            let is_nested = folder_rel.contains('/');
+            Some(anim::slide_from_top_abs(
+                "ws-menu-sidebar-folder",
+                140,
+                168.0,
+                8.0,
+                div()
+                    .absolute()
+                    .left(px(16.0))
+                    .w(px(210.0))
+                    .py(px(4.0))
+                    .rounded(px(12.0))
+                    .bg(color(BG_PANEL))
+                    .border_1()
+                    .border_color(color(BORDER_DIVIDER))
+                    .shadow(menu_shadow())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(TEXT_TERTIARY))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(format!("{folder_rel}/")),
+                    )
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(menu_row(
+                                "New file here",
+                                "plus",
+                                cx.listener(move |this, _, w, cx| {
+                                    this.open_new_file_input(Some(f_new_file.clone()), w, cx);
+                                }),
+                            ))
+                            .child(menu_row(
+                                "New subfolder",
+                                "folder_plus",
+                                cx.listener(move |this, _, w, cx| {
+                                    this.open_new_folder_input(Some(f_new_sub.clone()), w, cx);
+                                }),
+                            ))
+                            .when(is_nested, |col| {
+                                col.child(menu_row(
+                                    "Move to root",
+                                    "folder",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.move_sidebar_item(
+                                            SidebarDragItem::Folder(f_root.clone()),
+                                            None,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
+                            .child(menu_row(
+                                "Rename",
+                                "pencil",
+                                cx.listener(move |this, _, w, cx| {
+                                    this.open_modal(
+                                        ActiveModal::RenameSidebarItem {
+                                            rel_path: f_ren.clone(),
+                                            is_folder: true,
+                                        },
+                                        &base_name,
+                                        w,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(menu_row(
+                                "Delete folder",
+                                "trash",
+                                cx.listener(move |this, _, w, cx| {
+                                    this.delete_sidebar_folder(&f_del, w, cx);
+                                }),
+                            )),
+                    ),
+            ))
+        }
+        ActiveMenu::SidebarFileMenu(file_rel) => {
+            let base_name = file_rel
+                .rsplit_once('/')
+                .map(|(_, n)| n)
+                .unwrap_or(file_rel.as_str())
+                .to_string();
+            let cur_parent = file_rel.rsplit_once('/').map(|(p, _)| p);
+            let f_root = file_rel.clone();
+            let f_ren = file_rel.clone();
+            let f_del = file_rel.clone();
+            let move_targets: Vec<String> = ws
+                .project
+                .folders
+                .iter()
+                .filter(|dir| cur_parent != Some(dir.as_str()))
+                .cloned()
+                .take(6)
+                .collect();
+            Some(anim::slide_from_top_abs(
+                "ws-menu-sidebar-file",
+                140,
+                168.0,
+                8.0,
+                div()
+                    .absolute()
+                    .left(px(16.0))
+                    .w(px(220.0))
+                    .py(px(4.0))
+                    .rounded(px(12.0))
+                    .bg(color(BG_PANEL))
+                    .border_1()
+                    .border_color(color(BORDER_DIVIDER))
+                    .shadow(menu_shadow())
+                    .overflow_hidden()
+                    .flex()
+                    .flex_col()
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(10.0))
+                            .py(px(4.0))
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(TEXT_TERTIARY))
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .child(file_rel.clone()),
+                    )
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .when(cur_parent.is_some(), |col| {
+                                col.child(menu_row(
+                                    "Move to root",
+                                    "folder",
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.move_sidebar_item(
+                                            SidebarDragItem::File(f_root.clone()),
+                                            None,
+                                            cx,
+                                        );
+                                    }),
+                                ))
+                            })
+                            .children(move_targets.into_iter().enumerate().map(|(idx, dir)| {
+                                let src = file_rel.clone();
+                                let dir_c = dir.clone();
+                                div()
+                                    .id(("file-move-target", idx))
+                                    .h(px(32.0))
+                                    .px(px(8.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(8.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color(BG_HOVER)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.move_sidebar_item(
+                                                SidebarDragItem::File(src.clone()),
+                                                Some(dir_c.clone()),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child(icon("folder", 13.0, color(TEXT_SECONDARY)))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .text_size(px(12.5))
+                                            .text_color(color(TEXT_PRIMARY))
+                                            .child(format!("Move to {dir}")),
+                                    )
+                            }))
+                            .child(div().my(px(2.0)).w_full().h(px(1.0)).bg(color(BORDER_DIVIDER)))
+                            .child(menu_row(
+                                "Rename",
+                                "pencil",
+                                cx.listener(move |this, _, w, cx| {
+                                    this.open_modal(
+                                        ActiveModal::RenameSidebarItem {
+                                            rel_path: f_ren.clone(),
+                                            is_folder: false,
+                                        },
+                                        &base_name,
+                                        w,
+                                        cx,
+                                    );
+                                }),
+                            ))
+                            .child(menu_row(
+                                "Delete file",
+                                "trash",
+                                cx.listener(move |this, _, w, cx| {
+                                    this.delete_sidebar_file(&f_del, w, cx);
+                                }),
+                            )),
+                    ),
+            ))
+        }
         _ => None,
     }
 }

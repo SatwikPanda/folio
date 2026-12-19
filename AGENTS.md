@@ -26,7 +26,7 @@ Do **not** scan the entire repository up front. Follow the hierarchical `AGENTS.
 - [Cargo.toml](Cargo.toml): Crate manifest (`prism-local`, Rust 2024, `gpui = 0.2.2`, `lto = "fat"` release profile).
 - [Cargo.lock](Cargo.lock): Locked dependency graph — keep synced whenever `Cargo.toml` changes because CI/release run `--locked`.
 - [build.rs](build.rs): Windows build script that locates `rc.exe` and embeds `assets/prism_logo.ico` as the executable icon.
-- [dev.ps1](dev.ps1) / [dev.cmd](dev.cmd): Windows hot-rebuild/restart watcher watching `src/`, `assets/`, and `Cargo.toml` into `target/dev-run/`.
+- [dev.ps1](dev.ps1) / [dev.cmd](dev.cmd): True in-process hot-reload watcher (`dx serve --hot-patch --desktop --features hot-reload --profile hot-dev`, plus live `assets/` reload). Pass `-Restart` for full build-and-restart after structural edits (`Cargo.toml`, struct fields, enums).
 - [README.md](README.md): Public feature overview, keyboard shortcuts, project tree, and release documentation.
 
 ## Task Routing Guide
@@ -46,7 +46,8 @@ Do **not** scan the entire repository up front. Follow the hierarchical `AGENTS.
 ```powershell
 cargo test --locked                      # Run all unit tests
 cargo build --release --locked           # Build release binary (target/release/prism-local.exe)
-.\dev.ps1                                # Hot-rebuild/restart dev watcher
+.\dev.ps1                                # True in-process hot-reload (Subsecond via dx serve --hot-patch)
+.\dev.ps1 -Restart                       # Restart-based watcher for structural/Cargo.toml edits
 .\packaging\build-release.ps1            # Run tests, build release, package Windows installer + zip + SHA256SUMS
 ```
 

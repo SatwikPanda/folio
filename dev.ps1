@@ -1,5 +1,6 @@
 param(
-    [switch]$Release
+    [switch]$Release,
+    [switch]$Restart
 )
 
 $ErrorActionPreference = "Stop"
@@ -7,6 +8,93 @@ $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
 if ([string]::IsNullOrWhiteSpace($Root)) {
     $Root = (Get-Location).Path
+}
+
+$DxVersion = "v0.7.10"
+$ToolsDir = Join-Path $Root "target\tools"
+
+function Ensure-DxCli {
+    $onPath = Get-Command dx -ErrorAction SilentlyContinue
+    if ($onPath) {
+        return $onPath.Source
+    }
+
+    $localDx = Join-Path $ToolsDir "dx.exe"
+    if (Test-Path -LiteralPath $localDx) {
+        return $localDx
+    }
+
+    $arch = if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -eq [System.Runtime.InteropServices.Architecture]::Arm64) {
+        "aarch64-pc-windows-msvc"
+    } else {
+        "x86_64-pc-windows-msvc"
+    }
+    $zipName = "dx-$arch.zip"
+    $url = "https://github.com/DioxusLabs/dioxus/releases/download/$DxVersion/$zipName"
+
+    Write-Host "Dioxus CLI (dx) not found. Downloading $DxVersion ($arch)..." -ForegroundColor Yellow
+    New-Item -ItemType Directory -Path $ToolsDir -Force | Out-Null
+    $zipPath = Join-Path $ToolsDir $zipName
+    try {
+        Invoke-WebRequest -Uri $url -OutFile $zipPath -UseBasicParsing
+        Expand-Archive -Path $zipPath -DestinationPath $ToolsDir -Force
+        Remove-Item -LiteralPath $zipPath -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-Host "Failed to download dx from $url" -ForegroundColor Red
+        Write-Host "Install manually via: cargo binstall dioxus-cli" -ForegroundColor Yellow
+        Write-Host "Or fall back to restart-based dev mode via: .\dev.ps1 -Restart" -ForegroundColor Yellow
+        throw
+    }
+
+    $found = Get-ChildItem -Path $ToolsDir -Filter "dx.exe" -Recurse | Select-Object -First 1
+    if (-not $found) {
+        throw "Downloaded archive did not contain dx.exe"
+    }
+    return $found.FullName
+}
+
+function Import-MsvcEnv {
+    if ($env:LIB -and ($env:LIB -match "Windows Kits")) {
+        return
+    }
+    $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+    if (-not (Test-Path -LiteralPath $vswhere)) {
+        return
+    }
+    $vsPath = & $vswhere -latest -products * -requires Microsoft.VisualStudio.Component.VC.Tools.x86.x64 -property installationPath
+    if ([string]::IsNullOrWhiteSpace($vsPath)) {
+        return
+    }
+    $vcvars = Join-Path $vsPath "VC\Auxiliary\Build\vcvars64.bat"
+    if (-not (Test-Path -LiteralPath $vcvars)) {
+        return
+    }
+    $lines = cmd /c "`"$vcvars`" >nul 2>&1 && set"
+    foreach ($line in $lines) {
+        if ($line -match "^(LIB|LIBPATH|INCLUDE|PATH|WindowsSdkDir|WindowsSDKVersion|VCToolsInstallDir)=(.*)$") {
+            [System.Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], "Process")
+        }
+    }
+}
+
+if (-not $Release -and -not $Restart) {
+    $dxExe = Ensure-DxCli
+    Import-MsvcEnv
+    # Workaround for upstream dioxus-cli v0.7.10 bug: cached libdeps-*.a skips writing rlibs-*.txt,
+    # causing rust-lld to drop libstd/libcore on subsequent launches.
+    Get-ChildItem -Path (Join-Path $Root "target") -Filter "libdeps-*.a" -Recurse -ErrorAction SilentlyContinue |
+        Remove-Item -Force -ErrorAction SilentlyContinue
+    Write-Host "Starting Prism true in-process hot-reload via Subsecond ($dxExe)..." -ForegroundColor Cyan
+    Write-Host "UI edits & assets/ changes patch live without reopening the window." -ForegroundColor Green
+    Write-Host "Use '.\dev.ps1 -Restart' after structural changes (Cargo.toml, struct fields, enums)." -ForegroundColor DarkGray
+
+    Push-Location $Root
+    try {
+        & $dxExe serve --hot-patch --desktop --features hot-reload --profile hot-dev --skip-assets --open false
+        exit $LASTEXITCODE
+    } finally {
+        Pop-Location
+    }
 }
 
 $ProfileDir = if ($Release) { "release" } else { "debug" }
@@ -131,7 +219,7 @@ function Invoke-BuildAndRestart {
 $runningProc = $null
 $lastFingerprint = Get-SourceFingerprint
 
-Write-Host "Prism dev hot-reload started. Press 'r' to force rebuild, 'q' or Ctrl+C to stop." -ForegroundColor Yellow
+Write-Host "Prism dev restart-watcher started. Press 'r' to force rebuild, 'q' or Ctrl+C to stop." -ForegroundColor Yellow
 
 try {
     Invoke-BuildAndRestart -ProcessRef ([ref]$runningProc)

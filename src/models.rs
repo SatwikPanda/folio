@@ -285,6 +285,7 @@ impl Default for ProjectMeta {
 pub struct ProjectData {
     pub summary: ProjectSummary,
     pub files: Vec<String>,
+    pub folders: Vec<String>,
     pub meta: ProjectMeta,
 }
 
