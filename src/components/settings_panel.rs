@@ -892,14 +892,7 @@ pub fn render_settings_modal(
                 .flex()
                 .flex_row()
                 .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(11.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(TEXT_TERTIARY))
-                        .child("Prism Local"),
-                )
+                .justify_end()
                 .child(
                     div()
                         .text_size(px(11.0))

@@ -68,7 +68,7 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                         .flex()
                         .flex_col()
                         .gap(px(16.0))
-                        // Top row: Prism logo + collapse button
+                        // Top row: drag area + collapse button
                         .child(
                             div()
                                 .flex()
@@ -77,21 +77,6 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                 .justify_between()
                                 .px(px(8.0))
                                 .h(px(36.0))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(icon("prism_logo", 20.0, color(TEXT_PRIMARY)))
-                                        .child(
-                                            div()
-                                                .text_size(px(14.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(color(TEXT_PRIMARY))
-                                                .child("Prism"),
-                                        ),
-                                )
                                 .child(
                                     div()
                                         .flex_1()
@@ -467,7 +452,7 @@ fn render_projects_body(
                 div()
                     .text_size(px(13.0))
                     .text_color(color(TEXT_TERTIARY))
-                    .child("Start with a local LaTeX project on Prism"),
+                    .child("Start with a local LaTeX project"),
             )
             .child(
                 div()
@@ -619,7 +604,7 @@ fn render_projects_body(
                                                 .flex()
                                                 .items_center()
                                                 .justify_center()
-                                                .child(icon("prism_logo", 13.0, color(0xcacbcc))),
+                                                .child(icon("file_tex", 13.0, color(0x8b9094))),
                                         )
                                         .child(
                                             div()
@@ -714,7 +699,7 @@ fn render_projects_body(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .child(icon("prism_logo", 24.0, color(0xd4d5d8)))
+                                .child(icon("file_tex", 24.0, color(0x8b9094)))
                                 .child(
                                     div()
                                         .id(("grid-more", idx))

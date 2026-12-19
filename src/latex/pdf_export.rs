@@ -398,6 +398,13 @@ struct StyledAtom {
     is_newline: bool,
 }
 
+fn rgb_u32_to_pdf(rgb: u32) -> (f32, f32, f32) {
+    let r = ((rgb >> 16) & 0xff) as f32 / 255.0;
+    let g = ((rgb >> 8) & 0xff) as f32 / 255.0;
+    let b = (rgb & 0xff) as f32 / 255.0;
+    (r, g, b)
+}
+
 fn spans_to_atoms(
     spans: &[InlineSpan],
     base_font_size: f32,
@@ -405,6 +412,30 @@ fn spans_to_atoms(
     force_italic: bool,
     force_bold: bool,
     hidelinks: bool,
+) -> Vec<StyledAtom> {
+    spans_to_atoms_styled(
+        spans,
+        base_font_size,
+        base_color,
+        force_italic,
+        force_bold,
+        if hidelinks {
+            base_color
+        } else {
+            (0.11, 0.30, 0.85)
+        },
+        !hidelinks,
+    )
+}
+
+fn spans_to_atoms_styled(
+    spans: &[InlineSpan],
+    base_font_size: f32,
+    base_color: (f32, f32, f32),
+    force_italic: bool,
+    force_bold: bool,
+    link_color: (f32, f32, f32),
+    underline_links: bool,
 ) -> Vec<StyledAtom> {
     let mut atoms = Vec::new();
     for span in spans {
@@ -565,12 +596,8 @@ fn spans_to_atoms(
             } => atoms.push(StyledAtom {
                 font: PdfFont::TimesRoman,
                 font_size: base_font_size * (*size_scale),
-                color: if hidelinks {
-                    base_color
-                } else {
-                    (0.11, 0.30, 0.85)
-                },
-                underline: !hidelinks,
+                color: link_color,
+                underline: underline_links,
                 strike: false,
                 code_bg: false,
                 small_caps: false,
@@ -1042,7 +1069,14 @@ fn render_block_into_pdf(
 ) {
     let body_fs = style.base_font_size;
     let body_lh = body_fs * 1.24;
-    let black = (0.04, 0.04, 0.05);
+    let black = rgb_u32_to_pdf(style.text_color);
+    let sec_col = rgb_u32_to_pdf(style.section_color);
+    let lnk_col = if style.hidelinks {
+        black
+    } else {
+        rgb_u32_to_pdf(style.link_color)
+    };
+    let underline_links = !style.hidelinks && !style.colorlinks;
 
     match block {
         DocBlock::TitleBlock {
@@ -1130,7 +1164,11 @@ fn render_block_into_pdf(
         } => {
             let (fs, lh, gap_before) = match *level {
                 0 => (body_fs * 1.6, body_fs * 1.9, 7.0),
-                1 => (body_fs * 1.18, body_fs * 1.35, 4.5),
+                1 => (
+                    body_fs * 1.18,
+                    body_fs * 1.35,
+                    style.section_before_pt.unwrap_or(4.5),
+                ),
                 2 => (body_fs * 1.08, body_fs * 1.28, 3.5),
                 _ => (body_fs * 1.02, body_fs * 1.22, 2.5),
             };
@@ -1144,8 +1182,15 @@ fn render_block_into_pdf(
                 full_spans.push(InlineSpan::Bold(format!("{n}  ")));
             }
             full_spans.extend(spans.iter().cloned());
-            let atoms =
-                spans_to_atoms(&full_spans, fs, (0.0, 0.0, 0.0), false, true, style.hidelinks);
+            let atoms = spans_to_atoms_styled(
+                &full_spans,
+                fs,
+                sec_col,
+                false,
+                true,
+                lnk_col,
+                underline_links,
+            );
             for line in wrap_atoms(&atoms, w) {
                 pdf.ensure_space(lh);
                 pdf.draw_styled_runs(x, pdf.y - fs, &line);
@@ -1153,15 +1198,31 @@ fn render_block_into_pdf(
             }
             if has_rule {
                 let rule_y = pdf.y + (lh - fs) - 2.0;
-                pdf.draw_line(x, rule_y, x + w, rule_y, 0.55, 0.0, 0.0, 0.0);
-                pdf.y -= 3.8;
+                pdf.draw_line(
+                    x,
+                    rule_y,
+                    x + w,
+                    rule_y,
+                    0.55,
+                    sec_col.0,
+                    sec_col.1,
+                    sec_col.2,
+                );
+                pdf.y -= style.section_after_pt.unwrap_or(3.8);
             } else {
-                pdf.y -= 2.5;
+                pdf.y -= style.section_after_pt.unwrap_or(2.5);
             }
         }
         DocBlock::Paragraph(spans) => {
-            let atoms =
-                spans_to_atoms(spans, body_fs, black, force_italic, false, style.hidelinks);
+            let atoms = spans_to_atoms_styled(
+                spans,
+                body_fs,
+                black,
+                force_italic,
+                false,
+                lnk_col,
+                underline_links,
+            );
             for line in wrap_atoms(&atoms, w) {
                 let line_max_fs = line
                     .iter()
@@ -1178,7 +1239,63 @@ fn render_block_into_pdf(
                 pdf.draw_styled_runs(draw_x, pdf.y - line_max_fs, &line);
                 pdf.y -= line_h;
             }
-            pdf.y -= if compact_parent { 1.0 } else { 3.5 };
+            pdf.y -= if compact_parent {
+                1.0
+            } else {
+                style.parskip_pt.unwrap_or(3.5)
+            };
+        }
+        DocBlock::SplitRow { left, right } => {
+            let left_atoms = spans_to_atoms_styled(
+                left,
+                body_fs,
+                black,
+                force_italic,
+                false,
+                lnk_col,
+                underline_links,
+            );
+            let right_atoms = spans_to_atoms_styled(
+                right,
+                body_fs,
+                black,
+                force_italic,
+                false,
+                lnk_col,
+                underline_links,
+            );
+            let right_lines = wrap_atoms(&right_atoms, (w * 0.45).max(60.0));
+            let right_w = right_lines
+                .first()
+                .map(|r| runs_width(r))
+                .unwrap_or(0.0);
+            let left_max_w = (w - right_w - 8.0).max(w * 0.45);
+            let left_lines = wrap_atoms(&left_atoms, left_max_w);
+            let row_fs = left_lines
+                .first()
+                .into_iter()
+                .chain(right_lines.first())
+                .flatten()
+                .map(|r| r.font_size)
+                .fold(body_fs * 0.9, f32::max);
+            let line_h = row_fs * 1.24;
+            pdf.ensure_space(line_h);
+            if let Some(first_left) = left_lines.first() {
+                pdf.draw_styled_runs(x, pdf.y - row_fs, first_left);
+            }
+            if let Some(first_right) = right_lines.first() {
+                let rw = runs_width(first_right);
+                pdf.draw_styled_runs(x + (w - rw).max(0.0), pdf.y - row_fs, first_right);
+            }
+            pdf.y -= line_h;
+            for extra in left_lines.iter().skip(1) {
+                let e_fs = extra.iter().map(|r| r.font_size).fold(body_fs * 0.85, f32::max);
+                let e_lh = e_fs * 1.24;
+                pdf.ensure_space(e_lh);
+                pdf.draw_styled_runs(x, pdf.y - e_fs, extra);
+                pdf.y -= e_lh;
+            }
+            pdf.y -= 0.5;
         }
         DocBlock::DisplayMath { lines, number } => {
             pdf.y -= 2.0;
@@ -1468,6 +1585,9 @@ fn render_block_into_pdf(
         }
         DocBlock::VSpace(pt) => {
             pdf.y -= (pt * 0.75).clamp(0.0, 36.0);
+        }
+        DocBlock::PageBreak => {
+            pdf.new_page();
         }
         DocBlock::MultiCols { cols, blocks } => {
             let col_count = (*cols).max(1);
@@ -2074,6 +2194,64 @@ A & 42 \\
             generate_builtin_pdf_bytes_with_page_size(Path::new("."), SAMPLE_RESUME_TEX, PageSize::A3);
         let a3_text = String::from_utf8_lossy(&a3_bytes);
         assert!(a3_text.contains("/MediaBox [0 0 842 1191]"));
+    }
+
+    #[test]
+    fn generates_satwik_resume_two_pages_with_accent_and_split_rows() {
+        let tex = r#"
+\documentclass[10pt,a4paper]{article}
+\usepackage[a4paper,margin=0.58in,top=0.52in,bottom=0.52in]{geometry}
+\usepackage{xcolor}
+\usepackage{titlesec}
+\usepackage{hyperref}
+\definecolor{ink}{HTML}{202938}
+\definecolor{accent}{HTML}{263D63}
+\hypersetup{colorlinks=true, urlcolor=accent}
+\setlength{\parskip}{0pt}
+\titleformat{\section}{\large\bfseries\color{accent}}{}{0pt}{}[\vspace{-2pt}\titlerule]
+\titlespacing*{\section}{0pt}{7pt}{4pt}
+\setlist[itemize]{leftmargin=1.15em, itemsep=1pt, topsep=2pt, parsep=0pt}
+\color{ink}
+\newcommand{\resumeentry}[4]{%
+  \needspace{3\baselineskip}%
+  \textbf{#1}\hfill{\small #2}\\[-1pt]
+  {\small\itshape #3}\hfill{\small\itshape #4}\par\vspace{-2pt}
+}
+\newcommand{\skillline}[2]{\textbf{#1:} #2\par}
+\begin{document}
+\begin{center}
+  {\fontsize{23}{25}\selectfont\bfseries Satwik Kumar Panda}\\[4pt]
+  \href{https://github.com/SatwikPanda}{GitHub}
+\end{center}
+\section{Professional Summary}
+Tech generalist building end-to-end systems.
+\section{Agent Summary}
+\small
+\skillline{Languages}{Rust, SQL, TypeScript}
+\normalsize
+\section{Experience}
+\resumeentry{Pangaea (Freelance)}{May 2026 -- Present}{Remote Freelance Developer}{Remote}
+\begin{itemize}
+  \item Built responsive e-commerce storefronts.
+\end{itemize}
+\newpage
+\section{Education}
+\textbf{B.Tech in CS}\hfill{2024 -- 2028}\\[-1pt]
+{\small\itshape KIIT, India}
+\end{document}
+"#;
+        let doc = parse_document(tex);
+        let pages = crate::components::pdf_preview::paginate_blocks(
+            &doc.blocks,
+            &doc.style,
+            PageSize::A4,
+            0,
+        );
+        assert_eq!(pages.len(), 2, "newpage must split into 2 pages");
+        let pdf_bytes = generate_builtin_pdf_bytes_with_page_size(Path::new("."), tex, PageSize::A4);
+        assert!(pdf_bytes.starts_with(b"%PDF-1.4"));
+        let text = String::from_utf8_lossy(&pdf_bytes);
+        assert!(text.contains("/Count 2"), "exported PDF must have 2 pages");
     }
 
     #[test]

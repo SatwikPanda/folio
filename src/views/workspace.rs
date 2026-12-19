@@ -761,6 +761,8 @@ pub fn render_workspace(
                             scroll_x: ws.pdf_scroll_x,
                             scroll_y: ws.pdf_scroll_y,
                             viewport_size: ws.pdf_viewport_size.clone(),
+                            zoom_slider_bounds: ws.pdf_zoom_slider_bounds.clone(),
+                            effective_zoom_pct: ws.effective_zoom_percent(window_width),
                             page_placements: ws.pdf_page_placements.clone(),
                             selection_highlights: ws
                                 .pdf_selection_rects
@@ -853,6 +855,15 @@ pub fn render_workspace(
                                             w.zoom = zoom_step(w.zoom, false);
                                         }
                                         cx.notify();
+                                    });
+                                })
+                            },
+                            on_zoom_slider_down: {
+                                let e = app_entity.clone();
+                                Rc::new(move |ev, _, cx| {
+                                    let mx = f32::from(ev.position.x);
+                                    e.update(cx, |this, cx| {
+                                        this.start_zoom_slider_drag(mx, cx);
                                     });
                                 })
                             },
@@ -1057,7 +1068,7 @@ fn render_left_sidebar(
                                         this.go_to_dashboard(cx);
                                     }),
                                 )
-                                .child(icon("prism_logo", 20.0, color(TEXT_PRIMARY))),
+                                .child(icon("chevron_left", 16.0, color(TEXT_SECONDARY))),
                         )
                         .child(
                             div()
@@ -2226,7 +2237,7 @@ pub fn render_workspace_overlays(
 }
 
 pub fn zoom_step(current: ZoomLevel, zoom_in: bool) -> ZoomLevel {
-    let steps = [50, 75, 100, 150, 200, 300, 400];
+    let steps = [50, 60, 75, 90, 100, 115, 125, 150, 175, 200, 250, 300, 350, 400];
     let cur_pct = match current {
         ZoomLevel::Fit => 100,
         ZoomLevel::Percent(p) => p,

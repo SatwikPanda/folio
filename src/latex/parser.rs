@@ -1,3 +1,5 @@
+use std::collections::HashMap;
+
 use chrono::Local;
 
 use crate::models::{DiagnosticItem, DiagnosticSeverity, DocumentStats, OutlineEntry};
@@ -12,6 +14,16 @@ pub struct DocStyle {
     pub section_has_rule: bool,
     pub section_unnumbered: bool,
     pub hidelinks: bool,
+    pub colorlinks: bool,
+    pub text_color: u32,
+    pub section_color: u32,
+    pub link_color: u32,
+    pub parskip_pt: Option<f32>,
+    pub section_before_pt: Option<f32>,
+    pub section_after_pt: Option<f32>,
+    pub list_compact: bool,
+    pub list_itemsep_pt: Option<f32>,
+    pub list_left_margin_pt: Option<f32>,
 }
 
 impl Default for DocStyle {
@@ -25,6 +37,16 @@ impl Default for DocStyle {
             section_has_rule: false,
             section_unnumbered: false,
             hidelinks: false,
+            colorlinks: false,
+            text_color: 0x1b1c1e,
+            section_color: 0x000000,
+            link_color: 0x1d4ed8,
+            parskip_pt: None,
+            section_before_pt: None,
+            section_after_pt: None,
+            list_compact: false,
+            list_itemsep_pt: None,
+            list_left_margin_pt: None,
         }
     }
 }
@@ -105,6 +127,10 @@ pub enum DocBlock {
         line: usize,
     },
     Paragraph(Vec<InlineSpan>),
+    SplitRow {
+        left: Vec<InlineSpan>,
+        right: Vec<InlineSpan>,
+    },
     DisplayMath {
         lines: Vec<String>,
         number: Option<usize>,
@@ -138,6 +164,7 @@ pub enum DocBlock {
     },
     Rule,
     VSpace(f32),
+    PageBreak,
     MultiCols {
         cols: usize,
         blocks: Vec<DocBlock>,
@@ -508,7 +535,22 @@ fn format_today() -> String {
 }
 
 fn parse_length_pt(raw: &str) -> Option<f32> {
+    parse_length_pt_with_base(raw, 10.5)
+}
+
+fn parse_length_pt_with_base(raw: &str, base_fs: f32) -> Option<f32> {
     let s = raw.trim();
+    if let Some(v) = s.strip_suffix("\\baselineskip") {
+        let num = v.trim();
+        let mult = if num.is_empty() {
+            1.0
+        } else if num == "-" {
+            -1.0
+        } else {
+            num.parse::<f32>().ok()?
+        };
+        return Some(mult * base_fs * 1.2);
+    }
     if let Some(v) = s.strip_suffix("in") {
         v.trim().parse::<f32>().ok().map(|n| n * 72.0)
     } else if let Some(v) = s.strip_suffix("cm") {
@@ -517,9 +559,79 @@ fn parse_length_pt(raw: &str) -> Option<f32> {
         v.trim().parse::<f32>().ok().map(|n| n * 2.83465)
     } else if let Some(v) = s.strip_suffix("pt") {
         v.trim().parse::<f32>().ok()
+    } else if let Some(v) = s.strip_suffix("em") {
+        v.trim().parse::<f32>().ok().map(|n| n * base_fs)
+    } else if let Some(v) = s.strip_suffix("ex") {
+        v.trim().parse::<f32>().ok().map(|n| n * base_fs * 0.5)
     } else {
         None
     }
+}
+
+fn resolve_named_color(name: &str, colors: &HashMap<String, u32>) -> Option<u32> {
+    let key = name.trim();
+    if let Some(&hex) = colors.get(key) {
+        return Some(hex);
+    }
+    match key.to_ascii_lowercase().as_str() {
+        "black" => Some(0x000000),
+        "white" => Some(0xffffff),
+        "blue" => Some(0x1d4ed8),
+        "gray" | "grey" => Some(0x6b7280),
+        "darkgray" | "darkgrey" => Some(0x374151),
+        "navy" => Some(0x1e3a8a),
+        _ => None,
+    }
+}
+
+fn parse_defined_colors(preamble: &str) -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    let mut search_from = 0usize;
+    while let Some(rel) = preamble[search_from..].find("\\definecolor") {
+        let mut cursor = search_from + rel + "\\definecolor".len();
+        let bytes = preamble.as_bytes();
+        let mut args: Vec<&str> = Vec::with_capacity(3);
+        for _ in 0..3 {
+            while cursor < preamble.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < preamble.len()
+                && bytes[cursor] == b'{'
+                && let Some(end) = find_matching_brace(preamble, cursor)
+            {
+                args.push(preamble[cursor + 1..end].trim());
+                cursor = end + 1;
+            } else {
+                break;
+            }
+        }
+        if args.len() == 3 {
+            let name = args[0];
+            let model = args[1];
+            let spec = args[2];
+            if model.eq_ignore_ascii_case("html") {
+                let hex_str = spec.trim().trim_start_matches('#');
+                if hex_str.len() == 6
+                    && let Ok(val) = u32::from_str_radix(hex_str, 16)
+                {
+                    map.insert(name.to_string(), val);
+                }
+            } else if model.eq_ignore_ascii_case("rgb") {
+                let nums: Vec<Option<u8>> = spec
+                    .split(',')
+                    .map(|p| p.trim().parse::<u8>().ok())
+                    .collect();
+                if nums.len() == 3
+                    && let (Some(r), Some(g), Some(b)) = (nums[0], nums[1], nums[2])
+                {
+                    let val = ((r as u32) << 16) | ((g as u32) << 8) | (b as u32);
+                    map.insert(name.to_string(), val);
+                }
+            }
+        }
+        search_from = search_from + rel + "\\definecolor".len();
+    }
+    map
 }
 
 fn apply_geometry_options(opts: &str, style: &mut DocStyle) {
@@ -631,6 +743,187 @@ fn extract_metadata(source: &str) -> DocMetadata {
         apply_geometry_options(&geom, &mut meta.style);
     }
 
+    // Extract preamble slice for colors, hyperref, spacing, and list defaults.
+    let preamble = cleaned
+        .find("\\begin{document}")
+        .map(|i| &cleaned[..i])
+        .unwrap_or(&cleaned);
+    let color_table = parse_defined_colors(preamble);
+    let base_fs = meta.style.base_font_size;
+
+    // Parse preamble `\color{<name>}`
+    for line in preamble.lines() {
+        let t = line.trim();
+        if let Some(rest) = t.strip_prefix("\\color")
+            && rest.trim_start().starts_with('{')
+            && let Some(name) = extract_command_arg_multiline(t, "\\color")
+            && let Some(rgb) = resolve_named_color(&name, &color_table)
+        {
+            meta.style.text_color = rgb;
+        }
+    }
+
+    // Parse `\hypersetup{...}`
+    if let Some(hs) = extract_command_arg_multiline(preamble, "\\hypersetup") {
+        for part in hs.split(',') {
+            if let Some((k, v)) = part.split_once('=') {
+                let key = k.trim();
+                let val = v.trim();
+                match key {
+                    "colorlinks" => {
+                        meta.style.colorlinks = val.eq_ignore_ascii_case("true");
+                    }
+                    "hidelinks" => {
+                        meta.style.hidelinks = val.eq_ignore_ascii_case("true");
+                    }
+                    "urlcolor" | "linkcolor" => {
+                        if let Some(rgb) = resolve_named_color(val, &color_table) {
+                            meta.style.link_color = rgb;
+                        }
+                    }
+                    _ => {}
+                }
+            } else if part.trim().eq_ignore_ascii_case("hidelinks") {
+                meta.style.hidelinks = true;
+            }
+        }
+    }
+
+    // Parse `\setlength{\parskip}{<len>}`
+    {
+        let mut search_from = 0usize;
+        while let Some(rel) = preamble[search_from..].find("\\setlength") {
+            let mut cursor = search_from + rel + "\\setlength".len();
+            let bytes = preamble.as_bytes();
+            let mut args: Vec<&str> = Vec::with_capacity(2);
+            for _ in 0..2 {
+                while cursor < preamble.len() && bytes[cursor].is_ascii_whitespace() {
+                    cursor += 1;
+                }
+                if cursor < preamble.len()
+                    && bytes[cursor] == b'{'
+                    && let Some(end) = find_matching_brace(preamble, cursor)
+                {
+                    args.push(preamble[cursor + 1..end].trim());
+                    cursor = end + 1;
+                } else {
+                    break;
+                }
+            }
+            if args.len() == 2 && args[0] == "\\parskip" {
+                if let Some(pt) = parse_length_pt_with_base(args[1], base_fs) {
+                    meta.style.parskip_pt = Some(pt.max(0.0));
+                }
+            }
+            search_from = search_from + rel + "\\setlength".len();
+        }
+    }
+
+    // Parse `\titlespacing*{\section}{left}{before}{after}`
+    if let Some(ts_pos) = preamble.find("\\titlespacing") {
+        let mut cursor = ts_pos + "\\titlespacing".len();
+        let bytes = preamble.as_bytes();
+        if cursor < preamble.len() && bytes[cursor] == b'*' {
+            cursor += 1;
+        }
+        let mut braced_args: Vec<&str> = Vec::with_capacity(4);
+        for _ in 0..4 {
+            while cursor < preamble.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if cursor < preamble.len()
+                && bytes[cursor] == b'{'
+                && let Some(end) = find_matching_brace(preamble, cursor)
+            {
+                braced_args.push(preamble[cursor + 1..end].trim());
+                cursor = end + 1;
+            } else {
+                break;
+            }
+        }
+        if braced_args.first().copied() == Some("\\section") {
+            if let Some(before) = braced_args
+                .get(2)
+                .and_then(|s| parse_length_pt_with_base(s, base_fs))
+            {
+                meta.style.section_before_pt = Some(before.max(0.0));
+            }
+            if let Some(after) = braced_args
+                .get(3)
+                .and_then(|s| parse_length_pt_with_base(s, base_fs))
+            {
+                meta.style.section_after_pt = Some(after.max(0.0));
+            }
+        }
+    }
+
+    // Parse `\setlist[itemize]{...}` or `\setlist{...}`
+    {
+        let mut search_from = 0usize;
+        while let Some(rel) = preamble[search_from..].find("\\setlist") {
+            let mut cursor = search_from + rel + "\\setlist".len();
+            let bytes = preamble.as_bytes();
+            while cursor < preamble.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            let mut target_ok = true;
+            if cursor < preamble.len()
+                && bytes[cursor] == b'['
+                && let Some(rel_close) = preamble[cursor..].find(']')
+            {
+                let target = preamble[cursor + 1..cursor + rel_close].trim();
+                target_ok = target.is_empty() || target.contains("itemize");
+                cursor += rel_close + 1;
+            }
+            while cursor < preamble.len() && bytes[cursor].is_ascii_whitespace() {
+                cursor += 1;
+            }
+            if target_ok
+                && cursor < preamble.len()
+                && bytes[cursor] == b'{'
+                && let Some(end) = find_matching_brace(preamble, cursor)
+            {
+                let opts = &preamble[cursor + 1..end];
+                for part in opts.split(',') {
+                    let trimmed = part.trim();
+                    if trimmed == "noitemsep" || trimmed == "nosep" {
+                        meta.style.list_compact = true;
+                        meta.style.list_itemsep_pt = Some(0.0);
+                    } else if let Some((k, v)) = trimmed.split_once('=') {
+                        let key = k.trim();
+                        let val = v.trim();
+                        match key {
+                            "itemsep" => {
+                                if let Some(pt) = parse_length_pt_with_base(val, base_fs) {
+                                    meta.style.list_itemsep_pt = Some(pt.max(0.0));
+                                    if pt <= 2.0 {
+                                        meta.style.list_compact = true;
+                                    }
+                                }
+                            }
+                            "parsep" | "topsep" => {
+                                if let Some(pt) = parse_length_pt_with_base(val, base_fs)
+                                    && pt <= 2.0
+                                {
+                                    meta.style.list_compact = true;
+                                }
+                            }
+                            "leftmargin" => {
+                                if val == "*" {
+                                    meta.style.list_left_margin_pt = Some(12.0);
+                                } else if let Some(pt) = parse_length_pt_with_base(val, base_fs) {
+                                    meta.style.list_left_margin_pt = Some(pt.max(0.0));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            search_from = search_from + rel + "\\setlist".len();
+        }
+    }
+
     // Parse \titleformat{\section}{fmt}{label}{sep}{before}[after]
     if let Some(tf_pos) = cleaned.find("\\titleformat") {
         let mut cursor = tf_pos + "\\titleformat".len();
@@ -662,6 +955,12 @@ fn extract_metadata(source: &str) -> DocMetadata {
             String::new()
         };
         if braced_args.first().map(|s| s.trim()) == Some("\\section") {
+            if let Some(fmt) = braced_args.get(1)
+                && let Some(col_name) = extract_command_arg_multiline(fmt, "\\color")
+                && let Some(rgb) = resolve_named_color(&col_name, &color_table)
+            {
+                meta.style.section_color = rgb;
+            }
             if braced_args
                 .get(2)
                 .map(|s| s.trim().is_empty())
@@ -869,6 +1168,17 @@ fn is_suppressed_command_line(trimmed: &str) -> bool {
         "\\fancyhf",
         "\\pagenumbering",
         "\\titleformat",
+        "\\titlespacing",
+        "\\setlist",
+        "\\definecolor",
+        "\\hypersetup",
+        "\\ifdefined",
+        "\\fi",
+        "\\pdfgentounicode",
+        "\\input",
+        "\\needspace",
+        "\\selectfont",
+        "\\color",
         "\\hspace",
         "\\centering",
         "\\raggedright",
@@ -884,10 +1194,6 @@ fn is_suppressed_command_line(trimmed: &str) -> bool {
         "\\bigskip",
         "\\hfill",
         "\\vfill",
-        "\\clearpage",
-        "\\cleardoublepage",
-        "\\newpage",
-        "\\pagebreak",
         "\\nopagebreak",
         "\\tableofcontents",
         "\\listoffigures",
@@ -928,6 +1234,232 @@ fn parse_vspace_pt(trimmed: &str) -> Option<f32> {
     None
 }
 
+fn is_pagebreak_line(trimmed: &str) -> bool {
+    for kw in ["\\newpage", "\\clearpage", "\\cleardoublepage", "\\pagebreak"] {
+        if let Some(rest) = trimmed.strip_prefix(kw)
+            && (rest.is_empty()
+                || rest.starts_with(' ')
+                || rest.starts_with('[')
+                || rest.starts_with('\t'))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Splits a string on `\par` control words (ignoring `\paragraph`, `\part`, etc.).
+fn split_on_par_cmd(text: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && text[i..].starts_with("\\par") {
+            let after = i + 4;
+            let boundary_ok = after >= bytes.len() || !bytes[after].is_ascii_alphabetic();
+            if boundary_ok {
+                parts.push(&text[start..i]);
+                i = after;
+                while i < bytes.len() && bytes[i] == b' ' {
+                    i += 1;
+                }
+                start = i;
+                continue;
+            }
+        }
+        let ch = text[i..].chars().next().unwrap();
+        i += ch.len_utf8();
+    }
+    parts.push(&text[start..]);
+    parts
+}
+
+/// Splits a paragraph chunk on top-level `\\` (with optional `[...]`).
+fn split_on_top_level_linebreak(text: &str) -> Vec<&str> {
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    let mut brace_depth = 0i32;
+    let mut in_math = false;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if !in_math && brace_depth == 0 && i + 1 < bytes.len() && bytes[i + 1] == b'\\' {
+                lines.push(&text[start..i]);
+                i += 2;
+                if i < bytes.len()
+                    && bytes[i] == b'['
+                    && let Some(rel_end) = text[i..].find(']')
+                {
+                    i += rel_end + 1;
+                }
+                start = i;
+                continue;
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'$' {
+            in_math = !in_math;
+        } else if !in_math {
+            if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                brace_depth = (brace_depth - 1).max(0);
+            }
+        }
+        i += 1;
+    }
+    lines.push(&text[start..]);
+    lines
+}
+
+/// Finds the first top-level `\hfill` outside braces and math.
+fn find_top_level_hfill(text: &str) -> Option<(usize, usize)> {
+    let mut brace_depth = 0i32;
+    let mut in_math = false;
+    let bytes = text.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if !in_math && brace_depth == 0 && text[i..].starts_with("\\hfill") {
+                let after = i + 6;
+                if after >= bytes.len() || !bytes[after].is_ascii_alphabetic() {
+                    return Some((i, after));
+                }
+            }
+            if i + 1 < bytes.len() {
+                i += 2;
+                continue;
+            }
+        }
+        if b == b'$' {
+            in_math = !in_math;
+        } else if !in_math {
+            if b == b'{' {
+                brace_depth += 1;
+            } else if b == b'}' {
+                brace_depth = (brace_depth - 1).max(0);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn strip_leading_and_trailing_vspace(mut s: &str, base_fs: f32) -> (&str, Option<f32>) {
+    let mut trailing_vspace: Option<f32> = None;
+    loop {
+        let trimmed = s.trim();
+        if let Some(pos) = trimmed.rfind("\\vspace") {
+            let tail = &trimmed[pos..];
+            if let Some(arg) = extract_command_arg(tail, "\\vspace*")
+                .or_else(|| extract_command_arg(tail, "\\vspace"))
+            {
+                let brace_pos = tail.find('{').unwrap_or(0);
+                if let Some(end) = find_matching_brace(tail, brace_pos) {
+                    if tail[end + 1..].trim().is_empty() {
+                        if let Some(pt) = parse_length_pt_with_base(&arg, base_fs)
+                            && pt > 0.5
+                        {
+                            trailing_vspace = Some(pt);
+                        }
+                        s = trimmed[..pos].trim_end();
+                        continue;
+                    }
+                }
+            }
+        }
+        break;
+    }
+    loop {
+        let trimmed = s.trim();
+        if trimmed.starts_with("\\vspace")
+            && let Some(brace_pos) = trimmed.find('{')
+            && let Some(end) = find_matching_brace(trimmed, brace_pos)
+        {
+            s = trimmed[end + 1..].trim_start();
+            continue;
+        }
+        break;
+    }
+    (s.trim(), trailing_vspace)
+}
+
+fn strip_needspace_prefix(mut s: &str) -> &str {
+    loop {
+        let trimmed = s.trim_start();
+        if trimmed.starts_with("\\needspace")
+            && let Some(brace_pos) = trimmed.find('{')
+            && let Some(end) = find_matching_brace(trimmed, brace_pos)
+        {
+            s = trimmed[end + 1..].trim_start();
+            continue;
+        }
+        break;
+    }
+    s
+}
+
+fn flush_paragraph_buffer(
+    buf: &mut Vec<String>,
+    out: &mut Vec<DocBlock>,
+    base_fs: f32,
+    size_scale: f32,
+) {
+    if buf.is_empty() {
+        return;
+    }
+    let joined = buf.join(" ");
+    buf.clear();
+
+    for raw_chunk in split_on_par_cmd(&joined) {
+        let chunk = strip_needspace_prefix(raw_chunk);
+        let (chunk, trailing_vs) = strip_leading_and_trailing_vspace(chunk, base_fs);
+        if !chunk.is_empty() {
+            if find_top_level_hfill(chunk).is_some() {
+                for subline in split_on_top_level_linebreak(chunk) {
+                    let sub = subline.trim();
+                    if sub.is_empty() {
+                        continue;
+                    }
+                    if let Some((hf_start, hf_end)) = find_top_level_hfill(sub) {
+                        let left_raw = sub[..hf_start].trim();
+                        let right_raw = sub[hf_end..].trim();
+                        let left =
+                            parse_inline_spans_with_scope(left_raw, base_fs, size_scale);
+                        let right =
+                            parse_inline_spans_with_scope(right_raw, base_fs, size_scale);
+                        if !left.is_empty() || !right.is_empty() {
+                            out.push(DocBlock::SplitRow { left, right });
+                        }
+                    } else {
+                        let spans = parse_inline_spans_with_scope(sub, base_fs, size_scale);
+                        if !spans.is_empty() {
+                            out.push(DocBlock::Paragraph(spans));
+                        }
+                    }
+                }
+            } else {
+                let spans = parse_inline_spans_with_scope(chunk, base_fs, size_scale);
+                if !spans.is_empty() {
+                    out.push(DocBlock::Paragraph(spans));
+                }
+            }
+        }
+        if let Some(pt) = trailing_vs
+            && pt > 0.5
+        {
+            out.push(DocBlock::VSpace(pt));
+        }
+    }
+}
+
 fn parse_block_slice(
     lines: &[(usize, &str)],
     start: usize,
@@ -938,16 +1470,11 @@ fn parse_block_slice(
     let mut blocks = Vec::new();
     let mut idx = start;
     let mut para_buf: Vec<String> = Vec::new();
+    let mut block_size_scale: f32 = 1.0;
+    let base_fs = meta.style.base_font_size;
 
-    let flush_para = |buf: &mut Vec<String>, out: &mut Vec<DocBlock>| {
-        if !buf.is_empty() {
-            let joined = buf.join(" ");
-            let spans = parse_inline_spans(&joined);
-            if !spans.is_empty() {
-                out.push(DocBlock::Paragraph(spans));
-            }
-            buf.clear();
-        }
+    let flush_para = |buf: &mut Vec<String>, out: &mut Vec<DocBlock>, scale: f32| {
+        flush_paragraph_buffer(buf, out, base_fs, scale);
     };
 
     while idx < lines.len() {
@@ -957,12 +1484,32 @@ fn parse_block_slice(
         if let Some(end_env) = stop_env
             && trimmed.starts_with(&format!("\\end{{{end_env}}}"))
         {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
             return (blocks, idx + 1);
         }
 
         if trimmed.is_empty() {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
+            idx += 1;
+            continue;
+        }
+
+        // Standalone size switch (e.g. `\small`, `\normalsize`)
+        if let Some(cmd_name) = trimmed.strip_prefix('\\')
+            && !cmd_name.is_empty()
+            && cmd_name.bytes().all(|b| b.is_ascii_alphabetic())
+            && let Some(new_scale) = size_command_scale(cmd_name)
+        {
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
+            block_size_scale = new_scale;
+            idx += 1;
+            continue;
+        }
+
+        // Explicit page break
+        if is_pagebreak_line(trimmed) {
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
+            blocks.push(DocBlock::PageBreak);
             idx += 1;
             continue;
         }
@@ -972,7 +1519,7 @@ fn parse_block_slice(
             if let Some(pt) = parse_vspace_pt(trimmed)
                 && pt > 0.5
             {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 blocks.push(DocBlock::VSpace(pt));
             }
             idx += 1;
@@ -986,7 +1533,7 @@ fn parse_block_slice(
 
         // `\maketitle`
         if trimmed == "\\maketitle" || trimmed.starts_with("\\maketitle ") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
             if let Some(ref title_raw) = meta.title {
                 let title = parse_inline_spans(title_raw);
                 let author = meta
@@ -1015,7 +1562,7 @@ fn parse_block_slice(
             || trimmed.starts_with("\\rule{")
             || trimmed.starts_with("\\rule[")
         {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
             blocks.push(DocBlock::Rule);
             idx += 1;
             continue;
@@ -1026,7 +1573,7 @@ fn parse_block_slice(
             try_parse_heading(trimmed, line_no, &meta.style, counters)
             && consumed
         {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
             blocks.push(heading_block);
             idx += 1;
             continue;
@@ -1036,7 +1583,7 @@ fn parse_block_slice(
         if let Some(cap_raw) = extract_command_arg(trimmed, "\\caption*")
             .or_else(|| extract_command_arg(trimmed, "\\caption"))
         {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
             let label = match counters.float_stack.last() {
                 Some(FloatKind::Table) => {
                     counters.table += 1;
@@ -1057,7 +1604,7 @@ fn parse_block_slice(
 
         // Display math `\[ ... \]`
         if trimmed.starts_with("\\[") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
             let mut math_lines = Vec::new();
             let after = trimmed.trim_start_matches("\\[").trim();
             if let Some(end_pos) = after.find("\\]") {
@@ -1096,7 +1643,7 @@ fn parse_block_slice(
 
         // Display math `$$ ... $$`
         if trimmed.starts_with("$$") {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
             let mut math_lines = Vec::new();
             let after = trimmed.trim_start_matches("$$").trim();
             if let Some(end_pos) = after.find("$$") {
@@ -1133,7 +1680,7 @@ fn parse_block_slice(
             && let Some(env_name) = extract_command_arg(trimmed, "\\begin")
         {
             if is_display_math_env(&env_name) {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let (raw_math, next_idx) = collect_raw_env(lines, idx, &env_name, true);
                 idx = next_idx;
                 let suppress_num = env_name.ends_with('*')
@@ -1157,7 +1704,7 @@ fn parse_block_slice(
             }
 
             if env_name == "verbatim" || env_name == "lstlisting" {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let (raw_code, next_idx) = collect_raw_env(lines, idx, &env_name, false);
                 idx = next_idx;
                 blocks.push(DocBlock::Verbatim(raw_code));
@@ -1165,7 +1712,7 @@ fn parse_block_slice(
             }
 
             if env_name == "abstract" {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let (inner, next_idx) =
                     parse_block_slice(lines, idx + 1, Some("abstract"), meta, counters);
                 blocks.push(DocBlock::Abstract(inner));
@@ -1174,7 +1721,7 @@ fn parse_block_slice(
             }
 
             if env_name == "quote" || env_name == "quotation" {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let (inner, next_idx) =
                     parse_block_slice(lines, idx + 1, Some(&env_name), meta, counters);
                 blocks.push(DocBlock::Quote(inner));
@@ -1183,7 +1730,7 @@ fn parse_block_slice(
             }
 
             if env_name == "itemize" || env_name == "enumerate" || env_name == "description" {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let (list_block, next_idx) =
                     parse_list_env(lines, idx, &env_name, meta, counters);
                 blocks.push(list_block);
@@ -1192,7 +1739,7 @@ fn parse_block_slice(
             }
 
             if let Some((display_kind, italic_body, is_proof)) = theorem_env_info(&env_name) {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let opt_title = extract_optional_after_begin(trimmed, &env_name);
                 let (inner, next_idx) =
                     parse_block_slice(lines, idx + 1, Some(&env_name), meta, counters);
@@ -1219,7 +1766,7 @@ fn parse_block_slice(
                 || env_name == "table"
                 || env_name == "table*"
             {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let kind = if env_name.starts_with("table") {
                     FloatKind::Table
                 } else {
@@ -1235,7 +1782,7 @@ fn parse_block_slice(
             }
 
             if env_name == "multicols" {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let after_begin = trimmed
                     .strip_prefix("\\begin{multicols}")
                     .unwrap_or("")
@@ -1259,7 +1806,7 @@ fn parse_block_slice(
             }
 
             if env_name == "center" {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let (inner, next_idx) =
                     parse_block_slice(lines, idx + 1, Some("center"), meta, counters);
                 if !inner.is_empty() {
@@ -1270,7 +1817,7 @@ fn parse_block_slice(
             }
 
             if env_name == "flushleft" || env_name == "flushright" {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let (inner, next_idx) =
                     parse_block_slice(lines, idx + 1, Some(&env_name), meta, counters);
                 blocks.extend(inner);
@@ -1279,7 +1826,7 @@ fn parse_block_slice(
             }
 
             if env_name == "minipage" {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let mut row_cols: Vec<Vec<DocBlock>> = Vec::new();
                 let mut cur_idx = idx;
                 while cur_idx < lines.len() {
@@ -1321,7 +1868,7 @@ fn parse_block_slice(
             }
 
             if env_name == "tabular" || env_name == "tabular*" {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let (table_block, trailing_vspace, next_idx) =
                     parse_tabular_env(lines, idx, &env_name);
                 if let Some(tb) = table_block {
@@ -1337,7 +1884,7 @@ fn parse_block_slice(
             }
 
             if env_name == "tikzcd" {
-                flush_para(&mut para_buf, &mut blocks);
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let (raw_tikz, next_idx) = collect_raw_env(lines, idx, "tikzcd", true);
                 idx = next_idx;
                 blocks.push(parse_tikzcd_block(&format!(
@@ -1351,7 +1898,7 @@ fn parse_block_slice(
         if trimmed.contains("\\includegraphics")
             && let Some(path) = extract_command_arg(trimmed, "\\includegraphics")
         {
-            flush_para(&mut para_buf, &mut blocks);
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
             blocks.push(DocBlock::Image { path });
             idx += 1;
             continue;
@@ -1361,7 +1908,7 @@ fn parse_block_slice(
         idx += 1;
     }
 
-    flush_para(&mut para_buf, &mut blocks);
+    flush_para(&mut para_buf, &mut blocks, block_size_scale);
     (blocks, idx)
 }
 
@@ -1639,8 +2186,17 @@ fn parse_list_env(
 ) -> (DocBlock, usize) {
     let ordered = env_name == "enumerate";
     let begin_line = strip_comment(lines[begin_idx].1).trim();
-    let (bullet, compact, indent_pt) =
+    let (bullet, mut compact, mut indent_pt) =
         parse_list_options(begin_line, env_name, ordered, counters.list_depth);
+    let has_local_opts = extract_optional_after_begin(begin_line, env_name).is_some();
+    if !has_local_opts && !ordered {
+        if meta.style.list_compact {
+            compact = true;
+        }
+        if let Some(lm) = meta.style.list_left_margin_pt {
+            indent_pt = lm;
+        }
+    }
     counters.list_depth += 1;
 
     let end_marker = format!("\\end{{{env_name}}}");
@@ -2052,6 +2608,7 @@ struct InlineScope {
     italic: bool,
     small_caps: bool,
     size_scale: f32,
+    base_font_size: f32,
 }
 
 impl Default for InlineScope {
@@ -2061,13 +2618,29 @@ impl Default for InlineScope {
             italic: false,
             small_caps: false,
             size_scale: 1.0,
+            base_font_size: 10.5,
         }
     }
 }
 
 pub fn parse_inline_spans(text: &str) -> Vec<InlineSpan> {
+    parse_inline_spans_with_scope(text, 10.5, 1.0)
+}
+
+pub fn parse_inline_spans_with_scope(
+    text: &str,
+    base_font_size: f32,
+    size_scale: f32,
+) -> Vec<InlineSpan> {
     let mut spans = Vec::new();
-    parse_inline_into(text, &mut spans, InlineScope::default());
+    let scope = InlineScope {
+        bold: false,
+        italic: false,
+        small_caps: false,
+        size_scale,
+        base_font_size: base_font_size.max(6.0),
+    };
+    parse_inline_into(text, &mut spans, scope);
     clean_linebreak_whitespace(&mut spans);
     spans
 }
@@ -2383,8 +2956,37 @@ fn parse_inline_into(text: &str, spans: &mut Vec<InlineSpan>, mut scope: InlineS
                     continue;
                 }
 
+                // `\fontsize{<size>}{<leading>}\selectfont`
+                if cmd == "fontsize" {
+                    flush_plain(&mut plain, spans, scope);
+                    let mut cur = skip_leading_space(text, after_cmd);
+                    if cur < len
+                        && bytes[cur] == b'{'
+                        && let Some(sz_end) = find_matching_brace(text, cur)
+                    {
+                        if let Ok(pt) = text[cur + 1..sz_end].trim().parse::<f32>()
+                            && pt > 2.0
+                        {
+                            scope.size_scale = (pt / scope.base_font_size.max(6.0)).clamp(0.5, 4.0);
+                        }
+                        cur = skip_leading_space(text, sz_end + 1);
+                        if cur < len
+                            && bytes[cur] == b'{'
+                            && let Some(ld_end) = find_matching_brace(text, cur)
+                        {
+                            cur = ld_end + 1;
+                        }
+                        i = skip_leading_space(text, cur);
+                        continue;
+                    }
+                }
+
                 // Style switches
                 match cmd {
+                    "selectfont" | "par" => {
+                        i = skip_leading_space(text, after_cmd);
+                        continue;
+                    }
                     "scshape" => {
                         flush_plain(&mut plain, spans, scope);
                         scope.small_caps = true;
@@ -2657,7 +3259,7 @@ fn parse_inline_into(text: &str, spans: &mut Vec<InlineSpan>, mut scope: InlineS
                             i = next_i;
                             continue;
                         }
-                        "label" | "hspace" | "vspace" => {
+                        "label" | "hspace" | "vspace" | "needspace" => {
                             i = next_i;
                             continue;
                         }
@@ -3698,5 +4300,85 @@ A & 1 \\
                 ..
             } if rows.len() == 2
         )));
+    }
+
+    #[test]
+    fn parses_resume_colors_split_rows_fontsize_and_pagebreak() {
+        let tex = r#"
+\documentclass[10pt,a4paper]{article}
+\usepackage[a4paper,margin=0.58in,top=0.52in,bottom=0.52in]{geometry}
+\usepackage{xcolor}
+\usepackage{titlesec}
+\usepackage{hyperref}
+\definecolor{ink}{HTML}{202938}
+\definecolor{accent}{HTML}{263D63}
+\hypersetup{colorlinks=true, urlcolor=accent}
+\setlength{\parskip}{0pt}
+\titleformat{\section}{\large\bfseries\color{accent}}{}{0pt}{}[\vspace{-2pt}\titlerule]
+\titlespacing*{\section}{0pt}{7pt}{4pt}
+\setlist[itemize]{leftmargin=1.15em, itemsep=1pt, topsep=2pt, parsep=0pt}
+\color{ink}
+\newcommand{\resumeentry}[4]{%
+  \needspace{3\baselineskip}%
+  \textbf{#1}\hfill{\small #2}\\[-1pt]
+  {\small\itshape #3}\hfill{\small\itshape #4}\par\vspace{-2pt}
+}
+\newcommand{\skillline}[2]{\textbf{#1:} #2\par}
+\begin{document}
+\begin{center}
+  {\fontsize{23}{25}\selectfont\bfseries Satwik Kumar Panda}\\[4pt]
+  \href{https://github.com/SatwikPanda}{GitHub}
+\end{center}
+\section{Skills}
+\small
+\skillline{Languages}{Rust, C++}
+\normalsize
+\section{Experience}
+\resumeentry{Pangaea}{May 2026 -- Present}{Developer}{Remote}
+\begin{itemize}
+  \item Built UI.
+\end{itemize}
+\newpage
+\section{Education}
+\textbf{B.Tech}\hfill{2024 -- 2028}
+\end{document}
+"#;
+        let doc = parse_document(tex);
+        assert_eq!(doc.style.text_color, 0x202938);
+        assert_eq!(doc.style.section_color, 0x263D63);
+        assert_eq!(doc.style.link_color, 0x263D63);
+        assert!(doc.style.colorlinks);
+        assert!(doc.style.section_has_rule);
+        assert!(doc.style.section_unnumbered);
+        assert_eq!(doc.style.parskip_pt, Some(0.0));
+        assert_eq!(doc.style.section_before_pt, Some(7.0));
+        assert_eq!(doc.style.section_after_pt, Some(4.0));
+        assert!(doc.style.list_compact);
+        assert_eq!(doc.style.list_itemsep_pt, Some(1.0));
+        assert!(doc.blocks.iter().any(|b| matches!(b, DocBlock::PageBreak)));
+        let split_count = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, DocBlock::SplitRow { .. }))
+            .count();
+        assert_eq!(split_count, 3, "expected 2 resumeentry rows + 1 education row");
+        // Verify \fontsize{23}{25} produced a Run with size_scale ~ 2.3
+        let found_big_name = doc.blocks.iter().any(|b| {
+            if let DocBlock::Centered(inner) = b {
+                inner.iter().any(|cb| {
+                    if let DocBlock::Paragraph(spans) = cb {
+                        spans.iter().any(|s| {
+                            matches!(s, InlineSpan::Run { text, size_scale, bold: true, .. }
+                                if text.contains("Satwik") && (*size_scale - 2.3).abs() < 0.05)
+                        })
+                    } else {
+                        false
+                    }
+                })
+            } else {
+                false
+            }
+        });
+        assert!(found_big_name, "expected 23pt bold title run");
     }
 }

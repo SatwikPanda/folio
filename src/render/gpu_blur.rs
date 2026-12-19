@@ -1,7 +1,9 @@
 use crate::render::blur::ProgressiveBlurConfig;
 
+/// Dedicated VRAM rolling pyramid slot used by the PDF preview progressive blur.
+pub const PREVIEW_BLUR_GPU_SLOT: u8 = 2;
+
 /// Returns `true` when the hardware Direct3D 11 compute blur engine is available on this system.
-#[allow(dead_code)]
 pub fn gpu_available() -> bool {
     #[cfg(target_os = "windows")]
     {
@@ -128,7 +130,7 @@ mod win32_d3d11 {
 
     const D3DCOMPILE_OPTIMIZATION_LEVEL3: u32 = 1 << 15;
     const MAX_PYRAMID_LEVELS: usize = 7;
-    const ROLLING_SLOTS: usize = 2;
+    const ROLLING_SLOTS: usize = 3;
 
     type HResult = i32;
 
@@ -1006,7 +1008,11 @@ void main(uint3 id : SV_DispatchThreadID) {
                 cb_blur,
                 cb_prog,
                 scratch: PyramidSlot::empty(),
-                rolling: [PyramidSlot::empty(), PyramidSlot::empty()],
+                rolling: [
+                    PyramidSlot::empty(),
+                    PyramidSlot::empty(),
+                    PyramidSlot::empty(),
+                ],
             })
         }
 

@@ -18,6 +18,7 @@ use crate::models::{PageSize, PreviewLayout};
 use crate::ui::theme::{BG_PREVIEW_SURROUND, N50, N200, N300, N600, N950};
 
 pub const RENDER_SUPERSAMPLE: u32 = 2;
+#[allow(dead_code)]
 pub const PREWARM_ZOOM_PERCENTS: [u32; 4] = [75, 100, 150, 200];
 const MAX_CACHED_ZOOM_SNAPSHOTS: usize = 8;
 
@@ -295,6 +296,7 @@ pub struct RenderedDocumentSnapshot {
 }
 
 impl RenderedDocumentSnapshot {
+    #[allow(dead_code)]
     pub fn has_missing_pyramids(&self) -> bool {
         self.pages.iter().any(|p| p.blur_pyramid.is_none())
     }
@@ -616,6 +618,16 @@ fn hash_doc_block(
                 hash_inline_span(s, hasher);
             }
         }
+        DocBlock::SplitRow { left, right } => {
+            left.len().hash(hasher);
+            for s in left {
+                hash_inline_span(s, hasher);
+            }
+            right.len().hash(hasher);
+            for s in right {
+                hash_inline_span(s, hasher);
+            }
+        }
         DocBlock::DisplayMath { lines, number } => {
             lines.hash(hasher);
             number.hash(hasher);
@@ -699,6 +711,7 @@ fn hash_doc_block(
         }
         DocBlock::Rule => {}
         DocBlock::VSpace(pt) => pt.to_bits().hash(hasher),
+        DocBlock::PageBreak => {}
         DocBlock::MultiCols { cols, blocks } => {
             cols.hash(hasher);
             blocks.len().hash(hasher);
@@ -751,6 +764,16 @@ fn compute_page_content_hash(
     doc_style.section_has_rule.hash(&mut hasher);
     doc_style.section_unnumbered.hash(&mut hasher);
     doc_style.hidelinks.hash(&mut hasher);
+    doc_style.colorlinks.hash(&mut hasher);
+    doc_style.text_color.hash(&mut hasher);
+    doc_style.section_color.hash(&mut hasher);
+    doc_style.link_color.hash(&mut hasher);
+    doc_style.parskip_pt.map(f32::to_bits).hash(&mut hasher);
+    doc_style.section_before_pt.map(f32::to_bits).hash(&mut hasher);
+    doc_style.section_after_pt.map(f32::to_bits).hash(&mut hasher);
+    doc_style.list_compact.hash(&mut hasher);
+    doc_style.list_itemsep_pt.map(f32::to_bits).hash(&mut hasher);
+    doc_style.list_left_margin_pt.map(f32::to_bits).hash(&mut hasher);
 
     std::mem::discriminant(&key.page_size).hash(&mut hasher);
     key.rotation_deg.hash(&mut hasher);
@@ -769,6 +792,7 @@ fn compute_page_content_hash(
 
 /// Renders all pages of a compiled document at `RENDER_SUPERSAMPLE`x HiDPI and builds each
 /// page's progressive Gaussian blur pyramid off-thread.
+#[allow(dead_code)]
 pub fn render_document_snapshot(
     project_dir: &Path,
     compile: &CompileResult,
@@ -896,10 +920,26 @@ pub fn render_document_snapshot_incremental(
         };
 
         let mut cur_y = pad_y;
-        let block_gap = 5.0 * scale;
+        let default_block_gap = match doc_style.parskip_pt {
+            Some(p) if p <= 0.05 => 1.5 * scale,
+            Some(p) => p * scale,
+            None => 5.0 * scale,
+        };
+        let mut prev_was_split = false;
+        let mut prev_was_heading = false;
         for (idx, block) in page_blocks.iter().enumerate() {
             if idx > 0 {
-                cur_y += block_gap;
+                let gap = if prev_was_heading {
+                    doc_style
+                        .section_after_pt
+                        .map(|p| p * scale)
+                        .unwrap_or(2.0 * scale)
+                } else if prev_was_split && matches!(block, DocBlock::SplitRow { .. }) {
+                    0.5 * scale
+                } else {
+                    default_block_gap
+                };
+                cur_y += gap;
             }
             cur_y = layout_doc_block(
                 &mut ctx,
@@ -913,6 +953,8 @@ pub fn render_document_snapshot_incremental(
                 0,
                 &mut cmds,
             );
+            prev_was_split = matches!(block, DocBlock::SplitRow { .. });
+            prev_was_heading = matches!(block, DocBlock::Heading { .. });
         }
         let search_seen_delta = search_state.seen.saturating_sub(search_seen_before);
 
@@ -978,6 +1020,7 @@ pub fn render_document_snapshot_incremental(
 
 /// Builds full-page `GaussianPyramid`s for any pages in `snapshot` that currently have
 /// `blur_pyramid == None`, preserving every existing `sharp_image` `Arc` without GPU re-upload.
+#[allow(dead_code)]
 pub fn upgrade_snapshot_pyramids(
     snapshot: &RenderedDocumentSnapshot,
     blur_config: &ProgressiveBlurConfig,
@@ -1039,6 +1082,7 @@ fn split_spans_by_line(spans: &[InlineSpan]) -> Vec<Vec<InlineSpan>> {
     lines
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spans_to_runs(
     spans: &[InlineSpan],
     font_family: RasterFontFamily,
@@ -1047,6 +1091,31 @@ fn spans_to_runs(
     force_bold: bool,
     force_italic: bool,
     hidelinks: bool,
+    search: &mut SearchRasterState,
+) -> Vec<StyledSpanRun> {
+    spans_to_runs_styled(
+        spans,
+        font_family,
+        font_size,
+        base_rgb,
+        force_bold,
+        force_italic,
+        if hidelinks { base_rgb } else { 0x1d4ed8 },
+        !hidelinks,
+        search,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spans_to_runs_styled(
+    spans: &[InlineSpan],
+    font_family: RasterFontFamily,
+    font_size: f32,
+    base_rgb: u32,
+    force_bold: bool,
+    force_italic: bool,
+    link_rgb: u32,
+    underline_links: bool,
     search: &mut SearchRasterState,
 ) -> Vec<StyledSpanRun> {
     let mut raw_runs: Vec<StyledSpanRun> = Vec::with_capacity(spans.len());
@@ -1111,7 +1180,7 @@ fn spans_to_runs(
                 raw_runs.push(StyledSpanRun {
                     text: txt,
                     font_family,
-                    font_size: (font_size * size_scale).clamp(6.0, 34.0),
+                    font_size: (font_size * size_scale).clamp(6.0, 72.0),
                     bold: *bold || force_bold,
                     italic: *italic || force_italic,
                     rgb: base_rgb,
@@ -1169,12 +1238,12 @@ fn spans_to_runs(
             } => raw_runs.push(StyledSpanRun {
                 text: label.clone(),
                 font_family,
-                font_size: (font_size * size_scale).clamp(6.0, 34.0),
+                font_size: (font_size * size_scale).clamp(6.0, 72.0),
                 bold: force_bold,
                 italic: force_italic,
-                rgb: if hidelinks { base_rgb } else { 0x1d4ed8 },
+                rgb: link_rgb,
                 bg_rgb: None,
-                underline: !hidelinks,
+                underline: underline_links,
                 strike: false,
             }),
             InlineSpan::Math(m) => raw_runs.push(StyledSpanRun {
@@ -1438,11 +1507,15 @@ fn emit_wrapped_lines(
     let wrapped = wrap_runs_into_lines(runs, max_w, measurer);
     let mut cur_y = y;
     for (line_runs, line_w) in wrapped {
-        let line_fs = line_runs
-            .iter()
-            .map(|r| r.font_size)
-            .fold(0.0f32, f32::max)
-            .max(fallback_fs);
+        let line_fs = if line_runs.is_empty() {
+            fallback_fs
+        } else {
+            line_runs
+                .iter()
+                .map(|r| r.font_size)
+                .fold(0.0f32, f32::max)
+                .max(6.0)
+        };
         let lx = match align {
             TextAlign::Left => x,
             TextAlign::Center => x + ((max_w - line_w) * 0.5).max(0.0),
@@ -1477,8 +1550,15 @@ fn layout_doc_block(
         return y;
     }
     let body_fs = (ctx.doc_style.base_font_size * 0.92 * scale).clamp(6.8, 20.0);
-    let body_rgb = 0x1b1c1e;
+    let body_rgb = ctx.doc_style.text_color;
+    let section_rgb = ctx.doc_style.section_color;
     let hidelinks = ctx.doc_style.hidelinks;
+    let link_rgb = if hidelinks {
+        body_rgb
+    } else {
+        ctx.doc_style.link_color
+    };
+    let underline_links = !hidelinks && !ctx.doc_style.colorlinks;
 
     match block {
         DocBlock::TitleBlock {
@@ -1651,18 +1731,24 @@ fn layout_doc_block(
             }
             display_spans.extend(spans.iter().cloned());
 
-            let runs = spans_to_runs(
+            let runs = spans_to_runs_styled(
                 &display_spans,
                 RasterFontFamily::Serif,
                 fs,
-                N950,
+                section_rgb,
                 true,
                 false,
-                hidelinks,
+                link_rgb,
+                underline_links,
                 ctx.search,
             );
 
-            let cy_start = y + 4.0 * scale;
+            let before_pad = ctx
+                .doc_style
+                .section_before_pt
+                .map(|p| (p * scale).clamp(2.0, 20.0))
+                .unwrap_or(4.0 * scale);
+            let cy_start = y + before_pad;
             let text_x = if is_highlighted { x + 4.0 } else { x };
             let text_w = if is_highlighted {
                 (avail_w - 8.0).max(20.0)
@@ -1689,7 +1775,7 @@ fn layout_doc_block(
                 cy_start,
                 text_w,
                 fs,
-                1.28,
+                1.24,
                 TextAlign::Left,
                 ctx.measurer,
                 cmds,
@@ -1700,13 +1786,13 @@ fn layout_doc_block(
                 *h = (cy - cy_start).max(fs * 1.2);
             }
             if ctx.doc_style.section_has_rule && *level == 1 {
-                cy += 2.0 * scale;
+                cy += 1.0 * scale;
                 cmds.push(PageDrawCmd::HLine {
                     x0: x,
                     x1: x + avail_w,
                     y: cy,
-                    thickness: 1.0,
-                    rgb: N950,
+                    thickness: 0.75,
+                    rgb: section_rgb,
                 });
                 cy += 1.5 * scale;
             }
@@ -1729,14 +1815,15 @@ fn layout_doc_block(
                     if idx > 0 {
                         cy += 2.0 * scale;
                     }
-                    let runs = spans_to_runs(
+                    let runs = spans_to_runs_styled(
                         line_spans,
                         RasterFontFamily::Serif,
                         body_fs,
                         body_rgb,
                         false,
                         force_italic,
-                        hidelinks,
+                        link_rgb,
+                        underline_links,
                         ctx.search,
                     );
                     cy = emit_wrapped_lines(
@@ -1753,14 +1840,15 @@ fn layout_doc_block(
                 }
                 cy
             } else {
-                let runs = spans_to_runs(
+                let runs = spans_to_runs_styled(
                     spans,
                     RasterFontFamily::Serif,
                     body_fs,
                     body_rgb,
                     false,
                     force_italic,
-                    hidelinks,
+                    link_rgb,
+                    underline_links,
                     ctx.search,
                 );
                 emit_wrapped_lines(
@@ -1769,12 +1857,82 @@ fn layout_doc_block(
                     y,
                     avail_w,
                     body_fs,
-                    1.38,
+                    1.34,
                     TextAlign::Left,
                     ctx.measurer,
                     cmds,
                 )
             }
+        }
+        DocBlock::SplitRow { left, right } => {
+            let right_runs = spans_to_runs_styled(
+                right,
+                RasterFontFamily::Serif,
+                body_fs,
+                body_rgb,
+                false,
+                force_italic,
+                link_rgb,
+                underline_links,
+                ctx.search,
+            );
+            let left_runs = spans_to_runs_styled(
+                left,
+                RasterFontFamily::Serif,
+                body_fs,
+                body_rgb,
+                false,
+                force_italic,
+                link_rgb,
+                underline_links,
+                ctx.search,
+            );
+            let right_w: f32 = right_runs
+                .iter()
+                .map(|r| {
+                    ctx.measurer.measure_width(
+                        &r.text,
+                        r.font_family,
+                        r.font_size,
+                        r.bold,
+                        r.italic,
+                    )
+                })
+                .sum();
+            let gap = 8.0 * scale;
+            let left_max_w = (avail_w - right_w - gap).max(avail_w * 0.45);
+            let left_y_end = if !left_runs.is_empty() {
+                emit_wrapped_lines(
+                    &left_runs,
+                    x,
+                    y,
+                    left_max_w,
+                    body_fs,
+                    1.24,
+                    TextAlign::Left,
+                    ctx.measurer,
+                    cmds,
+                )
+            } else {
+                y
+            };
+            let right_y_end = if !right_runs.is_empty() {
+                let rx = x + (avail_w - right_w).max(0.0);
+                let right_fs = right_runs
+                    .iter()
+                    .map(|r| r.font_size)
+                    .fold(0.0f32, f32::max)
+                    .max(6.0);
+                cmds.push(PageDrawCmd::TextLine {
+                    x: rx,
+                    y,
+                    runs: right_runs,
+                });
+                y + right_fs * 1.24
+            } else {
+                y
+            };
+            left_y_end.max(right_y_end)
         }
         DocBlock::DisplayMath { lines, number } => {
             let math_fs = body_fs * 1.05;
@@ -1848,7 +2006,13 @@ fn layout_doc_block(
             ..
         } => {
             let pad_left = (indent_pt * 0.7 * scale).clamp(0.0, 28.0);
-            let item_gap = if *compact { 1.5 * scale } else { 3.5 * scale };
+            let item_gap = if let Some(isp) = ctx.doc_style.list_itemsep_pt {
+                isp.max(0.5) * scale
+            } else if *compact {
+                1.5 * scale
+            } else {
+                3.5 * scale
+            };
             let mut cy = y;
             for (item_idx, item) in items.iter().enumerate() {
                 if item_idx > 0 {
@@ -1856,17 +2020,18 @@ fn layout_doc_block(
                 }
                 let item_x = x + pad_left;
                 let item_avail = (avail_w - pad_left).max(40.0);
-                let marker_gap = 5.0 * scale;
+                let marker_gap = if *compact { 4.0 * scale } else { 5.0 * scale };
 
                 let marker_w = if let Some(lbl) = &item.label {
-                    let lbl_runs = spans_to_runs(
+                    let lbl_runs = spans_to_runs_styled(
                         lbl,
                         RasterFontFamily::Serif,
                         body_fs,
                         body_rgb,
                         true,
                         false,
-                        hidelinks,
+                        link_rgb,
+                        underline_links,
                         ctx.search,
                     );
                     let w: f32 = lbl_runs
@@ -1888,11 +2053,12 @@ fn layout_doc_block(
                     });
                     w + marker_gap
                 } else {
+                    let bullet_min = if *compact { 8.0 * scale } else { 10.0 * scale };
                     let (marker_txt, min_w) = match bullet {
                         ListBullet::None => (None, 0.0),
-                        ListBullet::Bullet => (Some("•".to_string()), 10.0 * scale),
-                        ListBullet::Dash => (Some("–".to_string()), 10.0 * scale),
-                        ListBullet::Asterisk => (Some("*".to_string()), 10.0 * scale),
+                        ListBullet::Bullet => (Some("•".to_string()), bullet_min),
+                        ListBullet::Dash => (Some("–".to_string()), bullet_min),
+                        ListBullet::Asterisk => (Some("*".to_string()), bullet_min),
                         ListBullet::Numbered => {
                             (Some(format!("{}.", item_idx + 1)), 14.0 * scale)
                         }
@@ -2188,6 +2354,7 @@ fn layout_doc_block(
             ry + 5.0 * scale
         }
         DocBlock::VSpace(pt) => y + (*pt * 0.7 * scale).clamp(1.0, 24.0),
+        DocBlock::PageBreak => y,
         DocBlock::MultiCols { cols, blocks } => {
             let col_count = (*cols).max(1);
             let gap = 14.0 * scale;

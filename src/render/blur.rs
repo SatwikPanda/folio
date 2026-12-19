@@ -151,10 +151,20 @@ pub struct PagePlacement {
     pub bounds: [f32; 4], // [x, y, w, h]
 }
 
+struct PreviewGpuRollingState {
+    band_key: u64,
+    band_top_doc: f32,
+    band_h_rows: usize,
+    band_w_rows: usize,
+    pad_rows: usize,
+    ds: f32,
+}
+
 /// Frame-to-frame cache for the composited blurred bottom strip `RenderImage`.
 pub struct PreviewBlurCache {
     last_key: u64,
     cached_image: Option<Arc<RenderImage>>,
+    gpu_rolling: Option<PreviewGpuRollingState>,
 }
 
 impl Default for PreviewBlurCache {
@@ -168,13 +178,23 @@ impl PreviewBlurCache {
         Self {
             last_key: 0,
             cached_image: None,
+            gpu_rolling: None,
         }
     }
 
-    /// Composites the progressive blur strip from pre-computed page `GaussianPyramid`s
-    /// (falling back seamlessly to exact visible-strip blurring from `PageBaseBitmap`s when
-    /// any intersecting page is newly edited and its full-page pyramid is pending), caching
-    /// the resulting `RenderImage` when scroll/bounds/snapshot have not changed.
+    #[allow(dead_code)]
+    pub fn clear(&mut self, window: &mut Window, cx: &mut App) {
+        if let Some(old) = self.cached_image.take() {
+            cx.drop_image(old, Some(window));
+        }
+        self.last_key = 0;
+        self.gpu_rolling = None;
+    }
+
+    /// Composites the progressive blur strip using the VRAM-resident D3D11 rolling pyramid
+    /// whenever hardware GPU blur is available (zero CPU pyramid caching; instant slicing during
+    /// scrolling and continuous zoom). Falls back to CPU pyramids or base strip blurring if GPU is
+    /// unavailable.
     #[allow(clippy::too_many_arguments)]
     pub fn composite_from_snapshot(
         &mut self,
@@ -193,6 +213,7 @@ impl PreviewBlurCache {
                 cx.drop_image(old, Some(window));
                 self.last_key = 0;
             }
+            self.gpu_rolling = None;
             return None;
         }
 
@@ -228,22 +249,113 @@ impl PreviewBlurCache {
             return Some(cached.clone());
         }
 
-        let pad_logical = (config.max_sigma * 2.5).ceil().clamp(8.0, 48.0);
-        let all_intersecting_have_pyramids = placements.iter().all(|pl| {
-            let py0 = pl.bounds[1];
-            let py1 = py0 + pl.bounds[3];
-            let intersects = py1 >= (by - pad_logical) && py0 <= (by + bh + pad_logical);
-            !intersects
-                || pyramids
-                    .get(pl.page_index)
-                    .and_then(|opt| *opt)
-                    .is_some()
-        });
+        let ds = config.downsample.max(1) as f32;
+        let out_w = (bw / ds).round().max(1.0) as usize;
+        let out_h = (bh / ds).round().max(1.0) as usize;
+        let pad_rows = ((config.max_sigma * 2.5) / ds).ceil().clamp(8.0, 48.0) as usize;
+        let pad_logical = (pad_rows as f32) * ds;
 
-        let (out_w, out_h, strip_bgra) = if all_intersecting_have_pyramids {
-            composite_progressive_blur_strip_opt(blur_arr, placements, pyramids, bg_rgb, config)
+        let gpu_strip = if crate::render::gpu_blur::gpu_available() && !placements.is_empty() {
+            let anchor_y = placements.first().map(|p| p.bounds[1]).unwrap_or(by);
+            let doc_strip_top = by - anchor_y;
+
+            let mut band_hasher = DefaultHasher::new();
+            snapshot_id.hash(&mut band_hasher);
+            bg_rgb.hash(&mut band_hasher);
+            config.hash_into(&mut band_hasher);
+            out_w.hash(&mut band_hasher);
+            for p in placements {
+                p.page_index.hash(&mut band_hasher);
+                ((p.bounds[0] - bx).round() as i32).hash(&mut band_hasher);
+                ((p.bounds[1] - anchor_y).round() as i32).hash(&mut band_hasher);
+                (p.bounds[2].round() as i32).hash(&mut band_hasher);
+                (p.bounds[3].round() as i32).hash(&mut band_hasher);
+            }
+            let band_key = band_hasher.finish();
+
+            let cache_hit = self.gpu_rolling.as_ref().is_some_and(|st| {
+                let band_h_logical = (st.band_h_rows as f32) * st.ds;
+                st.band_key == band_key
+                    && st.band_w_rows == out_w
+                    && doc_strip_top >= st.band_top_doc + (st.pad_rows as f32) * st.ds
+                    && doc_strip_top + bh <= st.band_top_doc + band_h_logical - (st.pad_rows as f32) * st.ds
+            });
+
+            if !cache_hit {
+                let band_h = (out_h * 4 + pad_rows * 2).min(2048).max(out_h + pad_rows * 2);
+                let band_h_logical = (band_h as f32) * ds;
+                let band_top_doc = doc_strip_top - (band_h_logical - bh) * 0.5;
+                let band_top_screen = anchor_y + band_top_doc;
+                let band_bgra = blit_preview_band_from_bases(
+                    bx,
+                    band_top_screen,
+                    out_w,
+                    band_h,
+                    ds,
+                    placements,
+                    bases,
+                    bg_rgb,
+                );
+                if crate::render::gpu_blur::gpu_build_rolling_pyramid(
+                    crate::render::gpu_blur::PREVIEW_BLUR_GPU_SLOT,
+                    &band_bgra,
+                    out_w,
+                    band_h,
+                    config,
+                ) {
+                    self.gpu_rolling = Some(PreviewGpuRollingState {
+                        band_key,
+                        band_top_doc,
+                        band_h_rows: band_h,
+                        band_w_rows: out_w,
+                        pad_rows,
+                        ds,
+                    });
+                } else {
+                    self.gpu_rolling = None;
+                }
+            }
+
+            if let Some(st) = &self.gpu_rolling
+                && st.band_key == band_key
+            {
+                let max_y_off = st.band_h_rows.saturating_sub(out_h);
+                let y_off = (((doc_strip_top - st.band_top_doc) / st.ds).round() as isize)
+                    .clamp(0, max_y_off as isize) as usize;
+                crate::render::gpu_blur::gpu_slice_rolling_progressive_strip(
+                    crate::render::gpu_blur::PREVIEW_BLUR_GPU_SLOT,
+                    y_off,
+                    out_h,
+                    config,
+                )
+            } else {
+                None
+            }
         } else {
-            composite_progressive_blur_strip_from_bases(blur_arr, placements, bases, bg_rgb, config)
+            self.gpu_rolling = None;
+            None
+        };
+
+        let (out_w, out_h, strip_bgra) = if let Some(gpu_buf) = gpu_strip {
+            (out_w, out_h, gpu_buf)
+        } else {
+            let all_intersecting_have_pyramids = placements.iter().all(|pl| {
+                let py0 = pl.bounds[1];
+                let py1 = py0 + pl.bounds[3];
+                let intersects = py1 >= (by - pad_logical) && py0 <= (by + bh + pad_logical);
+                !intersects
+                    || pyramids
+                        .get(pl.page_index)
+                        .and_then(|opt| *opt)
+                        .is_some()
+            });
+            if all_intersecting_have_pyramids {
+                composite_progressive_blur_strip_opt(blur_arr, placements, pyramids, bg_rgb, config)
+            } else {
+                composite_progressive_blur_strip_from_bases(
+                    blur_arr, placements, bases, bg_rgb, config,
+                )
+            }
         };
         if out_w == 0 || out_h == 0 || strip_bgra.len() != out_w * out_h * 4 {
             return None;
@@ -761,6 +873,82 @@ fn composite_progressive_blur_strip_opt(
     }
 
     (out_w, out_h, out)
+}
+
+/// Blits a horizontal band of arbitrary height from `PageBaseBitmap`s into a BGRA buffer
+/// aligned to `(bx, band_top_screen)` at resolution step `ds` logical pixels per row/col.
+#[allow(clippy::too_many_arguments)]
+pub fn blit_preview_band_from_bases(
+    bx: f32,
+    band_top_screen: f32,
+    band_w: usize,
+    band_h: usize,
+    ds: f32,
+    placements: &[PagePlacement],
+    bases: &[&PageBaseBitmap],
+    bg_rgb: u32,
+) -> Vec<u8> {
+    let bg_b = (bg_rgb & 0xff) as u8;
+    let bg_g = ((bg_rgb >> 8) & 0xff) as u8;
+    let bg_r = ((bg_rgb >> 16) & 0xff) as u8;
+    let mut band = vec![0u8; band_w * band_h * 4];
+    for px in band.chunks_exact_mut(4) {
+        px[0] = bg_b;
+        px[1] = bg_g;
+        px[2] = bg_r;
+        px[3] = 255;
+    }
+
+    let row_bytes = band_w * 4;
+    for sy in 0..band_h {
+        let screen_y = band_top_screen + ((sy as f32) + 0.5) * ds;
+        let dst_row = &mut band[sy * row_bytes..(sy + 1) * row_bytes];
+
+        for pl in placements {
+            let Some(&base) = bases.get(pl.page_index) else {
+                continue;
+            };
+            if base.width == 0
+                || base.height == 0
+                || base.bgra.len() < base.width * base.height * 4
+            {
+                continue;
+            }
+            let [px_x, px_y, px_w, px_h] = pl.bounds;
+            if px_w < 1.0 || px_h < 1.0 {
+                continue;
+            }
+            let sx_scale = (base.width as f32) / px_w;
+            let sy_scale = (base.height as f32) / px_h;
+            let py_in_base = (screen_y - px_y) * sy_scale;
+            if py_in_base < 0.0 || py_in_base >= (base.height as f32) {
+                continue;
+            }
+            let v = (py_in_base.floor() as usize).min(base.height - 1);
+            let base_row = &base.bgra[v * base.width * 4..(v + 1) * base.width * 4];
+
+            let start_ox =
+                (((px_x - bx) / ds).floor() as isize).clamp(0, band_w as isize) as usize;
+            let end_ox =
+                (((px_x + px_w - bx) / ds).ceil() as isize).clamp(0, band_w as isize) as usize;
+            if start_ox >= end_ox {
+                continue;
+            }
+
+            for ox in start_ox..end_ox {
+                let screen_x = bx + ((ox as f32) + 0.5) * ds;
+                let u_f = (screen_x - px_x) * sx_scale;
+                if u_f < 0.0 || u_f >= (base.width as f32) {
+                    continue;
+                }
+                let u = (u_f.floor() as usize).min(base.width - 1);
+                let si = u * 4;
+                let di = ox * 4;
+                dst_row[di..di + 4].copy_from_slice(&base_row[si..si + 4]);
+            }
+        }
+    }
+    band
 }
 
 /// Blits the visible bottom strip (+ vertical Gaussian kernel padding) from `PageBaseBitmap`s
@@ -1465,5 +1653,45 @@ mod tests {
             max_interior_diff <= 3,
             "live strip blur diverged from full pyramid: max_interior_diff={max_interior_diff}"
         );
+    }
+
+    #[test]
+    fn blit_preview_band_and_gpu_rolling_slot_work() {
+        let base = PageBaseBitmap {
+            width: 80,
+            height: 120,
+            bgra: vec![240u8; 80 * 120 * 4],
+        };
+        let placements = [PagePlacement {
+            page_index: 0,
+            bounds: [10.0, 0.0, 80.0, 120.0],
+        }];
+        let band = blit_preview_band_from_bases(0.0, 0.0, 100, 128, 1.0, &placements, &[&base], 0xf5f5f7);
+        assert_eq!(band.len(), 100 * 128 * 4);
+        // Inside page (x=20, y=20) should be page color 240
+        let inside = (20 * 100 + 20) * 4;
+        assert_eq!(band[inside], 240);
+        // Outside page (x=2, y=20) should be background 0xf5f5f7 (B=0xf7, G=0xf5, R=0xf5)
+        let outside = (20 * 100 + 2) * 4;
+        assert_eq!(&band[outside..outside + 3], &[0xf7, 0xf5, 0xf5]);
+
+        if crate::render::gpu_blur::gpu_available() {
+            let cfg = ProgressiveBlurConfig::default();
+            assert!(crate::render::gpu_blur::gpu_build_rolling_pyramid(
+                crate::render::gpu_blur::PREVIEW_BLUR_GPU_SLOT,
+                &band,
+                100,
+                128,
+                &cfg,
+            ));
+            let sliced = crate::render::gpu_blur::gpu_slice_rolling_progressive_strip(
+                crate::render::gpu_blur::PREVIEW_BLUR_GPU_SLOT,
+                16,
+                64,
+                &cfg,
+            );
+            assert!(sliced.is_some());
+            assert_eq!(sliced.unwrap().len(), 100 * 64 * 4);
+        }
     }
 }

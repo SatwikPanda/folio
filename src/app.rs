@@ -24,9 +24,8 @@ use crate::components::ai_dock::{AiComposerState, AiDockPopover, AiModelOption};
 use crate::ui::anim;
 use crate::render::blur::{PagePlacement, PreviewBlurCache, ProgressiveBlurConfig};
 use crate::render::pdf_raster::{
-    PREWARM_ZOOM_PERCENTS, PreviewRenderCache, PreviewZoomKey, RenderedDocumentSnapshot,
-    quantize_paper_width, render_document_snapshot, render_document_snapshot_incremental,
-    upgrade_snapshot_pyramids,
+    PreviewRenderCache, PreviewZoomKey, RenderedDocumentSnapshot, quantize_paper_width,
+    render_document_snapshot_incremental,
 };
 use crate::ui::smooth_scroll::SmoothScrollRegistry;
 
@@ -284,6 +283,9 @@ pub struct WorkspaceState {
     pub pdf_scroll_x: f32,
     pub pdf_scroll_y: f32,
     pub pdf_viewport_size: Rc<Cell<[f32; 2]>>,
+    pub pdf_zoom_slider_bounds: Rc<Cell<[f32; 2]>>,
+    pub dragging_zoom_slider: bool,
+    pub preview_zoom_debounce_active: bool,
     pub pdf_scroll_target_x: Option<f32>,
     pub pdf_scroll_target_y: Option<f32>,
     pub pdf_scroll_from_page_jump: bool,
@@ -297,6 +299,7 @@ pub struct WorkspaceState {
     pub _save_task: Option<Task<()>>,
     pub _preview_render_task: Option<Task<()>>,
     pub _preview_idle_task: Option<Task<()>>,
+    pub _preview_zoom_debounce_task: Option<Task<()>>,
     pub _ai_chat_task: Option<Task<()>>,
     pub _ai_edit_task: Option<Task<()>>,
     pub _subscriptions: Vec<Subscription>,
@@ -460,6 +463,39 @@ impl WorkspaceState {
             0.0
         };
         vec![paper_min_h + footer_h; max_pages]
+    }
+
+    pub fn effective_zoom_percent(&self, window_width: f32) -> u32 {
+        match self.zoom {
+            ZoomLevel::Percent(p) => p.clamp(50, 400),
+            ZoomLevel::Fit => {
+                let (raw_pt_w, raw_pt_h) = self.page_size.dimensions_pt();
+                let pt_w = if self.rotation_deg % 180 == 0 {
+                    raw_pt_w
+                } else {
+                    raw_pt_h
+                };
+                let base_paper_w = (pt_w * 0.85).clamp(360.0, 820.0);
+                let pane_w = if self.preview_fullscreen {
+                    (window_width - 16.0).max(MIN_RIGHT_PANE_WIDTH)
+                } else {
+                    clamp_right_pane_width(
+                        self.right_pane_width,
+                        window_width,
+                        self.sidebar_open,
+                        self.sidebar_width,
+                    )
+                };
+                let avail_w = (pane_w - 36.0).max(220.0);
+                let max_fit = if self.preview_fullscreen {
+                    base_paper_w * 1.45
+                } else {
+                    base_paper_w * 1.25
+                };
+                let w = avail_w.min(max_fit);
+                ((w / base_paper_w) * 100.0).round().clamp(50.0, 400.0) as u32
+            }
+        }
     }
 
     pub fn preview_scroll_bounds(&self, window: &Window, cx: &App) -> (f32, f32) {
@@ -1595,6 +1631,9 @@ impl PrismApp {
             pdf_scroll_x: 0.0,
             pdf_scroll_y: 0.0,
             pdf_viewport_size: Rc::new(Cell::new([0.0, 0.0])),
+            pdf_zoom_slider_bounds: Rc::new(Cell::new([0.0, 0.0])),
+            dragging_zoom_slider: false,
+            preview_zoom_debounce_active: false,
             pdf_scroll_target_x: None,
             pdf_scroll_target_y: None,
             pdf_scroll_from_page_jump: false,
@@ -1608,6 +1647,7 @@ impl PrismApp {
             _save_task: None,
             _preview_render_task: None,
             _preview_idle_task: None,
+            _preview_zoom_debounce_task: None,
             _ai_chat_task: None,
             _ai_edit_task: None,
             _subscriptions: vec![
@@ -1616,12 +1656,14 @@ impl PrismApp {
         };
 
         let (initial_zoom_key, _) = ws_state.compute_preview_zoom_key(initial_win_w, cx);
-        let initial_snapshot = Arc::new(render_document_snapshot(
+        let initial_snapshot = Arc::new(render_document_snapshot_incremental(
             &self.storage.project_dir(project_id),
             &ws_state.compile_result,
             &ws_state.cached_pages,
             initial_zoom_key,
             &ws_state.preview_blur_config,
+            None,
+            false,
         ));
         ws_state.preview_render_cache.insert(initial_snapshot);
 
@@ -1878,170 +1920,60 @@ impl PrismApp {
         }
     }
 
-    fn schedule_preview_idle_upgrade(&mut self, cx: &mut Context<Self>) {
-        let project_id = {
-            let AppScreen::Workspace(w) = &self.screen else {
+    fn schedule_preview_idle_upgrade(&mut self, _cx: &mut Context<Self>) {
+        // GPU VRAM rolling pyramid handles progressive blur across all zooms directly;
+        // CPU pyramid upgrades and preset zoom mip prewarming are no longer needed.
+    }
+
+    pub fn set_preview_zoom_percent(&mut self, pct: u32, cx: &mut Context<Self>) {
+        let clamped = pct.clamp(50, 400);
+        let changed = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
             };
-            w.project.summary.id.clone()
+            let next = ZoomLevel::Percent(clamped);
+            if w.zoom == next {
+                false
+            } else {
+                w.zoom = next;
+                w.preview_zoom_debounce_active = true;
+                true
+            }
         };
-        let idle_task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(300))
-                .await;
-
-            let upgrade_job = {
-                let mut job = None;
-                let _ = this.update(cx, |this, cx| {
-                    let AppScreen::Workspace(w) = &mut this.screen else {
-                        return;
-                    };
-                    if w.project.summary.id != project_id
-                        || w.live_compile_inflight
-                        || w.live_compile_pending
-                        || (w.tools_open && !w.preview_fullscreen)
-                    {
-                        return;
-                    }
-                    let (desired_key, _) = w.compute_preview_zoom_key(w.last_window_width, cx);
-                    if let Some(snap) = w.preview_render_cache.get(&desired_key)
-                        && snap.has_missing_pyramids()
-                    {
-                        job = Some((snap, desired_key.compile_revision, w.preview_blur_config));
-                    }
-                });
-                job
-            };
-
-            if let Some((snap, target_rev, blur_config)) = upgrade_job {
-                let upgraded = cx
-                    .background_executor()
-                    .spawn(async move { Arc::new(upgrade_snapshot_pyramids(&snap, &blur_config)) })
-                    .await;
-                let mut still_active = false;
-                let _ = this.update(cx, |this, cx| {
-                    let AppScreen::Workspace(w) = &mut this.screen else {
-                        return;
-                    };
-                    if w.project.summary.id == project_id
-                        && w.compile_revision == target_rev
-                        && !w.live_compile_inflight
-                    {
-                        w.preview_render_cache.insert(upgraded);
-                        still_active = true;
-                        cx.notify();
-                    }
-                });
-                if !still_active {
-                    return;
-                }
-            }
-
-            // Now pre-warm preset zoom levels while idle so zooming stays instantaneous.
-            let prewarm_setup = {
-                let mut setup = None;
-                let _ = this.update(cx, |this, cx| {
-                    let AppScreen::Workspace(w) = &mut this.screen else {
-                        return;
-                    };
-                    if w.project.summary.id != project_id
-                        || w.live_compile_inflight
-                        || w.live_compile_pending
-                        || (w.tools_open && !w.preview_fullscreen)
-                    {
-                        return;
-                    }
-                    let (desired_key, _) = w.compute_preview_zoom_key(w.last_window_width, cx);
-                    let (raw_pt_w, raw_pt_h) = w.page_size.dimensions_pt();
-                    let pt_w = if w.rotation_deg % 180 == 0 {
-                        raw_pt_w
-                    } else {
-                        raw_pt_h
-                    };
-                    let base_paper_w = (pt_w * 0.85).clamp(360.0, 820.0);
-                    let mut missing = Vec::new();
-                    for pct in PREWARM_ZOOM_PERCENTS {
-                        let w_px = (base_paper_w * (pct as f32 / 100.0)).clamp(220.0, 1800.0);
-                        let bucket = quantize_paper_width(w_px);
-                        let mut preset_key = desired_key.clone();
-                        preset_key.paper_w_bucket = bucket;
-                        if w.preview_render_cache.get(&preset_key).is_none()
-                            && !missing.contains(&preset_key)
-                        {
-                            missing.push(preset_key);
-                        }
-                    }
-                    if missing.is_empty() {
-                        return;
-                    }
-                    let pages_to_render: Vec<Vec<DocBlock>> = match w.preview_layout {
-                        PreviewLayout::Continuous => vec![w.compile_result.doc.blocks.clone()],
-                        PreviewLayout::Segmented => {
-                            if w.cached_pages.is_empty() {
-                                vec![Vec::new()]
-                            } else {
-                                w.cached_pages.clone()
-                            }
-                        }
-                    };
-                    setup = Some((
-                        desired_key.compile_revision,
-                        missing,
-                        w.compile_result.clone(),
-                        pages_to_render,
-                        w.preview_blur_config,
-                    ));
-                });
-                setup
-            };
-
-            let Some((target_rev, missing, comp, pages, blur_config)) = prewarm_setup else {
-                return;
-            };
-            let project_dir = this
-                .read_with(cx, |this, _| this.storage.project_dir(&project_id))
-                .ok();
-            let Some(project_dir) = project_dir else {
-                return;
-            };
-
-            for k in missing {
-                let dir = project_dir.clone();
-                let comp_c = comp.clone();
-                let pages_c = pages.clone();
-                let snap = cx
-                    .background_executor()
-                    .spawn(async move {
-                        Arc::new(render_document_snapshot(
-                            &dir,
-                            &comp_c,
-                            &pages_c,
-                            k,
-                            &blur_config,
-                        ))
-                    })
-                    .await;
-                let mut keep_going = false;
-                let _ = this.update(cx, |this, _| {
-                    if let AppScreen::Workspace(w) = &mut this.screen
-                        && w.project.summary.id == project_id
-                        && w.compile_revision == target_rev
-                        && !w.live_compile_inflight
-                        && !w.live_compile_pending
-                    {
-                        w.preview_render_cache.insert(snap);
-                        keep_going = true;
-                    }
-                });
-                if !keep_going {
-                    break;
-                }
-            }
-        });
-
-        if let AppScreen::Workspace(w) = &mut self.screen {
-            w._preview_idle_task = Some(idle_task);
+        if !changed {
+            return;
         }
+        cx.notify();
+        self.schedule_preview_zoom_settle(cx);
+    }
+
+    fn schedule_preview_zoom_settle(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(120))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let AppScreen::Workspace(w) = &mut this.screen {
+                    w.preview_zoom_debounce_active = false;
+                }
+                cx.notify();
+            });
+        });
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w._preview_zoom_debounce_task = Some(task);
+        }
+    }
+
+    pub fn start_zoom_slider_drag(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
+        let target_pct = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            w.dragging_zoom_slider = true;
+            let [track_x, track_w] = w.pdf_zoom_slider_bounds.get();
+            crate::components::pdf_preview::zoom_percent_from_slider_x(mouse_x, track_x, track_w)
+        };
+        self.set_preview_zoom_percent(target_pct, cx);
     }
 
     fn save_active_buffer(&mut self, cx: &mut Context<Self>) {
@@ -4659,6 +4591,18 @@ impl PrismApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let AppScreen::Workspace(w) = &self.screen
+            && w.dragging_zoom_slider
+        {
+            let [track_x, track_w] = w.pdf_zoom_slider_bounds.get();
+            let target_pct = crate::components::pdf_preview::zoom_percent_from_slider_x(
+                f32::from(event.position.x),
+                track_x,
+                track_w,
+            );
+            self.set_preview_zoom_percent(target_pct, cx);
+            return;
+        }
         let AppScreen::Workspace(w) = &mut self.screen else {
             return;
         };
@@ -4725,6 +4669,7 @@ impl PrismApp {
     ) {
         let finished_drag = if let AppScreen::Workspace(w) = &mut self.screen {
             w.dragging_splitter = None;
+            w.dragging_zoom_slider = false;
             if let Some(drag) = w.pdf_selection_drag.as_ref() {
                 let win_w = f32::from(window.bounds().size.width);
                 if let Some(hit) =
@@ -4811,12 +4756,14 @@ impl PrismApp {
                     }
                 }
             };
-            let fresh_snapshot = Arc::new(render_document_snapshot(
+            let fresh_snapshot = Arc::new(render_document_snapshot_incremental(
                 &project_dir,
                 &w.compile_result,
                 &pages_for_render,
                 desired_key,
                 &w.preview_blur_config,
+                None,
+                false,
             ));
             w.preview_render_cache.insert(fresh_snapshot);
         }
@@ -5209,6 +5156,23 @@ impl PrismApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.modifiers.control || event.modifiers.platform {
+            let dy = match event.delta {
+                gpui::ScrollDelta::Lines(p) => p.y,
+                gpui::ScrollDelta::Pixels(p) => f32::from(p.y) / 24.0,
+            };
+            if dy.abs() > 0.01 {
+                let win_w = f32::from(window.bounds().size.width).max(900.0);
+                let cur_pct = match &self.screen {
+                    AppScreen::Workspace(w) => w.effective_zoom_percent(win_w),
+                    _ => return,
+                };
+                let step = if dy > 0.0 { 10i32 } else { -10i32 };
+                let next_pct = (cur_pct as i32 + step).clamp(50, 400) as u32;
+                self.set_preview_zoom_percent(next_pct, cx);
+            }
+            return;
+        }
         let should_schedule = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
@@ -5411,31 +5375,11 @@ impl PrismApp {
                 // Let live typing or the 300ms idle upgrade handle pyramid upgrades and presets.
                 return;
             }
-            if w.live_compile_inflight || w.live_compile_pending {
+            if w.live_compile_inflight || w.live_compile_pending || w.preview_zoom_debounce_active {
                 return;
             }
 
-            let mut missing = vec![desired_key.clone()];
-            if w._preview_idle_task.is_none() {
-                let (raw_pt_w, raw_pt_h) = w.page_size.dimensions_pt();
-                let pt_w = if w.rotation_deg % 180 == 0 {
-                    raw_pt_w
-                } else {
-                    raw_pt_h
-                };
-                let base_paper_w = (pt_w * 0.85).clamp(360.0, 820.0);
-                for pct in PREWARM_ZOOM_PERCENTS {
-                    let w_px = (base_paper_w * (pct as f32 / 100.0)).clamp(220.0, 1800.0);
-                    let bucket = quantize_paper_width(w_px);
-                    let mut preset_key = desired_key.clone();
-                    preset_key.paper_w_bucket = bucket;
-                    if w.preview_render_cache.get(&preset_key).is_none()
-                        && !missing.contains(&preset_key)
-                    {
-                        missing.push(preset_key);
-                    }
-                }
-            }
+            let missing = vec![desired_key.clone()];
 
             if w.preview_render_inflight.as_ref() == Some(&missing[0]) {
                 return;
@@ -5484,7 +5428,7 @@ impl PrismApp {
                             k,
                             &blur_config,
                             reuse.as_deref(),
-                            true,
+                            false,
                         ))
                     })
                     .await;

@@ -1170,7 +1170,7 @@ fn render_composer_popover(
                 .child(
                     div()
                         .mr(px(36.0))
-                        .w(px(320.0))
+                        .w(px(312.0))
                         .py(px(4.0))
                         .rounded(px(12.0))
                         .bg(color(AI_POPOVER_BG))
@@ -1196,36 +1196,44 @@ fn render_composer_popover(
                                 .child(popover_section_label("Provider"))
                                 .child(
                                     div()
+                                        .id((id_prefix, 199u64))
+                                        .w_full()
+                                        .overflow_x_scroll()
                                         .px(px(4.0))
                                         .pb(px(2.0))
                                         .flex()
                                         .flex_row()
-                                        .flex_wrap()
-                                        .gap(px(4.0))
+                                        .items_center()
+                                        .gap(px(8.0))
                                         .children(AiProvider::all().into_iter().enumerate().map(
                                             |(i, prov)| {
                                                 let is_active = prov == state.provider;
                                                 let is_ready = state.provider_configured[i];
                                                 let cb = on_sel_provider.clone();
-                                                div()
+                                                let (active_bg, logo_sz) = match prov {
+                                                    AiProvider::Gemini => (0xffffff, 26.0),
+                                                    AiProvider::OpenAiCompatible => (0x10a37f, 24.0),
+                                                    AiProvider::Anthropic => (0xfaf5ef, 25.0),
+                                                    AiProvider::Ollama => (0x0268ca, 27.0),
+                                                };
+                                                let base = div()
                                                     .id((id_prefix, 200u64 + i as u64))
-                                                    .h(px(30.0))
-                                                    .pl(px(5.0))
-                                                    .pr(px(8.0))
-                                                    .rounded(px(9.0))
-                                                    .bg(color(if is_active {
-                                                        AI_SURFACE_ACTIVE
-                                                    } else {
-                                                        AI_SURFACE_ELEVATED
-                                                    }))
+                                                    .relative()
+                                                    .w(px(68.0))
+                                                    .h(px(44.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(10.0))
+                                                    .overflow_hidden()
                                                     .border_1()
                                                     .border_color(color(if is_active {
                                                         provider_accent_color(prov)
                                                     } else {
                                                         AI_COMPOSER_BORDER
                                                     }))
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
                                                     .cursor_pointer()
-                                                    .hover(|s| s.bg(color(AI_SURFACE_HOVER)))
                                                     .active(|s| s.opacity(0.8))
                                                     .on_mouse_down(
                                                         MouseButton::Left,
@@ -1233,39 +1241,34 @@ fn render_composer_popover(
                                                             cx.stop_propagation();
                                                             cb(prov, w, cx);
                                                         },
+                                                    );
+                                                let tile = if is_active {
+                                                    base.bg(color(active_bg)).child(
+                                                        img(provider_color_image(prov))
+                                                            .size(px(logo_sz)),
                                                     )
-                                                    .flex()
-                                                    .flex_row()
-                                                    .items_center()
-                                                    .gap(px(4.5))
-                                                    .child(render_provider_menu_icon(
-                                                        prov, is_active,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .text_size(px(11.5))
-                                                            .font_weight(if is_active {
-                                                                FontWeight::SEMIBOLD
-                                                            } else {
-                                                                FontWeight::MEDIUM
-                                                            })
-                                                            .text_color(color(if is_active {
-                                                                TEXT_PRIMARY
-                                                            } else {
-                                                                TEXT_SECONDARY
-                                                            }))
-                                                            .child(prov.short_label()),
-                                                    )
-                                                    .child(
-                                                        div()
-                                                            .size(px(5.0))
-                                                            .rounded(radius_pill())
-                                                            .bg(color(if is_ready {
-                                                                AI_ACCENT_FAST
-                                                            } else {
-                                                                ACCENT_WARNING
-                                                            })),
-                                                    )
+                                                } else {
+                                                    base.bg(color(AI_SURFACE_ELEVATED))
+                                                        .hover(|s| s.bg(color(AI_SURFACE_HOVER)))
+                                                        .child(icon(
+                                                            prov.logo_icon(),
+                                                            24.0,
+                                                            color(0x9ca3af),
+                                                        ))
+                                                };
+                                                tile.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(5.0))
+                                                        .right(px(5.0))
+                                                        .size(px(5.0))
+                                                        .rounded(radius_pill())
+                                                        .bg(color(if is_ready {
+                                                            AI_ACCENT_FAST
+                                                        } else {
+                                                            ACCENT_WARNING
+                                                        })),
+                                                )
                                             },
                                         )),
                                 ),
@@ -1313,29 +1316,6 @@ fn render_composer_popover(
                         ),
                 )
         }
-    }
-}
-
-fn render_provider_menu_icon(prov: AiProvider, is_active: bool) -> Div {
-    let tile = div()
-        .size(px(20.0))
-        .flex_shrink_0()
-        .rounded(px(5.0))
-        .overflow_hidden()
-        .flex()
-        .items_center()
-        .justify_center();
-    if is_active {
-        let (bg_hex, logo_sz) = match prov {
-            AiProvider::Gemini => (0xffffff, 15.0),
-            AiProvider::OpenAiCompatible => (0x10a37f, 14.0),
-            AiProvider::Anthropic => (0xfaf5ef, 14.5),
-            AiProvider::Ollama => (0x0268ca, 15.5),
-        };
-        tile.bg(color(bg_hex))
-            .child(img(provider_color_image(prov)).size(px(logo_sz)))
-    } else {
-        tile.child(icon(prov.logo_icon(), 16.5, color(0x9ca3af)))
     }
 }
 

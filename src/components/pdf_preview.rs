@@ -57,6 +57,8 @@ pub struct PdfPreviewViewState<'a> {
     pub scroll_x: f32,
     pub scroll_y: f32,
     pub viewport_size: Rc<Cell<[f32; 2]>>,
+    pub zoom_slider_bounds: Rc<Cell<[f32; 2]>>,
+    pub effective_zoom_pct: u32,
     pub page_placements: Rc<RefCell<Vec<PagePlacement>>>,
     pub selection_highlights: Option<(usize, &'a [[f32; 4]])>,
     pub inline_edit: Option<PreviewInlineEditView<'a>>,
@@ -71,6 +73,7 @@ pub struct PdfPreviewActions {
     pub on_rotate_ccw: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_rotate_cw: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_zoom_out: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
+    pub on_zoom_slider_down: Rc<dyn Fn(&MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
     pub on_zoom_reset: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_zoom_in: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_toggle_search: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
@@ -85,6 +88,15 @@ pub struct PdfPreviewActions {
         Rc<dyn Fn(usize, &MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
     pub on_commit_preview_edit: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_cancel_preview_edit: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
+}
+
+/// Maps a horizontal pointer coordinate onto the continuous PDF zoom range (`50..=400%`).
+pub fn zoom_percent_from_slider_x(mouse_x: f32, track_x: f32, track_w: f32) -> u32 {
+    if track_w <= 1.0 {
+        return 100;
+    }
+    let t = ((mouse_x - track_x) / track_w).clamp(0.0, 1.0);
+    (50.0 + t * 350.0).round().clamp(50.0, 400.0) as u32
 }
 
 /// Computes the vertical scroll offset (logical px) needed to bring `page_1based` to the top
@@ -210,6 +222,9 @@ fn count_matches_in_block(block: &DocBlock, q: &str) -> usize {
             count_matches_in_spans(&full, q)
         }
         DocBlock::Paragraph(spans) => count_matches_in_spans(spans, q),
+        DocBlock::SplitRow { left, right } => {
+            count_matches_in_spans(left, q) + count_matches_in_spans(right, q)
+        }
         DocBlock::DisplayMath { lines, .. } => {
             lines.iter().map(|l| count_matches_in_str(l, q)).sum()
         }
@@ -249,7 +264,11 @@ fn count_matches_in_block(block: &DocBlock, q: &str) -> usize {
             .flat_map(|c| c.iter())
             .map(|b| count_matches_in_block(b, q))
             .sum(),
-        DocBlock::Rule | DocBlock::VSpace(_) | DocBlock::Image { .. } | DocBlock::TikzCd { .. } => 0,
+        DocBlock::Rule
+        | DocBlock::VSpace(_)
+        | DocBlock::PageBreak
+        | DocBlock::Image { .. }
+        | DocBlock::TikzCd { .. } => 0,
     }
 }
 
@@ -563,6 +582,8 @@ pub fn render_pdf_preview(
     };
     let bottom_island = render_preview_bottom_island(
         zoom_label,
+        state.effective_zoom_pct,
+        state.zoom_slider_bounds.clone(),
         state.search_open,
         active_page,
         total_pages,
@@ -963,6 +984,8 @@ fn render_preview_search_bar(
 #[inline(never)]
 fn render_preview_bottom_island(
     zoom_label: String,
+    effective_zoom_pct: u32,
+    zoom_slider_bounds: Rc<Cell<[f32; 2]>>,
     search_open: bool,
     active_page: usize,
     total_pages: usize,
@@ -971,12 +994,14 @@ fn render_preview_bottom_island(
     let on_rotate_ccw = actions.on_rotate_ccw.clone();
     let on_rotate_cw = actions.on_rotate_cw.clone();
     let on_zoom_out = actions.on_zoom_out.clone();
+    let on_zoom_slider_down = actions.on_zoom_slider_down.clone();
     let on_zoom_reset = actions.on_zoom_reset.clone();
     let on_zoom_in = actions.on_zoom_in.clone();
     let on_toggle_search = actions.on_toggle_search.clone();
     let on_prev_page = actions.on_prev_page.clone();
     let on_next_page = actions.on_next_page.clone();
     let on_go_to_pdf = actions.on_go_to_pdf.clone();
+    let slider_frac = (((effective_zoom_pct.clamp(50, 400) as f32) - 50.0) / 350.0).clamp(0.0, 1.0);
 
     let island = div()
         .absolute()
@@ -1048,20 +1073,68 @@ fn render_preview_bottom_island(
                 )
                 .child(
                     div()
-                        .id("pdf-zoom-reset")
-                        .px(px(6.0))
-                        .py(px(4.0))
-                        .rounded(px(8.0))
+                        .id("pdf-zoom-slider")
+                        .w(px(76.0))
+                        .h(px(24.0))
+                        .mx(px(2.0))
+                        .flex()
+                        .items_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(color(N800)))
-                        .active(|s| s.opacity(0.72))
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            on_zoom_reset(w, cx);
+                        .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                            cx.stop_propagation();
+                            on_zoom_slider_down(ev, w, cx);
                         })
-                        .text_size(px(11.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(TEXT_PRIMARY))
-                        .child(zoom_label),
+                        .child(
+                            canvas(
+                                move |bounds, _, _| {
+                                    zoom_slider_bounds.set([
+                                        f32::from(bounds.origin.x),
+                                        f32::from(bounds.size.width),
+                                    ]);
+                                },
+                                move |bounds, (), window, _| {
+                                    let track_h = 3.0f32;
+                                    let w = f32::from(bounds.size.width);
+                                    let cy = f32::from(bounds.origin.y)
+                                        + f32::from(bounds.size.height) * 0.5;
+                                    let ox = f32::from(bounds.origin.x);
+                                    // Background track
+                                    window.paint_quad(fill(
+                                        Bounds::new(
+                                            point(px(ox), px(cy - track_h * 0.5)),
+                                            size(px(w), px(track_h)),
+                                        ),
+                                        color(N700),
+                                    ));
+                                    // Active filled segment
+                                    let fill_w = (w * slider_frac).max(0.0);
+                                    if fill_w > 0.5 {
+                                        window.paint_quad(fill(
+                                            Bounds::new(
+                                                point(px(ox), px(cy - track_h * 0.5)),
+                                                size(px(fill_w), px(track_h)),
+                                            ),
+                                            color(TEXT_PRIMARY),
+                                        ));
+                                    }
+                                    // Circular thumb (10px)
+                                    let thumb_d = 10.0f32;
+                                    let tx = (ox + w * slider_frac - thumb_d * 0.5)
+                                        .clamp(ox, (ox + w - thumb_d).max(ox));
+                                    let mut thumb = fill(
+                                        Bounds::new(
+                                            point(px(tx), px(cy - thumb_d * 0.5)),
+                                            size(px(thumb_d), px(thumb_d)),
+                                        ),
+                                        color(TEXT_PRIMARY),
+                                    );
+                                    thumb.corner_radii = Corners::all(px(thumb_d * 0.5));
+                                    window.paint_quad(thumb);
+                                },
+                            )
+                            .w_full()
+                            .h_full(),
+                        ),
                 )
                 .child(
                     div()
@@ -1078,6 +1151,23 @@ fn render_preview_bottom_island(
                             on_zoom_in(w, cx);
                         })
                         .child(icon("plus", 13.0, color(TEXT_SECONDARY))),
+                )
+                .child(
+                    div()
+                        .id("pdf-zoom-reset")
+                        .px(px(6.0))
+                        .py(px(4.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(N800)))
+                        .active(|s| s.opacity(0.72))
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            on_zoom_reset(w, cx);
+                        })
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(TEXT_PRIMARY))
+                        .child(zoom_label),
                 )
                 .child(div().w(px(1.0)).h(px(16.0)).mx(px(2.0)).bg(color(N700)))
                 .child(
@@ -1252,6 +1342,12 @@ pub fn paginate_blocks(
 
     for block in blocks {
         match block {
+            DocBlock::PageBreak => {
+                if !cur_page.is_empty() {
+                    pages.push(std::mem::take(&mut cur_page));
+                    cur_y = 0.0;
+                }
+            }
             DocBlock::List {
                 ordered,
                 bullet,
@@ -1426,6 +1522,15 @@ fn estimate_block_height(
             let lines = estimate_spans_wrapped_lines(spans, eff_fs, avail_w) as f32;
             lines * (eff_fs * 1.24) + if compact_parent { 1.0 } else { 3.5 }
         }
+        DocBlock::SplitRow { left, right } => {
+            let max_scale = left
+                .iter()
+                .chain(right.iter())
+                .map(span_size_scale)
+                .fold(1.0f32, f32::max)
+                .clamp(0.6, 2.0);
+            fs * max_scale * 1.28 + 1.0
+        }
         DocBlock::DisplayMath { lines, .. } => lines.len().max(1) as f32 * 15.0 + 5.0,
         DocBlock::List {
             compact,
@@ -1463,6 +1568,7 @@ fn estimate_block_height(
         DocBlock::Caption { .. } => 17.0,
         DocBlock::Rule => 10.0,
         DocBlock::VSpace(pt) => (*pt * 0.75).clamp(0.0, 36.0),
+        DocBlock::PageBreak => 0.0,
         DocBlock::MultiCols { cols, blocks } => {
             let col_count = (*cols).max(1);
             let col_w = (avail_w / col_count as f32).max(60.0);
@@ -1910,6 +2016,32 @@ fn render_doc_block(
         DocBlock::Paragraph(spans) => {
             render_block_paragraph(ctx, spans, scale, body_fs, body_color, force_italic, centered)
         }
+        DocBlock::SplitRow { left, right } => div()
+            .w_full()
+            .flex()
+            .flex_row()
+            .items_baseline()
+            .justify_between()
+            .gap(px(8.0 * scale))
+            .child(render_block_paragraph(
+                ctx,
+                left,
+                scale,
+                body_fs,
+                body_color,
+                force_italic,
+                false,
+            ))
+            .child(div().flex_shrink_0().child(render_block_paragraph(
+                ctx,
+                right,
+                scale,
+                body_fs,
+                body_color,
+                force_italic,
+                false,
+            )))
+            .into_any_element(),
         DocBlock::DisplayMath { lines, number } => {
             render_block_display_math(ctx, lines, *number, scale, body_fs)
         }
@@ -1979,6 +2111,7 @@ fn render_doc_block(
             .w_full()
             .h(px((*pt * 0.7 * scale).clamp(1.0, 24.0)))
             .into_any_element(),
+        DocBlock::PageBreak => div().w_full().h(px(0.0)).into_any_element(),
         DocBlock::MultiCols { cols, blocks } => {
             render_block_multicols(ctx, *cols, blocks, scale, force_italic, depth)
         }
@@ -3039,5 +3172,15 @@ mod tests {
         // 18 top pad + (700 + 700 + 500) + 2 * 20 gaps + 132 bottom pad = 2090
         assert_eq!(preview_content_height(&heights, 20.0, 132.0), 2090.0);
         assert_eq!(preview_content_height(&[], 20.0, 96.0), 114.0);
+    }
+
+    #[test]
+    fn zoom_percent_from_slider_x_maps_and_clamps_range() {
+        assert_eq!(zoom_percent_from_slider_x(100.0, 100.0, 100.0), 50);
+        assert_eq!(zoom_percent_from_slider_x(150.0, 100.0, 100.0), 225);
+        assert_eq!(zoom_percent_from_slider_x(200.0, 100.0, 100.0), 400);
+        assert_eq!(zoom_percent_from_slider_x(20.0, 100.0, 100.0), 50);
+        assert_eq!(zoom_percent_from_slider_x(400.0, 100.0, 100.0), 400);
+        assert_eq!(zoom_percent_from_slider_x(50.0, 100.0, 0.0), 100);
     }
 }
