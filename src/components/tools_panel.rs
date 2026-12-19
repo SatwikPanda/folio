@@ -18,6 +18,51 @@ use crate::ui::theme::{
     color_alpha, radius_pill,
 };
 
+const SETTINGS_CARD_BG: u32 = 0x101114;
+const SETTINGS_CARD_BORDER: u32 = 0x22242a;
+const SETTINGS_ROW_DIVIDER: u32 = 0x1d1f24;
+const SETTINGS_INPUT_BG: u32 = 0x14161a;
+const SETTINGS_INPUT_BORDER: u32 = 0x292c34;
+const SETTINGS_TRACK_BG: u32 = 0x1a1c22;
+const SETTINGS_BAR_FILL: u32 = 0xd8dade;
+
+fn tools_section_heading(title: &'static str, subtitle: Option<&'static str>) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(2.0))
+        .child(
+            div()
+                .text_size(px(14.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color(TEXT_PRIMARY))
+                .child(title),
+        )
+        .when_some(subtitle, |d, sub| {
+            d.child(
+                div()
+                    .text_size(px(12.0))
+                    .text_color(color(TEXT_TERTIARY))
+                    .child(sub),
+            )
+        })
+}
+
+fn tools_grouped_card() -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .rounded(px(12.0))
+        .bg(color(SETTINGS_CARD_BG))
+        .border_1()
+        .border_color(color(SETTINGS_CARD_BORDER))
+        .overflow_hidden()
+        .flex()
+        .flex_col()
+}
+
 pub struct AiDebugViewState<'a> {
     pub active_provider_label: &'a str,
     pub active_model: &'a str,
@@ -190,7 +235,7 @@ pub fn render_tools_panel(
             smooth_scroll_y(
                 "tools-body",
                 scroller,
-                div().child(anim::slide_up_fade(
+                div().w_full().child(anim::slide_up_fade(
                     ("tools-body-anim", active_tab as usize),
                     160,
                     8.0,
@@ -202,7 +247,7 @@ pub fn render_tools_panel(
 }
 
 fn render_project_info(stats: &DocumentStats) -> Div {
-    let cards: [(&str, usize); 8] = [
+    let rows: [(&str, usize); 8] = [
         ("Words", stats.words),
         ("Words in Text", stats.words_in_text),
         ("Words in Headers", stats.words_in_headers),
@@ -212,11 +257,7 @@ fn render_project_info(stats: &DocumentStats) -> Div {
         ("Number of math inlines", stats.num_math_inlines),
         ("Number of math displayed", stats.num_math_displayed),
     ];
-
-    let mut rows: Vec<Vec<(&str, usize)>> = Vec::new();
-    for chunk in cards.chunks(3) {
-        rows.push(chunk.to_vec());
-    }
+    let last_idx = rows.len() - 1;
 
     div()
         .p(px(18.0))
@@ -225,45 +266,57 @@ fn render_project_info(stats: &DocumentStats) -> Div {
         .gap(px(14.0))
         .child(
             div()
+                .w_full()
                 .text_size(px(16.0))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(color(TEXT_PRIMARY))
                 .child("Summary"),
         )
-        .children(rows.into_iter().map(|row| {
-            let missing = 3usize.saturating_sub(row.len());
-            div()
-                .flex()
-                .flex_row()
-                .gap(px(10.0))
-                .children(row.into_iter().map(|(label, val)| {
-                    div()
-                        .flex_1()
-                        .min_h(px(86.0))
-                        .p(px(12.0))
-                        .bg(color(BG_PANEL))
-                        .border_1()
-                        .border_color(color(BORDER_DIVIDER))
-                        .rounded(px(12.0))
-                        .flex()
-                        .flex_col()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .text_color(color(TEXT_TERTIARY))
-                                .child(label),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(20.0))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(TEXT_PRIMARY))
-                                .child(val.to_string()),
-                        )
-                }))
-                .children((0..missing).map(|_| div().flex_1()))
-        }))
+        .child(
+            tools_grouped_card().children(rows.into_iter().enumerate().map(|(idx, (label, val))| {
+                let is_primary = idx == 0;
+                div()
+                    .w_full()
+                    .min_w_0()
+                    .px(px(16.0))
+                    .py(px(12.5))
+                    .when(idx < last_idx, |d| {
+                        d.border_b_1().border_color(color(SETTINGS_ROW_DIVIDER))
+                    })
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(14.5))
+                            .font_weight(if is_primary {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(color(if is_primary {
+                                TEXT_PRIMARY
+                            } else {
+                                TEXT_SECONDARY
+                            }))
+                            .child(label),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(15.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(TEXT_PRIMARY))
+                            .child(val.to_string()),
+                    )
+            })),
+        )
 }
 
 fn render_versions(
@@ -629,34 +682,36 @@ fn render_logs(
                         )
                         .child(icon("chevron_down", 14.0, color(TEXT_SECONDARY))),
                 )
-                .child(
-                    div()
-                        .id("fix-all-ai-btn")
-                        .px(px(12.0))
-                        .py(px(6.0))
-                        .rounded(radius_pill())
-                        .bg(color(N800))
-                        .border_1()
-                        .border_color(color(N700))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color(N700)))
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            on_fix_all_ai(w, cx);
-                        })
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(TEXT_PRIMARY))
-                        .child("Fix all with AI"),
-                ),
+                .when(!diagnostics.is_empty(), |row| {
+                    row.child(
+                        div()
+                            .id("fix-all-ai-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(radius_pill())
+                            .bg(color(N800))
+                            .border_1()
+                            .border_color(color(N700))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(N700)))
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                on_fix_all_ai(w, cx);
+                            })
+                            .text_size(px(12.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(TEXT_PRIMARY))
+                            .child("Fix all with AI"),
+                    )
+                }),
         )
         .when(diagnostics.is_empty(), |d| {
             d.child(
                 div()
                     .p(px(14.0))
                     .rounded(px(12.0))
-                    .bg(color(BG_PANEL))
+                    .bg(color(SETTINGS_CARD_BG))
                     .border_1()
-                    .border_color(color(BORDER_DIVIDER))
+                    .border_color(color(SETTINGS_CARD_BORDER))
                     .text_size(px(13.0))
                     .text_color(color(TEXT_SECONDARY))
                     .child("No warnings or errors detected."),
@@ -753,11 +808,6 @@ fn render_ats_score(
     on_improve_ats_ai: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
 ) -> Div {
     let score_col = ats_score_color(report.overall_score);
-    let score_bg = match report.overall_score {
-        80..=100 => color_alpha(0x009f2024),
-        60..=79 => color_alpha(0xffb20024),
-        _ => color_alpha(0xff3d2f24),
-    };
     let quant_pct = if report.bullet_count > 0 {
         ((report.quantified_bullets as f32 / report.bullet_count as f32) * 100.0).round() as u32
     } else {
@@ -770,16 +820,10 @@ fn render_ats_score(
     };
     let jd_clear_entity = jd_input.clone();
 
-    let metric_chip = |label: &'static str, value: String| {
+    let inline_metric = |label: &'static str, value: String| {
         div()
             .flex_1()
-            .min_w(px(72.0))
-            .px(px(10.0))
-            .py(px(8.0))
-            .rounded(px(10.0))
-            .bg(color(BG_PANEL))
-            .border_1()
-            .border_color(color(BORDER_DIVIDER))
+            .min_w_0()
             .flex()
             .flex_col()
             .gap(px(2.0))
@@ -794,154 +838,28 @@ fn render_ats_score(
                 div()
                     .text_size(px(11.0))
                     .text_color(color(TEXT_TERTIARY))
+                    .whitespace_nowrap()
                     .child(label),
             )
     };
 
-    div()
-        .p(px(16.0))
+    let mut root = div()
+        .p(px(18.0))
         .pb(px(32.0))
         .flex()
         .flex_col()
-        .gap(px(16.0))
-        // Score hero card
+        .gap(px(18.0));
+
+    // Section 1: Header + Overview Card (Score, Inline Metrics, Minimal Monochrome Bar Graph)
+    let overview_card = tools_grouped_card()
+        // Row 1: Overall ATS Score & Gauge (the only colored element in the ATS tab)
         .child(
             div()
                 .w_full()
-                .p(px(16.0))
-                .rounded(px(14.0))
-                .bg(color(BG_PANEL))
-                .border_1()
-                .border_color(color(BORDER_DIVIDER))
-                .flex()
-                .flex_col()
-                .gap(px(14.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(12.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(12.0))
-                                .child(
-                                    div()
-                                        .text_size(px(36.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(color(score_col))
-                                        .child(format!("{}", report.overall_score)),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_col()
-                                        .gap(px(3.0))
-                                        .child(
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(6.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(13.5))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(color(TEXT_PRIMARY))
-                                                        .child("ATS Readiness"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .px(px(8.0))
-                                                        .py(px(2.0))
-                                                        .rounded(radius_pill())
-                                                        .bg(score_bg)
-                                                        .text_size(px(11.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(color(score_col))
-                                                        .child(report.grade_label),
-                                                ),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(11.5))
-                                                .text_color(color(TEXT_TERTIARY))
-                                                .child(if report.has_job_description {
-                                                    "Weighted with target job description"
-                                                } else {
-                                                    "Simulated resume rubric (paste a JD below)"
-                                                }),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("ats-improve-ai-btn")
-                                .h(px(30.0))
-                                .px(px(12.0))
-                                .rounded(radius_pill())
-                                .bg(color(N50))
-                                .flex_shrink_0()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(6.0))
-                                .cursor_pointer()
-                                .hover(|s| s.bg(color_alpha(0xe2e2e2ff)))
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    on_improve_ats_ai(w, cx);
-                                })
-                                .child(icon("sparkles", 12.0, color(0x0b0c0e)))
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(color(0x0b0c0e))
-                                        .child("Improve with AI"),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(6.0))
-                        .rounded(radius_pill())
-                        .bg(color(N800))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative((report.overall_score as f32 / 100.0).clamp(0.02, 1.0)))
-                                .rounded(radius_pill())
-                                .bg(color(score_col)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(8.0))
-                        .child(metric_chip("Words", format!("{}", report.word_count)))
-                        .child(metric_chip("Bullets", format!("{}", report.bullet_count)))
-                        .child(metric_chip("Quantified", format!("{quant_pct}%")))
-                        .child(metric_chip("Action Verbs", format!("{verb_pct}%"))),
-                ),
-        )
-        // Target Job Description keyword matcher
-        .child(
-            div()
-                .w_full()
-                .p(px(14.0))
-                .rounded(px(12.0))
-                .bg(color(BG_PANEL))
-                .border_1()
-                .border_color(color(BORDER_DIVIDER))
+                .px(px(16.0))
+                .py(px(14.0))
+                .border_b_1()
+                .border_color(color(SETTINGS_ROW_DIVIDER))
                 .flex()
                 .flex_col()
                 .gap(px(10.0))
@@ -949,44 +867,208 @@ fn render_ats_score(
                     div()
                         .flex()
                         .flex_row()
-                        .items_center()
+                        .items_baseline()
                         .justify_between()
+                        .gap(px(10.0))
                         .child(
                             div()
-                                .text_size(px(12.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(TEXT_PRIMARY))
-                                .child("Target Job Description"),
+                                .flex()
+                                .flex_row()
+                                .items_baseline()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .text_size(px(32.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(color(score_col))
+                                        .child(format!("{}", report.overall_score)),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(13.0))
+                                        .text_color(color(TEXT_TERTIARY))
+                                        .child("/ 100"),
+                                ),
                         )
-                        .when(report.has_job_description, |d| {
-                            d.child(
-                                div()
-                                    .id("ats-clear-jd-btn")
-                                    .px(px(8.0))
-                                    .py(px(2.0))
-                                    .rounded(radius_pill())
-                                    .bg(color(N700))
-                                    .cursor_pointer()
-                                    .hover(|s| s.bg(color(N600)))
-                                    .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-                                        cx.stop_propagation();
-                                        jd_clear_entity.update(cx, |ti, cx| ti.clear(cx));
-                                    })
-                                    .text_size(px(11.0))
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .child("Clear"),
-                            )
-                        }),
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(score_col))
+                                .child(report.grade_label),
+                        ),
                 )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(4.0))
+                        .rounded(radius_pill())
+                        .bg(color(SETTINGS_TRACK_BG))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(
+                                    (report.overall_score as f32 / 100.0).clamp(0.02, 1.0),
+                                ))
+                                .rounded(radius_pill())
+                                .bg(color(score_col)),
+                        ),
+                ),
+        )
+        // Row 2: Borderless inline metrics
+        .child(
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(12.0))
+                .when(!report.categories.is_empty(), |d| {
+                    d.border_b_1().border_color(color(SETTINGS_ROW_DIVIDER))
+                })
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(inline_metric("Words", format!("{}", report.word_count)))
+                .child(inline_metric("Bullets", format!("{}", report.bullet_count)))
+                .child(inline_metric("Quantified", format!("{quant_pct}%")))
+                .child(inline_metric("Action Verbs", format!("{verb_pct}%"))),
+        )
+        // Row 3: Minimal monochrome horizontal bar graph of category scores
+        .when(!report.categories.is_empty(), |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(13.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .text_size(px(11.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(TEXT_TERTIARY))
+                            .child("Category Scores"),
+                    )
+                    .children(report.categories.iter().map(|cat| {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .w(px(122.0))
+                                    .flex_shrink_0()
+                                    .overflow_hidden()
+                                    .whitespace_nowrap()
+                                    .text_size(px(11.5))
+                                    .text_color(color(TEXT_SECONDARY))
+                                    .child(cat.name),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .h(px(3.5))
+                                    .rounded(radius_pill())
+                                    .bg(color(SETTINGS_TRACK_BG))
+                                    .overflow_hidden()
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(
+                                                (cat.score as f32 / 100.0).clamp(0.02, 1.0),
+                                            ))
+                                            .rounded(radius_pill())
+                                            .bg(color(SETTINGS_BAR_FILL)),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .w(px(26.0))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .justify_end()
+                                    .text_size(px(11.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(TEXT_PRIMARY))
+                                    .child(format!("{}", cat.score)),
+                            )
+                    })),
+            )
+        });
+
+    root = root.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(tools_section_heading(
+                        "ATS Readiness",
+                        Some(if report.has_job_description {
+                            "Weighted with target job description"
+                        } else {
+                            "Simulated resume rubric"
+                        }),
+                    ))
+                    .child(
+                        div()
+                            .id("ats-improve-ai-btn")
+                            .h(px(30.0))
+                            .px(px(12.0))
+                            .rounded(radius_pill())
+                            .bg(color(N50))
+                            .flex_shrink_0()
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(6.0))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(0xe2e2e2)))
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                on_improve_ats_ai(w, cx);
+                            })
+                            .child(icon("sparkles", 12.0, color(0x0b0c0e)))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(0x0b0c0e))
+                                    .child("Improve with AI"),
+                            ),
+                    ),
+            )
+            .child(overview_card),
+    );
+
+    // Section 2: Target Job Description (Settings-style input + monochrome keyword chips)
+    let jd_card = tools_grouped_card()
+        .child(
+            div()
+                .w_full()
+                .px(px(14.0))
+                .py(px(12.0))
                 .child(
                     div()
                         .w_full()
                         .h(px(34.0))
                         .px(px(11.0))
-                        .rounded(px(9.0))
-                        .bg(color(BG_APP))
+                        .rounded(px(8.0))
+                        .bg(color(SETTINGS_INPUT_BG))
                         .border_1()
-                        .border_color(color(BORDER_INPUT))
+                        .border_color(color(SETTINGS_INPUT_BORDER))
                         .flex()
                         .items_center()
                         .on_mouse_down(MouseButton::Left, {
@@ -997,103 +1079,157 @@ fn render_ats_score(
                             }
                         })
                         .child(jd_input.clone()),
-                )
-                .when(!report.matched_keywords.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(ACCENT_SUCCESS))
-                                    .child(format!("Matched ({})", report.matched_keywords.len())),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(5.0))
-                                    .children(report.matched_keywords.iter().map(|kw| {
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(radius_pill())
-                                            .bg(color_alpha(0x009f2024))
-                                            .text_size(px(11.0))
-                                            .text_color(color(0x56d364))
-                                            .child(kw.clone())
-                                    })),
-                            ),
-                    )
-                })
-                .when(!report.missing_keywords.is_empty(), |d| {
-                    d.child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .text_size(px(11.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(color(ACCENT_ERROR))
-                                    .child(format!("Missing ({})", report.missing_keywords.len())),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .flex_row()
-                                    .flex_wrap()
-                                    .gap(px(5.0))
-                                    .children(report.missing_keywords.iter().map(|kw| {
-                                        div()
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(radius_pill())
-                                            .bg(color_alpha(0xff3d2f24))
-                                            .text_size(px(11.0))
-                                            .text_color(color(0xff7b72))
-                                            .child(kw.clone())
-                                    })),
-                            ),
-                    )
-                }),
+                ),
         )
-        // Top recommendations
-        .when(!report.top_suggestions.is_empty(), |d| {
-            d.child(
+        .when(!report.matched_keywords.is_empty(), |card| {
+            card.child(
                 div()
                     .w_full()
-                    .p(px(14.0))
-                    .rounded(px(12.0))
-                    .bg(color(BG_PANEL))
-                    .border_1()
-                    .border_color(color(BORDER_DIVIDER))
+                    .px(px(14.0))
+                    .py(px(11.0))
+                    .border_t_1()
+                    .border_color(color(SETTINGS_ROW_DIVIDER))
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(12.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(TEXT_PRIMARY))
-                            .child("Top Recommendations"),
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(TEXT_SECONDARY))
+                            .child(format!("Matched ({})", report.matched_keywords.len())),
                     )
-                    .children(report.top_suggestions.iter().map(|tip| {
+                    .child(
                         div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .children(report.matched_keywords.iter().map(|kw| {
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(radius_pill())
+                                    .bg(color(0x1b1d22))
+                                    .border_1()
+                                    .border_color(color(0x32353f))
+                                    .text_size(px(11.0))
+                                    .text_color(color(TEXT_PRIMARY))
+                                    .child(kw.clone())
+                            })),
+                    ),
+            )
+        })
+        .when(!report.missing_keywords.is_empty(), |card| {
+            card.child(
+                div()
+                    .w_full()
+                    .px(px(14.0))
+                    .py(px(11.0))
+                    .border_t_1()
+                    .border_color(color(SETTINGS_ROW_DIVIDER))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .text_size(px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(TEXT_TERTIARY))
+                            .child(format!("Missing ({})", report.missing_keywords.len())),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .gap(px(5.0))
+                            .children(report.missing_keywords.iter().map(|kw| {
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(2.0))
+                                    .rounded(radius_pill())
+                                    .bg(color(SETTINGS_INPUT_BG))
+                                    .border_1()
+                                    .border_color(color(SETTINGS_CARD_BORDER))
+                                    .text_size(px(11.0))
+                                    .text_color(color(TEXT_TERTIARY))
+                                    .child(kw.clone())
+                            })),
+                    ),
+            )
+        });
+
+    root = root.child(
+        div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(
+                div()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(tools_section_heading(
+                        "Target Job Description",
+                        Some("Paste a JD or keywords to score relevance"),
+                    ))
+                    .when(report.has_job_description, |d| {
+                        d.child(
+                            div()
+                                .id("ats-clear-jd-btn")
+                                .px(px(10.0))
+                                .py(px(4.0))
+                                .rounded(radius_pill())
+                                .bg(color(N800))
+                                .border_1()
+                                .border_color(color(BORDER_DIVIDER))
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(N700)))
+                                .on_mouse_down(MouseButton::Left, move |_, _, cx| {
+                                    cx.stop_propagation();
+                                    jd_clear_entity.update(cx, |ti, cx| ti.clear(cx));
+                                })
+                                .text_size(px(11.5))
+                                .text_color(color(TEXT_SECONDARY))
+                                .child("Clear"),
+                        )
+                    }),
+            )
+            .child(jd_card),
+    );
+
+    // Section 3: Recommendations
+    if !report.top_suggestions.is_empty() {
+        let last_tip = report.top_suggestions.len() - 1;
+        root = root.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(10.0))
+                .child(tools_section_heading("Recommendations", None))
+                .child(tools_grouped_card().children(
+                    report.top_suggestions.iter().enumerate().map(|(idx, tip)| {
+                        div()
+                            .w_full()
+                            .min_w_0()
+                            .px(px(14.0))
+                            .py(px(10.5))
+                            .when(idx < last_tip, |d| {
+                                d.border_b_1().border_color(color(SETTINGS_ROW_DIVIDER))
+                            })
                             .flex()
                             .flex_row()
                             .items_start()
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .pt(px(2.0))
-                                    .text_size(px(11.0))
-                                    .text_color(color(ACCENT_WARNING))
+                                    .pt(px(1.0))
+                                    .text_size(px(12.0))
+                                    .text_color(color(TEXT_TERTIARY))
                                     .child("•"),
                             )
                             .child(
@@ -1104,38 +1240,50 @@ fn render_ats_score(
                                     .text_color(color(TEXT_SECONDARY))
                                     .child(tip.clone()),
                             )
-                    })),
-            )
-        })
-        // Category breakdown cards
-        .children(report.categories.iter().map(|cat| {
-            let cat_col = ats_score_color(cat.score);
-            div()
-                .w_full()
-                .p(px(14.0))
-                .rounded(px(12.0))
-                .bg(color(BG_PANEL))
-                .border_1()
-                .border_color(color(BORDER_DIVIDER))
-                .flex()
-                .flex_col()
-                .gap(px(9.0))
+                    }),
+                )),
+        );
+    }
+
+    // Section 4: Monochrome Category Breakdown Cards
+    if !report.categories.is_empty() {
+        let mut breakdown = div()
+            .flex()
+            .flex_col()
+            .gap(px(10.0))
+            .child(tools_section_heading(
+                "Breakdown",
+                Some("Checks evaluated per ATS rubric category"),
+            ));
+
+        for cat in &report.categories {
+            let last_chk = cat.checks.len().saturating_sub(1);
+            let cat_card = tools_grouped_card()
                 .child(
                     div()
+                        .w_full()
+                        .px(px(14.0))
+                        .py(px(11.0))
+                        .when(!cat.checks.is_empty(), |d| {
+                            d.border_b_1().border_color(color(SETTINGS_ROW_DIVIDER))
+                        })
                         .flex()
                         .flex_row()
                         .items_center()
                         .justify_between()
+                        .gap(px(10.0))
                         .child(
                             div()
+                                .flex_1()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(8.0))
+                                .min_w_0()
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_size(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
                                         .text_color(color(TEXT_PRIMARY))
                                         .child(cat.name),
                                 )
@@ -1143,67 +1291,86 @@ fn render_ats_score(
                                     div()
                                         .text_size(px(11.0))
                                         .text_color(color(TEXT_TERTIARY))
+                                        .whitespace_nowrap()
                                         .child(format!("{}% weight", cat.weight_percent)),
                                 ),
                         )
                         .child(
                             div()
+                                .flex_shrink_0()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(cat_col))
+                                .text_color(color(TEXT_PRIMARY))
                                 .child(format!("{}/100", cat.score)),
                         ),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(4.0))
-                        .rounded(radius_pill())
-                        .bg(color(N800))
-                        .overflow_hidden()
-                        .child(
-                            div()
-                                .h_full()
-                                .w(gpui::relative((cat.score as f32 / 100.0).clamp(0.02, 1.0)))
-                                .rounded(radius_pill())
-                                .bg(color(cat_col)),
-                        ),
-                )
-                .children(cat.checks.iter().map(|chk| {
-                    let (icon_name, icon_col) = match chk.severity {
-                        AtsSeverity::Pass => ("check", ACCENT_SUCCESS),
-                        AtsSeverity::Warn => ("warning", ACCENT_WARNING),
-                        AtsSeverity::Fail => ("error", ACCENT_ERROR),
+                .children(cat.checks.iter().enumerate().map(|(idx, chk)| {
+                    let (icon_name, icon_col, badge_label, badge_col) = match chk.severity {
+                        AtsSeverity::Pass => ("check", TEXT_PRIMARY, "Pass", TEXT_TERTIARY),
+                        AtsSeverity::Warn => ("warning", TEXT_SECONDARY, "Warn", TEXT_SECONDARY),
+                        AtsSeverity::Fail => ("close", TEXT_TERTIARY, "Fix", TEXT_PRIMARY),
                     };
                     div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(14.0))
+                        .py(px(10.0))
+                        .when(idx < last_chk, |d| {
+                            d.border_b_1().border_color(color(SETTINGS_ROW_DIVIDER))
+                        })
                         .flex()
                         .flex_row()
                         .items_start()
-                        .gap(px(8.0))
-                        .child(div().pt(px(2.0)).child(icon(icon_name, 12.0, color(icon_col))))
+                        .justify_between()
+                        .gap(px(10.0))
                         .child(
                             div()
                                 .flex_1()
                                 .min_w_0()
                                 .flex()
-                                .flex_col()
-                                .gap(px(1.0))
+                                .flex_row()
+                                .items_start()
+                                .gap(px(8.0))
+                                .child(div().pt(px(2.0)).child(icon(icon_name, 12.0, color(icon_col))))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color(TEXT_PRIMARY))
-                                        .child(chk.label.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(11.0))
-                                        .text_color(color(TEXT_TERTIARY))
-                                        .child(chk.detail.clone()),
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(1.5))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.0))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(color(TEXT_PRIMARY))
+                                                .child(chk.label.clone()),
+                                        )
+                                        .child(
+                                            div()
+                                                .text_size(px(11.0))
+                                                .text_color(color(TEXT_TERTIARY))
+                                                .child(chk.detail.clone()),
+                                        ),
                                 ),
                         )
-                }))
-        }))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .pt(px(1.0))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(badge_col))
+                                .child(badge_label),
+                        )
+                }));
+            breakdown = breakdown.child(cat_card);
+        }
+
+        root = root.child(breakdown);
+    }
+
+    root
 }
 
 fn phase_badge_color(phase: AiRequestPhase) -> u32 {

@@ -7,9 +7,8 @@ use crate::components::settings_panel::SettingsTab;
 use crate::models::{ProjectSummary, SortField, ViewMode, format_relative_time};
 use crate::ui::smooth_scroll::smooth_scroll_y;
 use crate::ui::theme::{
-    ACCENT_SUCCESS, ACCENT_WARNING, BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER,
-    BORDER_INPUT, N50, N150, N700, N800, N900, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color,
-    menu_shadow, radius_pill,
+    BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N700, N900,
+    TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, menu_shadow, radius_pill,
 };
 
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
@@ -53,138 +52,6 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
         .flex()
         .flex_row()
         .p(px(10.0))
-        .gap(px(10.0))
-        // Left Sidebar
-        .when(app.dashboard_sidebar_open, |d| {
-            let sidebar_div = div()
-                .h_full()
-                .flex()
-                .flex_col()
-                .justify_between()
-                .px(px(6.0))
-                .py(px(6.0))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(16.0))
-                        // Top row: drag area + collapse button
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .px(px(8.0))
-                                .h(px(36.0))
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .h_full()
-                                        .window_control_area(WindowControlArea::Drag),
-                                )
-                                .child(
-                                    div()
-                                        .id("dash-collapse-sidebar")
-                                        .size(px(32.0))
-                                        .rounded(px(8.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(color(N800)))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                this.dashboard_sidebar_open = false;
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(icon("sidebar_toggle", 16.0, color(TEXT_SECONDARY))),
-                                ),
-                        )
-                        // Active "Your Projects" nav pill
-                        .child(
-                            div()
-                                .h(px(40.0))
-                                .px(px(14.0))
-                                .rounded(px(12.0))
-                                .bg(color(BG_ACTIVE))
-                                .flex()
-                                .items_center()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(color(TEXT_PRIMARY))
-                                .child("Your Projects"),
-                        ),
-                )
-                // Left sidebar footer: Settings menu + Local Workspace label
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .id("dash-settings-btn")
-                                .h(px(38.0))
-                                .px(px(12.0))
-                                .rounded(px(10.0))
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .justify_between()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(color(BG_HOVER)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, window, cx| {
-                                        cx.stop_propagation();
-                                        this.open_settings(SettingsTab::General, window, cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(10.0))
-                                        .child(icon("settings", 15.0, color(TEXT_SECONDARY)))
-                                        .child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(color(TEXT_PRIMARY))
-                                                .child("Settings"),
-                                        ),
-                                )
-                                .child(
-                                    div()
-                                        .size(px(7.0))
-                                        .rounded(radius_pill())
-                                        .bg(color(if app.ai_configured {
-                                            ACCENT_SUCCESS
-                                        } else {
-                                            ACCENT_WARNING
-                                        })),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .px(px(12.0))
-                                .py(px(4.0))
-                                .text_size(px(11.5))
-                                .text_color(color(TEXT_TERTIARY))
-                                .child("Local Workspace"),
-                        ),
-                );
-            d.child(anim::expand_width_fade(
-                "dash-sidebar-anim",
-                200,
-                268.0,
-                sidebar_div,
-            ))
-        })
         // Main Dashboard Content Panel
         .child(
             div()
@@ -213,27 +80,6 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(12.0))
-                                .when(!app.dashboard_sidebar_open, |d| {
-                                    d.child(
-                                        div()
-                                            .id("dash-expand-sidebar")
-                                            .size(px(32.0))
-                                            .rounded(px(8.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(color(N700)))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    this.dashboard_sidebar_open = true;
-                                                    cx.notify();
-                                                }),
-                                            )
-                                            .child(icon("sidebar_toggle", 16.0, color(TEXT_SECONDARY))),
-                                    )
-                                })
                                 .child(
                                     div()
                                         .text_size(px(18.0))
@@ -248,13 +94,37 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                 .h_full()
                                 .window_control_area(WindowControlArea::Drag),
                         )
-                        // Right toolbar controls: Search + List/Grid + Import + + New
+                        // Right toolbar controls: Settings + Search + List/Grid + Import + + New
                         .child(
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(10.0))
+                                // Settings gear button
+                                .child(
+                                    div()
+                                        .id("dash-settings-btn")
+                                        .size(px(36.0))
+                                        .rounded(radius_pill())
+                                        .bg(color(BG_APP))
+                                        .border_1()
+                                        .border_color(color(BORDER_INPUT))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(color(N700)))
+                                        .active(|s| s.opacity(0.8))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.open_settings(SettingsTab::General, window, cx);
+                                            }),
+                                        )
+                                        .child(icon("settings", 16.0, color(TEXT_SECONDARY))),
+                                )
                                 // Search pill
                                 .child(
                                     div()

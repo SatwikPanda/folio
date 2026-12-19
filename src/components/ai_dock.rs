@@ -54,7 +54,6 @@ pub struct AiComposerState {
     pub popover: Option<AiDockPopover>,
     pub provider: AiProvider,
     pub provider_label: &'static str,
-    pub provider_configured: [bool; 4],
     pub model_badge: String,
     pub active_model_id: String,
     pub model_options: Vec<AiModelOption>,
@@ -1121,6 +1120,7 @@ fn render_composer_popover(
                         .id((id_prefix, 300u64 + i as u64))
                         .w_full()
                         .h(px(MODEL_PICKER_ROW_HEIGHT_PX))
+                        .flex_shrink_0()
                         .px(px(8.0))
                         .rounded(px(8.0))
                         .bg(color(if is_active {
@@ -1208,7 +1208,6 @@ fn render_composer_popover(
                                         .children(AiProvider::all().into_iter().enumerate().map(
                                             |(i, prov)| {
                                                 let is_active = prov == state.provider;
-                                                let is_ready = state.provider_configured[i];
                                                 let cb = on_sel_provider.clone();
                                                 let (active_bg, logo_sz) = match prov {
                                                     AiProvider::Gemini => (0xffffff, 26.0),
@@ -1242,7 +1241,7 @@ fn render_composer_popover(
                                                             cb(prov, w, cx);
                                                         },
                                                     );
-                                                let tile = if is_active {
+                                                if is_active {
                                                     base.bg(color(active_bg)).child(
                                                         img(provider_color_image(prov))
                                                             .size(px(logo_sz)),
@@ -1255,20 +1254,7 @@ fn render_composer_popover(
                                                             24.0,
                                                             color(0x9ca3af),
                                                         ))
-                                                };
-                                                tile.child(
-                                                    div()
-                                                        .absolute()
-                                                        .top(px(5.0))
-                                                        .right(px(5.0))
-                                                        .size(px(5.0))
-                                                        .rounded(radius_pill())
-                                                        .bg(color(if is_ready {
-                                                            AI_ACCENT_FAST
-                                                        } else {
-                                                            ACCENT_WARNING
-                                                        })),
-                                                )
+                                                }
                                             },
                                         )),
                                 ),
@@ -1288,7 +1274,8 @@ fn render_composer_popover(
                                         models_col,
                                     )
                                     .w_full()
-                                    .h(px(list_height)),
+                                    .h(px(list_height))
+                                    .max_h(px(list_height)),
                                 ),
                         )
                         .child(popover_divider())

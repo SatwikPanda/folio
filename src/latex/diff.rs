@@ -319,11 +319,312 @@ pub fn reject_all_remaining_hunks(current_text: &str, hunks: &[DiffHunk]) -> Str
     text
 }
 
-fn extract_json_object(raw: &str) -> Option<Value> {
+fn strip_leading_fence(raw: &str) -> &str {
     let trimmed = raw.trim();
-    if let Ok(v) = serde_json::from_str::<Value>(trimmed)
+    if let Some(after_ticks) = trimmed.strip_prefix("```") {
+        if let Some(nl) = after_ticks.find('\n') {
+            return after_ticks[nl + 1..].trim_start();
+        }
+    }
+    trimmed
+}
+
+fn is_latex_n_command(rest: &str) -> bool {
+    const STEMS: &[&str] = &[
+        "ewpage",
+        "ormalsize",
+        "eedspace",
+        "oindent",
+        "ewcommand",
+        "ewenvironment",
+        "ewline",
+        "ewlength",
+        "ewcounter",
+        "umbering",
+        "otag",
+        "ocite",
+    ];
+    for stem in STEMS {
+        if let Some(tail) = rest.strip_prefix(stem) {
+            if tail
+                .chars()
+                .next()
+                .is_none_or(|c| !c.is_ascii_alphabetic())
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Repairs common single-backslash LaTeX escapes inside JSON string literals
+/// (e.g. `\item`, `\textbf`, `\begin`, `\%`, `\newpage`) without disturbing
+/// already-escaped `\\command` pairs or genuine JSON `\n`/`\r`/`\t`/`\uXXXX` escapes.
+fn repair_latex_json_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 32);
+    let mut in_string = false;
+    let mut iter = input.char_indices().peekable();
+
+    while let Some((_, ch)) = iter.next() {
+        if !in_string {
+            if ch == '"' {
+                in_string = true;
+            }
+            out.push(ch);
+            continue;
+        }
+
+        match ch {
+            '"' => {
+                in_string = false;
+                out.push('"');
+            }
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\\' => match iter.next() {
+                None => out.push_str("\\\\"),
+                Some((_, next @ ('"' | '\\' | '/'))) => {
+                    out.push('\\');
+                    out.push(next);
+                }
+                Some((next_idx, 'n')) => {
+                    let after_n = &input[next_idx + 1..];
+                    if is_latex_n_command(after_n) {
+                        out.push_str("\\\\n");
+                    } else {
+                        out.push_str("\\n");
+                    }
+                }
+                Some((_, next @ ('b' | 'f' | 't'))) => {
+                    let next_is_alpha = iter
+                        .peek()
+                        .is_some_and(|&(_, c)| c.is_ascii_alphabetic());
+                    if next_is_alpha {
+                        out.push_str("\\\\");
+                        out.push(next);
+                    } else {
+                        out.push('\\');
+                        out.push(next);
+                    }
+                }
+                Some((_, 'r')) => {
+                    let next_is_alpha = iter
+                        .peek()
+                        .is_some_and(|&(_, c)| c.is_ascii_alphabetic());
+                    if next_is_alpha {
+                        out.push_str("\\\\r");
+                    } else {
+                        out.push_str("\\r");
+                    }
+                }
+                Some((u_idx, 'u')) => {
+                    let after_u = &input[u_idx + 1..];
+                    let valid_unicode = after_u.len() >= 4
+                        && after_u.as_bytes()[..4]
+                            .iter()
+                            .all(u8::is_ascii_hexdigit);
+                    if valid_unicode {
+                        out.push_str("\\u");
+                    } else {
+                        out.push_str("\\\\u");
+                    }
+                }
+                Some((_, other)) => {
+                    out.push_str("\\\\");
+                    out.push(other);
+                }
+            },
+            _ => out.push(ch),
+        }
+    }
+
+    out
+}
+
+fn try_parse_json_object(candidate: &str) -> Option<Value> {
+    if let Ok(v) = serde_json::from_str::<Value>(candidate)
         && v.is_object()
     {
+        return Some(v);
+    }
+    let repaired = repair_latex_json_escapes(candidate);
+    if let Ok(v) = serde_json::from_str::<Value>(&repaired)
+        && v.is_object()
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn extract_json_string_field(raw: &str, key: &str) -> Option<String> {
+    let stripped = strip_leading_fence(raw);
+    let start = stripped.find('{')?;
+    let repaired = repair_latex_json_escapes(&stripped[start..]);
+    let pattern = format!("\"{key}\"");
+
+    let mut search_from = 0usize;
+    while let Some(rel) = repaired[search_from..].find(&pattern) {
+        let after_key = search_from + rel + pattern.len();
+        let bytes = repaired.as_bytes();
+        let mut i = after_key;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b':' {
+            search_from = after_key;
+            continue;
+        }
+        i += 1;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() || bytes[i] != b'"' {
+            search_from = after_key;
+            continue;
+        }
+        let str_start = i;
+        i += 1;
+        let mut escaped = false;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                return serde_json::from_str::<String>(&repaired[str_start..=i]).ok();
+            }
+            i += 1;
+        }
+        return None;
+    }
+    None
+}
+
+fn extract_partial_edit_object(raw: &str) -> Option<Value> {
+    let stripped = strip_leading_fence(raw);
+    let start = stripped.find('{')?;
+    let repaired = repair_latex_json_escapes(&stripped[start..]);
+    let bytes = repaired.as_bytes();
+
+    let key = "\"edits\"";
+    let mut search_from = 0usize;
+    let mut array_start = None;
+    while let Some(rel) = repaired[search_from..].find(key) {
+        let after_key = search_from + rel + key.len();
+        let mut i = after_key;
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i] == b':' {
+            i += 1;
+            while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'[' {
+                array_start = Some(i + 1);
+                break;
+            }
+        }
+        search_from = after_key;
+    }
+
+    let mut i = array_start?;
+    let mut in_string = false;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    let mut obj_start: Option<usize> = None;
+    let mut recovered_edits: Vec<Value> = Vec::new();
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_string = false;
+            }
+        } else {
+            match b {
+                b'"' => in_string = true,
+                b'{' => {
+                    if depth == 0 {
+                        obj_start = Some(i);
+                    }
+                    depth += 1;
+                }
+                b'}' => {
+                    if depth > 0 {
+                        depth -= 1;
+                        if depth == 0
+                            && let Some(os) = obj_start.take()
+                            && let Some(obj) = try_parse_json_object(&repaired[os..=i])
+                            && obj.get("search").is_some_and(Value::is_string)
+                            && obj.get("replace").is_some_and(Value::is_string)
+                        {
+                            recovered_edits.push(obj);
+                        }
+                    }
+                }
+                b']' if depth == 0 => break,
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+
+    if recovered_edits.is_empty() {
+        return None;
+    }
+
+    let summary = extract_json_string_field(raw, "summary")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Proposed LaTeX changes".to_string());
+
+    Some(serde_json::json!({
+        "summary": summary,
+        "edits": recovered_edits,
+    }))
+}
+
+fn repair_control_char_latex_escapes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 8);
+    let mut iter = s.chars().peekable();
+    while let Some(ch) = iter.next() {
+        match ch {
+            '\x08' => out.push_str("\\b"),
+            '\x0c' => out.push_str("\\f"),
+            '\t' if iter.peek().is_some_and(|c| c.is_ascii_alphabetic()) => {
+                out.push_str("\\t");
+            }
+            '\r' if !matches!(iter.peek(), Some('\n')) => {
+                out.push_str("\\r");
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn looks_like_edit_json(raw: &str) -> bool {
+    let trimmed = strip_leading_fence(raw).trim();
+    if !trimmed.starts_with('{') {
+        return false;
+    }
+    trimmed.contains("\"edits\"")
+        || trimmed.contains("\"updated_latex\"")
+        || trimmed.contains("\"no_changes\"")
+        || (trimmed.contains("\"summary\"") && trimmed.contains("\"search\""))
+}
+
+fn extract_json_object(raw: &str) -> Option<Value> {
+    let trimmed = raw.trim();
+    if let Some(v) = try_parse_json_object(trimmed) {
         return Some(v);
     }
 
@@ -337,9 +638,7 @@ fn extract_json_object(raw: &str) -> Option<Value> {
         };
         if let Some(rel_end) = trimmed[after_lang..].find("```") {
             let block = trimmed[after_lang..(after_lang + rel_end)].trim();
-            if let Ok(v) = serde_json::from_str::<Value>(block)
-                && v.is_object()
-            {
+            if let Some(v) = try_parse_json_object(block) {
                 return Some(v);
             }
             search_from = after_lang + rel_end + 3;
@@ -349,15 +648,15 @@ fn extract_json_object(raw: &str) -> Option<Value> {
     }
 
     // Fallback to outermost { ... }.
-    let first = trimmed.find('{')?;
-    let last = trimmed.rfind('}')?;
-    if last > first
-        && let Ok(v) = serde_json::from_str::<Value>(&trimmed[first..=last])
-        && v.is_object()
+    if let (Some(first), Some(last)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && last > first
+        && let Some(v) = try_parse_json_object(&trimmed[first..=last])
     {
         return Some(v);
     }
-    None
+
+    // Fallback: recover completed { "search": ..., "replace": ... } entries from truncated JSON.
+    extract_partial_edit_object(trimmed)
 }
 
 fn apply_search_replace_once(doc: &str, search: &str, replace: &str) -> Option<String> {
@@ -455,9 +754,11 @@ pub fn parse_ai_latex_edit_response(original: &str, raw: &str) -> ParsedAiEdit {
             };
         }
 
+        let mut had_edits = false;
         if let Some(edits) = obj.get("edits").and_then(|v| v.as_array())
             && !edits.is_empty()
         {
+            had_edits = true;
             let mut working = orig_norm.clone();
             let mut applied_any = false;
             for item in edits {
@@ -471,6 +772,17 @@ pub fn parse_ai_latex_edit_response(original: &str, raw: &str) -> ParsedAiEdit {
                 if let Some(next) = apply_search_replace_once(&working, search, replace) {
                     working = next;
                     applied_any = true;
+                } else if search.contains(['\x08', '\x0c', '\t', '\r'])
+                    || replace.contains(['\x08', '\x0c', '\t', '\r'])
+                {
+                    let repaired_search = repair_control_char_latex_escapes(search);
+                    let repaired_replace = repair_control_char_latex_escapes(replace);
+                    if let Some(next) =
+                        apply_search_replace_once(&working, &repaired_search, &repaired_replace)
+                    {
+                        working = next;
+                        applied_any = true;
+                    }
                 }
             }
             if applied_any && working != orig_norm {
@@ -493,10 +805,17 @@ pub fn parse_ai_latex_edit_response(original: &str, raw: &str) -> ParsedAiEdit {
             }
         }
 
+        let msg = if had_edits {
+            format!(
+                "{summary} (Edits did not match the current file — try again or select lines to edit.)"
+            )
+        } else {
+            summary
+        };
         return ParsedAiEdit {
-            summary: summary.clone(),
+            summary: msg.clone(),
             updated_latex: None,
-            reply_only: Some(summary),
+            reply_only: Some(msg),
         };
     }
 
@@ -516,6 +835,17 @@ pub fn parse_ai_latex_edit_response(original: &str, raw: &str) -> ParsedAiEdit {
     let trimmed = raw.trim();
     let fallback = if trimmed.is_empty() {
         "No changes proposed.".to_string()
+    } else if looks_like_edit_json(trimmed) {
+        if let Some(summary) = extract_json_string_field(trimmed, "summary")
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+        {
+            format!(
+                "{summary} (Could not apply edits automatically — response was incomplete. Try again.)"
+            )
+        } else {
+            "AI returned an incomplete edit response. Please try again.".to_string()
+        }
     } else {
         trimmed.to_string()
     };
@@ -746,5 +1076,105 @@ mod tests {
         let remaining = accept_hunk_in_hunks(&hunks, 1);
         let reverted = reject_all_remaining_hunks(prop, &remaining);
         assert_eq!(reverted, "L1\nOLD1\nL3\nNEW2\nL5\nOLD3\nL7");
+    }
+
+    #[test]
+    fn parse_ai_edit_repairs_unescaped_latex_backslashes_in_json() {
+        let original = "\\begin{itemize}\n  \\item Old bullet at 10%.\n\\end{itemize}\n\\textbf{Heading}";
+        let raw = concat!(
+            "{\n",
+            "  \"summary\": \"Improved bullet and heading.\",\n",
+            "  \"edits\": [\n",
+            "    {\n",
+            "      \"search\": \"  \\item Old bullet at 10%.\",\n",
+            "      \"replace\": \"  \\item Increased velocity by 10%.\"\n",
+            "    },\n",
+            "    {\n",
+            "      \"search\": \"\\begin{itemize}\\n  \\item Increased velocity by 10%.\\n\\end{itemize}\\n\\textbf{Heading}\",\n",
+            "      \"replace\": \"\\begin{itemize}\\n  \\item Increased velocity by 10%.\\n\\end{itemize}\\n\\textbf{Impact}\"\n",
+            "    }\n",
+            "  ]\n",
+            "}"
+        );
+        let parsed = parse_ai_latex_edit_response(original, raw);
+        assert_eq!(parsed.summary, "Improved bullet and heading.");
+        assert!(parsed.reply_only.is_none());
+        let updated = parsed.updated_latex.expect("expected repaired edits to apply");
+        assert!(updated.contains("\\item Increased velocity by 10%."));
+        assert!(updated.contains("\\begin{itemize}"));
+        assert!(updated.contains("\\textbf{Impact}"));
+    }
+
+    #[test]
+    fn parse_ai_edit_recovers_complete_edits_from_truncated_json() {
+        let original = concat!(
+            "\\begin{itemize}\n",
+            "  \\item Architected responsive UI/UX systems across 3 platforms.\n",
+            "  \\item Engineered dynamic web interfaces using Next.js.\n",
+            "\\end{itemize}\n",
+            "\\begin{itemize}\n",
+            "  \\item Spearheaded end-to-end development for [X,000+] users.\n",
+            "\\end{itemize}\n",
+            "\\begin{itemize}\n",
+            "  \\item Founded a web agency lifting average customer conversion.\n",
+            "\\end{itemize}"
+        );
+        let raw = concat!(
+            "{\n",
+            "  \"summary\": \"Refined experience bullets using the XYZ formula.\",\n",
+            "  \"edits\": [\n",
+            "    {\n",
+            "      \"search\": \"  \\item Architected responsive UI/UX systems across 3 platforms.\\n  \\item Engineered dynamic web interfaces using Next.js.\",\n",
+            "      \"replace\": \"  \\item Boosted conversion by [X%] by architecting responsive UI/UX systems.\\n  \\item Reduced latency by [X%] using Next.js.\"\n",
+            "    },\n",
+            "    {\n",
+            "      \"search\": \"  \\item Spearheaded end-to-end development for [X,000+] users.\",\n",
+            "      \"replace\": \"  \\item Supported [X,000+] users by spearheading end-to-end development.\"\n",
+            "    },\n",
+            "    {\n",
+            "      \"search\": \"  \\item Founded a web agency lifting average customer"
+        );
+        let parsed = parse_ai_latex_edit_response(original, raw);
+        assert_eq!(parsed.summary, "Refined experience bullets using the XYZ formula.");
+        assert!(parsed.reply_only.is_none());
+        let updated = parsed.updated_latex.expect("expected first two edits to recover");
+        assert!(updated.contains("\\item Boosted conversion by [X%]"));
+        assert!(updated.contains("\\item Supported [X,000+] users"));
+        assert!(updated.contains("\\item Founded a web agency lifting average customer conversion."));
+    }
+
+    #[test]
+    fn parse_ai_edit_never_dumps_raw_json_into_reply_only() {
+        let original = "\\section{Experience}\n\\item Old line.";
+        let raw = concat!(
+            "{\n",
+            "  \"summary\": \"Refining experience bullets.\",\n",
+            "  \"edits\": [\n",
+            "    {\n",
+            "      \"search\": \"\\item Old line."
+        );
+        let parsed = parse_ai_latex_edit_response(original, raw);
+        assert!(parsed.updated_latex.is_none());
+        let reply = parsed.reply_only.expect("expected clean fallback message");
+        assert!(!reply.trim_start().starts_with('{'));
+        assert!(!reply.contains("\"edits\""));
+        assert!(reply.contains("Refining experience bullets."));
+    }
+
+    #[test]
+    fn parse_ai_edit_rescues_control_char_corrupted_textbf_and_begin() {
+        let original = "\\begin{itemize}\n\\textbf{Lead} developer\n\\end{itemize}";
+        // Valid JSON where single backslashes `\b` and `\t` parse as \x08 and \x09 control chars.
+        let raw = r#"{"summary":"Updated role.","edits":[{"search":"\begin{itemize}\n\textbf{Lead} developer","replace":"\begin{itemize}\n\textbf{Senior Lead} developer"}]}"#;
+        // Sanity check that raw serde_json really produces \x08 and \x09 here.
+        let v: Value = serde_json::from_str(raw).expect("valid JSON with \\b and \\t");
+        assert!(v["edits"][0]["search"].as_str().unwrap().contains('\x08'));
+        assert!(v["edits"][0]["search"].as_str().unwrap().contains('\x09'));
+
+        let parsed = parse_ai_latex_edit_response(original, raw);
+        assert!(parsed.reply_only.is_none());
+        let updated = parsed.updated_latex.expect("expected control-char rescued edit to apply");
+        assert!(updated.contains("\\begin{itemize}"));
+        assert!(updated.contains("\\textbf{Senior Lead} developer"));
     }
 }

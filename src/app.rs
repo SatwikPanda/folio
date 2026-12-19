@@ -37,18 +37,18 @@ use crate::components::pdf_preview::{
 use crate::components::settings_panel::{SettingsTab, render_settings_modal};
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::titlebar::render_floating_window_controls;
-use crate::latex::compiler::{CompileResult, compile_project};
+use crate::latex::compiler::{CompileResult, CompileStatus, compile_project};
 use crate::latex::diff::{
     DiffHunk, accept_hunk_in_hunks, compute_diff_hunks, format_change_log_message,
     parse_ai_latex_edit_response, reject_all_remaining_hunks, reject_hunk_in_text,
 };
-use crate::latex::parser::{DocBlock, compute_stats, parse_outline};
+use crate::latex::parser::{DocBlock, compute_stats, lint_latex, parse_outline};
 use crate::latex::source_sync::{build_safe_latex_replacement, find_editable_latex_range};
 use crate::models::{
     AiProvider, AppSettings, ChatMessage, ChatRole, ChatThread, CommentFilter, CommentItem,
-    DiagnosticItem, DocumentStats, OpenTab, OutlineEntry, PageSize, PreviewLayout, ProjectData,
-    ProjectSummary, SidebarTab, SortField, TexEngine, ToolsTab, ViewMode, ZoomLevel,
-    is_image_file,
+    DiagnosticItem, DiagnosticSeverity, DocumentStats, OpenTab, OutlineEntry, PageSize,
+    PreviewLayout, ProjectData, ProjectSummary, SidebarTab, SortField, TexEngine, ToolsTab,
+    ViewMode, ZoomLevel, is_image_file,
 };
 use crate::services::storage::LocalStorage;
 use crate::ui::theme::{
@@ -565,7 +565,6 @@ pub struct PrismApp {
     pub dashboard_view: ViewMode,
     pub sort_field: SortField,
     pub sort_asc: bool,
-    pub dashboard_sidebar_open: bool,
     pub search_input: Entity<TextInput>,
     pub open_menu: Option<ActiveMenu>,
     pub modal: Option<ActiveModal>,
@@ -579,6 +578,24 @@ pub struct PrismApp {
     _ai_test_task: Option<Task<()>>,
     _ai_models_task: Option<Task<()>>,
     _app_subscriptions: Vec<Subscription>,
+}
+
+fn refresh_live_diagnostics_for_file(w: &mut WorkspaceState, file_name: &str, text: &str) {
+    let is_tex = file_name == w.project.summary.active_main_file || file_name.ends_with(".tex");
+    if !is_tex {
+        return;
+    }
+    let diags = lint_latex(file_name, text, &w.project.files);
+    let has_err = diags.iter().any(|d| d.severity == DiagnosticSeverity::Error);
+    let has_warn = diags.iter().any(|d| d.severity == DiagnosticSeverity::Warning);
+    w.compile_result.diagnostics = diags;
+    w.compile_result.status = if has_err {
+        CompileStatus::Error
+    } else if has_warn {
+        CompileStatus::Warning
+    } else {
+        CompileStatus::CompiledLivePreview
+    };
 }
 
 impl PrismApp {
@@ -682,7 +699,6 @@ impl PrismApp {
             dashboard_view: ViewMode::List,
             sort_field: SortField::Created,
             sort_asc: false,
-            dashboard_sidebar_open: true,
             search_input,
             open_menu: None,
             modal: None,
@@ -1688,6 +1704,7 @@ impl PrismApp {
             };
             let new_text = w.editor.read(cx).text().to_string();
             w.file_buffers.insert(active_file.clone(), new_text.clone());
+            refresh_live_diagnostics_for_file(w, &active_file, &new_text);
             w.edit_revision = w.edit_revision.wrapping_add(1);
             let has_pending_diff_on_active = w
                 .pending_ai_diff
@@ -1761,6 +1778,7 @@ impl PrismApp {
         }
 
         let _ = main_file;
+        cx.notify();
         if should_dispatch_live {
             self.dispatch_live_compile_and_render(cx);
         }
@@ -2043,6 +2061,7 @@ impl PrismApp {
             });
             w.outline = parse_outline(&text);
             w.stats = compute_stats(&text);
+            refresh_live_diagnostics_for_file(w, file_name, &text);
             window.focus(&w.editor.focus_handle(cx));
         }
         cx.notify();
@@ -2077,6 +2096,7 @@ impl PrismApp {
                     });
                     w.outline = parse_outline(&text);
                     w.stats = compute_stats(&text);
+                    refresh_live_diagnostics_for_file(w, &fname, &text);
                     window.focus(&w.editor.focus_handle(cx));
                 }
             }
@@ -2666,6 +2686,7 @@ impl PrismApp {
         self.ai_configured =
             !provider.requires_api_key() || self.storage.secure_store().has_api_key(provider);
         self.smooth_scrolls.get("ai-model-picker-scroll").reset();
+        self.ensure_composer_models_loaded(cx);
         self.persist_settings_live(cx);
         self.show_toast(format!("Switched provider to {}", provider.label()), cx);
         cx.notify();
@@ -2963,6 +2984,40 @@ impl PrismApp {
         .detach();
     }
 
+    pub fn ensure_composer_models_loaded(&mut self, cx: &mut Context<Self>) {
+        let provider = self.settings.ai_provider;
+        if self.settings_discovered_models.contains_key(&provider) || self.settings_models_loading {
+            return;
+        }
+        let api_key = self
+            .storage
+            .secure_store()
+            .get_api_key(provider)
+            .ok()
+            .flatten();
+        if provider.requires_api_key() && api_key.is_none() {
+            return;
+        }
+        let base_url = self.settings.resolved_ai_base_url();
+        self.settings_models_loading = true;
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_available_models(provider, &base_url, api_key.as_deref()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.settings_models_loading = false;
+                if let Ok(models) = res
+                    && !models.is_empty()
+                {
+                    this.settings_discovered_models.insert(provider, models);
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub fn build_composer_model_options(&self) -> Vec<AiModelOption> {
         let provider = self.settings.ai_provider;
         let mut out: Vec<AiModelOption> = Vec::new();
@@ -2991,10 +3046,33 @@ impl PrismApp {
                     "gemini-3.5-flash",
                     "gemini-flash-lite-latest",
                     "gemini-2.5-flash-lite",
+                    "gemini-2.5-flash",
+                    "gemini-2.5-pro",
                 ],
-                AiProvider::OpenAiCompatible => &["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"],
-                AiProvider::Anthropic => &["claude-3-5-haiku-latest", "claude-sonnet-4-20250514"],
-                AiProvider::Ollama => &["llama3.2", "qwen2.5-coder"],
+                AiProvider::OpenAiCompatible => &[
+                    "gpt-4o-mini",
+                    "gpt-4.1-mini",
+                    "gpt-4.1",
+                    "gpt-4o",
+                    "o4-mini",
+                    "o3-mini",
+                ],
+                AiProvider::Anthropic => &[
+                    "claude-3-5-haiku-latest",
+                    "claude-sonnet-4-20250514",
+                    "claude-3-7-sonnet-latest",
+                    "claude-3-5-sonnet-latest",
+                    "claude-opus-4-20250514",
+                    "claude-3-opus-latest",
+                ],
+                AiProvider::Ollama => &[
+                    "llama3.2",
+                    "qwen2.5-coder",
+                    "deepseek-r1",
+                    "mistral",
+                    "gemma3",
+                    "codellama",
+                ],
             };
             for id in defaults {
                 push_unique_model(&mut out, (*id).to_string());
@@ -3054,15 +3132,6 @@ impl PrismApp {
             ws.ai_dock_status.clone()
         };
 
-        let store = self.storage.secure_store();
-        let provider_configured = [
-            !AiProvider::Gemini.requires_api_key() || store.has_api_key(AiProvider::Gemini),
-            !AiProvider::OpenAiCompatible.requires_api_key()
-                || store.has_api_key(AiProvider::OpenAiCompatible),
-            !AiProvider::Anthropic.requires_api_key() || store.has_api_key(AiProvider::Anthropic),
-            !AiProvider::Ollama.requires_api_key() || store.has_api_key(AiProvider::Ollama),
-        ];
-
         AiComposerState {
             active_file: active_file.to_string(),
             selection_lines,
@@ -3073,7 +3142,6 @@ impl PrismApp {
             popover: ws.ai_dock_popover,
             provider: self.settings.ai_provider,
             provider_label: self.settings.ai_provider.short_label(),
-            provider_configured,
             model_badge: self.settings.active_model_label(),
             active_model_id: self.settings.resolved_ai_model(),
             model_options: self.build_composer_model_options(),
@@ -3431,6 +3499,7 @@ impl PrismApp {
             w.active_tab = tab_idx;
             w.file_buffers
                 .insert(target_file.to_string(), norm_proposed.clone());
+            refresh_live_diagnostics_for_file(w, target_file, &norm_proposed);
             w.outline = parse_outline(&norm_proposed);
             w.stats = compute_stats(&norm_proposed);
             w.ai_dock_status = None;
@@ -3554,7 +3623,7 @@ impl PrismApp {
     }
 
     pub fn accept_diff_hunk(&mut self, hunk_id: usize, cx: &mut Context<Self>) {
-        let finished = {
+        let (finished, should_compile) = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
             };
@@ -3567,8 +3636,22 @@ impl PrismApp {
             } else {
                 return;
             }
+            let diff_file = diff.file_name.clone();
             let remaining = accept_hunk_in_hunks(&diff.hunks, hunk_id);
             diff.hunks = remaining.clone();
+            let finished = if diff.hunks.is_empty() {
+                w.pending_ai_diff.take()
+            } else {
+                None
+            };
+            let cur_text = w
+                .file_buffers
+                .get(&diff_file)
+                .cloned()
+                .unwrap_or_else(|| w.editor.read(cx).text().to_string());
+            refresh_live_diagnostics_for_file(w, &diff_file, &cur_text);
+            let is_tex =
+                diff_file.ends_with(".tex") || diff_file == w.project.summary.active_main_file;
             w.editor.update(cx, |ed, cx| {
                 if remaining.is_empty() {
                     ed.clear_inline_diff(cx);
@@ -3576,12 +3659,12 @@ impl PrismApp {
                     ed.set_inline_diff(remaining, cx);
                 }
             });
-            if diff.hunks.is_empty() {
-                w.pending_ai_diff.take()
-            } else {
-                None
-            }
+            (finished, is_tex)
         };
+
+        if should_compile {
+            self.trigger_workspace_live_compile(cx);
+        }
 
         if let Some(diff) = finished {
             self.save_active_buffer(cx);
@@ -3633,7 +3716,13 @@ impl PrismApp {
             };
             diff.rejected_hunks += 1;
             diff.hunks = remaining.clone();
+            let done = if diff.hunks.is_empty() {
+                w.pending_ai_diff.take()
+            } else {
+                None
+            };
             w.file_buffers.insert(file_name.clone(), reverted.clone());
+            refresh_live_diagnostics_for_file(w, &file_name, &reverted);
             w.outline = parse_outline(&reverted);
             w.stats = compute_stats(&reverted);
             w.edit_revision = w.edit_revision.wrapping_add(1);
@@ -3646,11 +3735,6 @@ impl PrismApp {
                 }
             });
             let is_tex = file_name.ends_with(".tex") || file_name == w.project.summary.active_main_file;
-            let done = if diff.hunks.is_empty() {
-                w.pending_ai_diff.take()
-            } else {
-                None
-            };
             (done, is_tex)
         };
 
@@ -3696,7 +3780,7 @@ impl PrismApp {
         };
         self.ensure_diff_file_active(&file_name, cx);
 
-        let diff = {
+        let (diff, should_compile) = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
             };
@@ -3706,12 +3790,21 @@ impl PrismApp {
             d.accepted_added += d.pending_added_lines();
             d.accepted_removed += d.pending_removed_lines();
             d.hunks.clear();
+            let cur_text = w.editor.read(cx).text().to_string();
+            w.file_buffers.insert(file_name.clone(), cur_text.clone());
+            refresh_live_diagnostics_for_file(w, &file_name, &cur_text);
+            let is_tex =
+                file_name.ends_with(".tex") || file_name == w.project.summary.active_main_file;
             w.editor.update(cx, |ed, cx| {
                 ed.clear_inline_diff(cx);
             });
             w.ai_dock_status = None;
-            d
+            (d, is_tex)
         };
+
+        if should_compile {
+            self.trigger_workspace_live_compile(cx);
+        }
 
         self.save_active_buffer(cx);
         let log_entry = format_change_log_message(
@@ -3758,6 +3851,7 @@ impl PrismApp {
             d.rejected_hunks += d.hunks.len();
             d.hunks.clear();
             w.file_buffers.insert(file_name.clone(), reverted.clone());
+            refresh_live_diagnostics_for_file(w, &file_name, &reverted);
             w.outline = parse_outline(&reverted);
             w.stats = compute_stats(&reverted);
             w.edit_revision = w.edit_revision.wrapping_add(1);
@@ -4186,6 +4280,17 @@ impl PrismApp {
                 if let Ok(reloaded) = self.storage.load_project(&w.project.summary.id) {
                     w.project.files = reloaded.files;
                 }
+                let active_tex = match w.open_tabs.get(w.active_tab) {
+                    Some(OpenTab::File(f))
+                        if *f == w.project.summary.active_main_file || f.ends_with(".tex") =>
+                    {
+                        f.clone()
+                    }
+                    _ => w.project.summary.active_main_file.clone(),
+                };
+                if let Some(tex_src) = w.file_buffers.get(&active_tex).cloned() {
+                    refresh_live_diagnostics_for_file(w, &active_tex, &tex_src);
+                }
                 w.new_file_open = false;
                 w.new_file_input.update(cx, |ti, cx| ti.clear(cx));
                 self.show_toast(format!("Created {trimmed}"), cx);
@@ -4331,9 +4436,10 @@ impl PrismApp {
 
     pub fn improve_resume_ats_with_ai(&mut self, cx: &mut Context<Self>) {
         let prompt = {
-            let AppScreen::Workspace(w) = &self.screen else {
+            let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
             };
+            w.ai_attach_file = true;
             let target_file = match w.open_tabs.get(w.active_tab) {
                 Some(OpenTab::File(f)) if !is_image_file(f) => f.clone(),
                 _ => w.project.summary.active_main_file.clone(),
@@ -4354,6 +4460,7 @@ impl PrismApp {
                 ),
                 "Rewrite weak or passive bullets using Google's XYZ formula (Accomplished X as measured by Y by doing Z) without inventing fake metrics—use concise placeholders like [X%] only where metrics are completely missing.".to_string(),
                 "Ensure clean single-column ATS-safe formatting, standard headings, and strong action verbs.".to_string(),
+                "Return compact targeted edits only for the bullets/sections being improved (1-3 changed lines per edit), without repeating unchanged blocks.".to_string(),
             ];
             if !report.top_suggestions.is_empty() {
                 lines.push("Prioritized fixes:".to_string());

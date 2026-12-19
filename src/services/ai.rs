@@ -1065,6 +1065,8 @@ const EDIT_GUIDANCE: &str = concat!(
     "Respond FAST with ONLY a single JSON object (no markdown outside JSON):\n",
     "- STRONGLY prefer compact targeted patches: {\"summary\": \"1 short sentence\", \"edits\": [{\"search\": \"exact minimal verbatim snippet\", \"replace\": \"replacement LaTeX\"}]}\n",
     "- Include ONLY changed lines in `edits` (with minimal unique context) — do NOT repeat unchanged sections.\n",
+    "- Keep each edit object small (1-3 changed lines/bullets) so multi-edit responses stay fast and complete.\n",
+    "- All backslashes inside JSON strings MUST be double-escaped (e.g. `\\\\item`, `\\\\textbf`, `\\\\section`, `\\\\%`) for valid JSON.\n",
     "- Use {\"summary\": \"1 short sentence\", \"updated_latex\": \"...\"} ONLY when rewriting >60% of the entire file.\n",
     "- If the user only asked a question without edits: {\"summary\": \"concise answer\", \"no_changes\": true}\n",
     "Ensure LaTeX compiles cleanly and keep `search` snippets exact and unambiguous."

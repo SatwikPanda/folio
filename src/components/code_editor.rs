@@ -2583,9 +2583,9 @@ impl Render for LatexCodeEditor {
                             .py(px(2.0))
                             .rounded(px(6.0))
                             .text_size(px(11.0))
-                            .text_color(color(0x4ade80))
+                            .text_color(color(TEXT_PRIMARY))
                             .cursor(CursorStyle::PointingHand)
-                            .hover(|s| s.bg(color_alpha(0x22c55e28)))
+                            .hover(|s| s.bg(color(0x28292a)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |_, _, _, cx| {
@@ -2596,7 +2596,7 @@ impl Render for LatexCodeEditor {
                             .on_mouse_up(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
-                            .child(icon("check", 11.0, color(0x4ade80)))
+                            .child(icon("check", 11.0, color(TEXT_PRIMARY)))
                             .child("Accept"),
                     )
                     .child(
@@ -2609,9 +2609,9 @@ impl Render for LatexCodeEditor {
                             .py(px(2.0))
                             .rounded(px(6.0))
                             .text_size(px(11.0))
-                            .text_color(color(0xf87171))
+                            .text_color(color(TEXT_PRIMARY))
                             .cursor(CursorStyle::PointingHand)
-                            .hover(|s| s.bg(color_alpha(0xff3d2f28)))
+                            .hover(|s| s.bg(color(0x28292a)))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(move |_, _, _, cx| {
@@ -2622,7 +2622,7 @@ impl Render for LatexCodeEditor {
                             .on_mouse_up(MouseButton::Left, |_, _, cx| {
                                 cx.stop_propagation();
                             })
-                            .child(icon("close", 11.0, color(0xf87171)))
+                            .child(icon("close", 11.0, color(TEXT_PRIMARY)))
                             .child("Reject"),
                     )
             }))

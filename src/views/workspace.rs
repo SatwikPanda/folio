@@ -24,11 +24,10 @@ use crate::models::{
 };
 use crate::ui::smooth_scroll::smooth_scroll_y;
 use crate::ui::theme::{
-    ACCENT_SUCCESS, ACCENT_WARNING, AI_COMPOSER_BG, AI_COMPOSER_BORDER, AI_SURFACE_ELEVATED,
-    AI_SURFACE_HOVER, BG_ACTIVE, BG_APP, BG_CODE, BG_HOVER, BG_PANEL, BORDER_CODE,
-    BORDER_DIVIDER, BORDER_INPUT, N50, N150, N700, N800, N900, TEXT_PRIMARY, TEXT_SECONDARY,
-    TEXT_TERTIARY, TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT, active_tab_shadow, color, color_alpha,
-    menu_shadow, popover_shadow, radius_pill,
+    AI_COMPOSER_BG, AI_COMPOSER_BORDER, AI_SURFACE_ELEVATED, AI_SURFACE_HOVER, BG_ACTIVE, BG_APP,
+    BG_CODE, BG_HOVER, BG_PANEL, BORDER_CODE, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N700, N800,
+    N900, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT,
+    active_tab_shadow, color, menu_shadow, popover_shadow, radius_pill,
 };
 use crate::views::dashboard::menu_row;
 
@@ -84,12 +83,20 @@ pub fn render_workspace(
             }),
             on_toggle_popover: Rc::new(move |pop, _, cx| {
                 e_pop.update(cx, |this, cx| {
+                    let mut opened_model_picker = false;
                     if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
                         w.ai_dock_popover = if w.ai_dock_popover == Some(pop) {
                             None
                         } else {
+                            if pop == crate::components::ai_dock::AiDockPopover::ModelPicker {
+                                opened_model_picker = true;
+                            }
                             Some(pop)
                         };
+                    }
+                    if opened_model_picker {
+                        this.smooth_scrolls.get("ai-model-picker-scroll").reset();
+                        this.ensure_composer_models_loaded(cx);
                     }
                     cx.notify();
                 });
@@ -2294,7 +2301,6 @@ fn render_floating_diff_review_bar(
                     .flex_row()
                     .items_center()
                     .gap(px(8.0))
-                    .child(icon("sparkles", 13.0, color(TEXT_SECONDARY)))
                     .child(
                         div()
                             .text_size(px(12.0))
@@ -2375,7 +2381,6 @@ fn render_floating_diff_review_bar(
                         .flex_row()
                         .items_center()
                         .gap(px(6.0))
-                        .child(icon("sparkles", 12.5, color(TEXT_SECONDARY)))
                         .child(
                             div()
                                 .text_size(px(12.0))
@@ -2385,22 +2390,14 @@ fn render_floating_diff_review_bar(
                         )
                         .child(
                             div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(radius_pill())
-                                .bg(color_alpha(0x2ea0432e))
-                                .text_size(px(10.5))
+                                .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(color(0x56d364))
                                 .child(format!("+{added}")),
                         )
                         .child(
                             div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(radius_pill())
-                                .bg(color_alpha(0xf851492e))
-                                .text_size(px(10.5))
+                                .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(color(0xff7b72))
                                 .child(format!("-{removed}")),
@@ -2484,9 +2481,8 @@ fn render_floating_diff_review_bar(
                 .child(
                     div()
                         .id("dock-diff-reject-all-btn")
-                        .h(px(26.0))
-                        .px(px(10.0))
-                        .rounded(radius_pill())
+                        .size(px(26.0))
+                        .rounded(px(7.0))
                         .bg(color(N800))
                         .border_1()
                         .border_color(color(BORDER_DIVIDER))
@@ -2503,27 +2499,22 @@ fn render_floating_diff_review_bar(
                                 this.reject_pending_ai_diff(cx);
                             }),
                         )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(color(TEXT_PRIMARY))
-                                .child("Reject All"),
-                        ),
+                        .child(icon("close", 13.0, color(TEXT_PRIMARY))),
                 )
                 .child(
                     div()
                         .id("dock-diff-accept-all-btn")
-                        .h(px(26.0))
-                        .px(px(12.0))
-                        .rounded(radius_pill())
-                        .bg(color(0x238636))
+                        .size(px(26.0))
+                        .rounded(px(7.0))
+                        .bg(color(N700))
+                        .border_1()
+                        .border_color(color(BORDER_INPUT))
                         .flex()
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(color(0x2ea043)))
-                        .active(|s| s.opacity(0.82))
+                        .hover(|s| s.bg(color(AI_SURFACE_HOVER)))
+                        .active(|s| s.opacity(0.8))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -2531,13 +2522,7 @@ fn render_floating_diff_review_bar(
                                 this.accept_pending_ai_diff(cx);
                             }),
                         )
-                        .child(
-                            div()
-                                .text_size(px(11.5))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(0xffffff))
-                                .child("Accept All"),
-                        ),
+                        .child(icon("check", 13.5, color(TEXT_PRIMARY))),
                 ),
         )
 }
@@ -2566,6 +2551,8 @@ fn render_floating_status_card(msg: &str, cx: &mut Context<PrismApp>) -> Div {
             div()
                 .flex_1()
                 .min_w_0()
+                .max_h(px(160.0))
+                .overflow_hidden()
                 .text_size(px(12.0))
                 .line_height(px(17.0))
                 .text_color(color(TEXT_SECONDARY))

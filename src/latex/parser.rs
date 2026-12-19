@@ -4101,8 +4101,16 @@ fn extract_body(source: &str) -> &str {
 fn strip_comment(line: &str) -> &str {
     let bytes = line.as_bytes();
     for i in 0..bytes.len() {
-        if bytes[i] == b'%' && (i == 0 || bytes[i - 1] != b'\\') {
-            return &line[..i];
+        if bytes[i] == b'%' {
+            let mut backslashes = 0usize;
+            let mut j = i;
+            while j > 0 && bytes[j - 1] == b'\\' {
+                backslashes += 1;
+                j -= 1;
+            }
+            if backslashes % 2 == 0 {
+                return &line[..i];
+            }
         }
     }
     line
@@ -4203,6 +4211,23 @@ mod tests {
         let diags = lint_latex("main.tex", EXAMPLE_MAIN_TEX, &files);
         assert!(diags.iter().any(|d| d.message.contains("Overfull \\hbox")));
         assert!(!diags.iter().any(|d| d.severity == DiagnosticSeverity::Error));
+    }
+
+    #[test]
+    fn lint_clears_errors_once_fixed_and_handles_double_backslash_comment() {
+        let files = vec!["main.tex".to_string()];
+        let broken = "\\section{Intro}\n\\textbf{Broken\nDone\\\\% comment with stray { brace";
+        let before = lint_latex("main.tex", broken, &files);
+        assert!(
+            before
+                .iter()
+                .any(|d| d.severity == DiagnosticSeverity::Error && d.message.contains("unclosed")),
+            "expected unclosed brace error before fix, got: {before:?}"
+        );
+
+        let fixed = "\\section{Intro}\n\\textbf{Fixed}\nDone\\\\% comment with stray { brace";
+        let after = lint_latex("main.tex", fixed, &files);
+        assert!(after.is_empty(), "expected no diagnostics after fix, got: {after:?}");
     }
 
     #[test]
