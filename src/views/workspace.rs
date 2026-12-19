@@ -24,10 +24,11 @@ use crate::models::{
 };
 use crate::ui::smooth_scroll::smooth_scroll_y;
 use crate::ui::theme::{
-    ACCENT_SUCCESS, ACCENT_WARNING, BG_ACTIVE, BG_APP, BG_CODE, BG_HOVER, BG_PANEL, BORDER_CODE,
+    ACCENT_SUCCESS, ACCENT_WARNING, AI_COMPOSER_BG, AI_COMPOSER_BORDER, AI_SURFACE_ELEVATED,
+    AI_SURFACE_HOVER, BG_ACTIVE, BG_APP, BG_CODE, BG_HOVER, BG_PANEL, BORDER_CODE,
     BORDER_DIVIDER, BORDER_INPUT, N50, N150, N700, N800, N900, TEXT_PRIMARY, TEXT_SECONDARY,
     TEXT_TERTIARY, TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT, active_tab_shadow, color, color_alpha,
-    menu_shadow, radius_pill,
+    menu_shadow, popover_shadow, radius_pill,
 };
 use crate::views::dashboard::menu_row;
 
@@ -59,14 +60,19 @@ pub fn render_workspace(
         _ => ws.project.summary.active_main_file.clone(),
     };
     let composer_state = app.build_ai_composer_state(ws, &active_tex_file, cx);
-    let make_dock_actions = |submit_cb: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>| -> AiDockActions {
+    let make_dock_actions = |submit_cb: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
+                             quick_prompt_cb: Rc<
+        dyn Fn(String, &mut gpui::Window, &mut gpui::App),
+    >|
+     -> AiDockActions {
         let e_stop = app_entity.clone();
         let e_pop = app_entity.clone();
         let e_close = app_entity.clone();
         let e_fast = app_entity.clone();
         let e_file = app_entity.clone();
         let e_diag = app_entity.clone();
-        let e_qp = app_entity.clone();
+        let e_clear_sel = app_entity.clone();
+        let e_prov = app_entity.clone();
         let e_sel = app_entity.clone();
         let e_ref = app_entity.clone();
         let e_set = app_entity.clone();
@@ -126,13 +132,12 @@ pub fn render_workspace(
                     cx.notify();
                 });
             }),
-            on_quick_prompt: Rc::new(move |prompt, _, cx| {
-                e_qp.update(cx, |this, cx| {
-                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
-                        w.ai_dock_popover = None;
-                    }
-                    this.submit_inline_latex_edit(&prompt, None, cx);
-                });
+            on_clear_selection: Rc::new(move |_, cx| {
+                e_clear_sel.update(cx, |this, cx| this.clear_editor_selection(cx));
+            }),
+            on_quick_prompt: quick_prompt_cb,
+            on_select_provider: Rc::new(move |prov, _, cx| {
+                e_prov.update(cx, |this, cx| this.quick_select_ai_provider(prov, cx));
             }),
             on_select_model: Rc::new(move |model_id, _, cx| {
                 e_sel.update(cx, |this, cx| this.quick_select_ai_model(model_id, cx));
@@ -211,50 +216,106 @@ pub fn render_workspace(
                                 Some(OpenTab::Chat(id)) => Some(id.clone()),
                                 _ => None,
                             } {
-                                let msgs = ws
+                                let (thread_title, msgs) = ws
                                     .project
                                     .meta
                                     .chats
                                     .iter()
                                     .find(|c| c.id == chat_id)
-                                    .map(|c| c.messages.clone())
-                                    .unwrap_or_default();
-                                let cid1 = chat_id.clone();
-                                let cid2 = chat_id.clone();
-                                let e1 = app_entity.clone();
-                                let e2 = app_entity.clone();
+                                    .map(|c| (c.title.clone(), c.messages.clone()))
+                                    .unwrap_or_else(|| ("New chat".to_string(), Vec::new()));
+                                let cid_starter = chat_id.clone();
+                                let cid_submit = chat_id.clone();
+                                let cid_qp = chat_id.clone();
+                                let cid_regen = chat_id.clone();
+                                let cid_clear = chat_id.clone();
+                                let e_starter = app_entity.clone();
+                                let e_submit = app_entity.clone();
+                                let e_qp = app_entity.clone();
                                 let e_copy = app_entity.clone();
+                                let e_regen = app_entity.clone();
+                                let e_reuse = app_entity.clone();
+                                let e_apply = app_entity.clone();
+                                let e_new = app_entity.clone();
+                                let e_clear = app_entity.clone();
+                                let e_back = app_entity.clone();
                                 let chat_composer = composer_state.clone();
                                 let streaming_preview = ws.ai_streaming_chat_preview.clone();
                                 render_chat_tab_view(
+                                    &thread_title,
                                     &msgs,
                                     &ws.chat_tab_input,
                                     &chat_composer,
                                     &streaming_preview,
                                     app.smooth_scrolls.get("chat-messages-scroll"),
                                     ChatTabActions {
-                                        on_review_paper: Rc::new(move |_, cx| {
-                                            let cid = cid1.clone();
-                                            e1.update(cx, |this, cx| {
-                                                this.send_chat_message(
-                                                    &cid,
-                                                    "Review this LaTeX paper for clarity, structure, mathematical notation, and LaTeX issues, and suggest concrete improvements.",
+                                        on_starter_prompt: Rc::new(move |prompt, _, cx| {
+                                            let cid = cid_starter.clone();
+                                            e_starter.update(cx, |this, cx| {
+                                                this.send_chat_message(&cid, &prompt, cx);
+                                            });
+                                        }),
+                                        on_copy_message: Rc::new(move |key, txt, _, cx| {
+                                            e_copy.update(cx, |this, cx| {
+                                                this.copy_with_feedback(
+                                                    key,
+                                                    txt,
+                                                    "Copied to clipboard",
                                                     cx,
                                                 );
                                             });
                                         }),
-                                        on_copy_message: Rc::new(move |txt, _, cx| {
-                                            e_copy.update(cx, |this, cx| {
-                                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(txt));
-                                                this.show_toast("Copied reply", cx);
+                                        on_regenerate_message: Rc::new(move |msg_idx, _, cx| {
+                                            let cid = cid_regen.clone();
+                                            e_regen.update(cx, |this, cx| {
+                                                this.regenerate_chat_reply(&cid, msg_idx, cx);
                                             });
                                         }),
-                                        dock: make_dock_actions(Rc::new(move |_, cx| {
-                                            let cid = cid2.clone();
-                                            e2.update(cx, |this, cx| {
-                                                this.submit_active_chat_tab(&cid, cx);
+                                        on_reuse_prompt: Rc::new(move |prompt, w, cx| {
+                                            e_reuse.update(cx, |this, cx| {
+                                                this.reuse_chat_prompt(prompt, w, cx);
                                             });
-                                        })),
+                                        }),
+                                        on_apply_code: Rc::new(move |code, w, cx| {
+                                            e_apply.update(cx, |this, cx| {
+                                                this.apply_chat_code_to_editor(&code, w, cx);
+                                            });
+                                        }),
+                                        on_new_chat: Rc::new(move |w, cx| {
+                                            e_new.update(cx, |this, cx| {
+                                                this.open_new_chat_tab(w, cx);
+                                            });
+                                        }),
+                                        on_clear_chat: Rc::new(move |_, cx| {
+                                            let cid = cid_clear.clone();
+                                            e_clear.update(cx, |this, cx| {
+                                                this.clear_chat_thread(&cid, cx);
+                                            });
+                                        }),
+                                        on_back_to_editor: Rc::new(move |w, cx| {
+                                            e_back.update(cx, |this, cx| {
+                                                this.switch_to_active_editor_tab(w, cx);
+                                            });
+                                        }),
+                                        dock: make_dock_actions(
+                                            Rc::new(move |_, cx| {
+                                                let cid = cid_submit.clone();
+                                                e_submit.update(cx, |this, cx| {
+                                                    this.submit_active_chat_tab(&cid, cx);
+                                                });
+                                            }),
+                                            Rc::new(move |prompt, _, cx| {
+                                                let cid = cid_qp.clone();
+                                                e_qp.update(cx, |this, cx| {
+                                                    if let crate::app::AppScreen::Workspace(w) =
+                                                        &mut this.screen
+                                                    {
+                                                        w.ai_dock_popover = None;
+                                                    }
+                                                    this.send_chat_message(&cid, &prompt, cx);
+                                                });
+                                            }),
+                                        ),
                                     },
                                     window,
                                     cx,
@@ -305,6 +366,7 @@ pub fn render_workspace(
                                     None
                                 };
                                 let dock_submit_e = app_entity.clone();
+                                let dock_qp_e = app_entity.clone();
                                 let dock_wrap = div()
                                     .absolute()
                                     .left(px(16.0))
@@ -314,26 +376,50 @@ pub fn render_workspace(
                                     .items_center()
                                     .gap(px(8.0))
                                     .when_some(ws.pending_ai_diff.as_ref(), |col, diff| {
-                                        col.child(render_floating_diff_review_bar(
-                                            diff,
-                                            active_is_diff_file,
-                                            active_hunk_id,
-                                            cx,
+                                        col.child(anim::pop_up_fade(
+                                            "ws-diff-bar-anim",
+                                            160,
+                                            6.0,
+                                            render_floating_diff_review_bar(
+                                                diff,
+                                                active_is_diff_file,
+                                                active_hunk_id,
+                                                cx,
+                                            ),
                                         ))
                                     })
                                     .when(ws.pending_ai_diff.is_none() && !ws.ai_dock_busy, |col| {
                                         col.when_some(ws.ai_dock_status.as_ref(), |c, msg| {
-                                            c.child(render_floating_status_card(msg, cx))
+                                            c.child(anim::pop_up_fade(
+                                                "ws-status-card-anim",
+                                                160,
+                                                6.0,
+                                                render_floating_status_card(msg, cx),
+                                            ))
                                         })
                                     })
                                     .child(render_floating_ai_dock(
                                         &ws.dock_input,
                                         &composer_state,
-                                        make_dock_actions(Rc::new(move |w, cx| {
-                                            dock_submit_e.update(cx, |this, cx| {
-                                                this.submit_dock_prompt(w, cx);
-                                            });
-                                        })),
+                                        make_dock_actions(
+                                            Rc::new(move |w, cx| {
+                                                dock_submit_e.update(cx, |this, cx| {
+                                                    this.submit_dock_prompt(w, cx);
+                                                });
+                                            }),
+                                            Rc::new(move |prompt, _, cx| {
+                                                dock_qp_e.update(cx, |this, cx| {
+                                                    if let crate::app::AppScreen::Workspace(w) =
+                                                        &mut this.screen
+                                                    {
+                                                        w.ai_dock_popover = None;
+                                                    }
+                                                    this.submit_inline_latex_edit(
+                                                        &prompt, None, cx,
+                                                    );
+                                                });
+                                            }),
+                                        ),
                                         window,
                                         cx,
                                     ));
@@ -1428,6 +1514,7 @@ fn render_left_sidebar(
                                 .gap(px(8.0))
                                 .cursor_pointer()
                                 .hover(|s| s.bg(color(N150)))
+                                .active(|s| s.opacity(0.82))
                                 .on_mouse_down(
                                     MouseButton::Left,
                                     cx.listener(|this, _, window, cx| {
@@ -1451,44 +1538,108 @@ fn render_left_sidebar(
                                     .flex()
                                     .flex_col()
                                     .gap(px(4.0))
-                                    .children(ws.project.meta.chats.iter().enumerate().map(
-                                        |(idx, thread)| {
-                                            let tid = thread.id.clone();
-                                            let is_active = matches!(
-                                                ws.open_tabs.get(ws.active_tab),
-                                                Some(OpenTab::Chat(id)) if id == &thread.id
-                                            );
-                                            div()
-                                                .id(("chat-thread-row", idx))
-                                                .h(px(34.0))
-                                                .px(px(10.0))
-                                                .rounded(px(10.0))
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .cursor_pointer()
-                                                .when(is_active, |d| d.bg(color(BG_ACTIVE)))
-                                                .when(!is_active, |d| {
-                                                    d.hover(|s| s.bg(color(BG_HOVER)))
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(move |this, _, window, cx| {
-                                                        this.open_existing_chat_tab(
-                                                            &tid, window, cx,
-                                                        );
-                                                    }),
-                                                )
-                                                .child(icon("chat_agent", 14.0, color(TEXT_SECONDARY)))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.5))
-                                                        .text_color(color(TEXT_PRIMARY))
-                                                        .child(thread.title.clone()),
-                                                )
-                                        },
-                                    )),
+                                    .children(
+                                        ws.project
+                                            .meta
+                                            .chats
+                                            .iter()
+                                            .filter(|thread| {
+                                                file_q.is_empty()
+                                                    || thread
+                                                        .title
+                                                        .to_ascii_lowercase()
+                                                        .contains(&file_q)
+                                            })
+                                            .enumerate()
+                                            .map(|(idx, thread)| {
+                                                let tid = thread.id.clone();
+                                                let tid_del = thread.id.clone();
+                                                let is_active = matches!(
+                                                    ws.open_tabs.get(ws.active_tab),
+                                                    Some(OpenTab::Chat(id)) if id == &thread.id
+                                                );
+                                                div()
+                                                    .id(("chat-thread-row", idx))
+                                                    .h(px(34.0))
+                                                    .pl(px(10.0))
+                                                    .pr(px(6.0))
+                                                    .rounded(px(10.0))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .justify_between()
+                                                    .gap(px(6.0))
+                                                    .cursor_pointer()
+                                                    .when(is_active, |d| d.bg(color(BG_ACTIVE)))
+                                                    .when(!is_active, |d| {
+                                                        d.hover(|s| s.bg(color(BG_HOVER)))
+                                                    })
+                                                    .active(|s| s.opacity(0.84))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(move |this, _, window, cx| {
+                                                            this.open_existing_chat_tab(
+                                                                &tid, window, cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .flex_1()
+                                                            .min_w_0()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(8.0))
+                                                            .child(icon(
+                                                                "chat_agent",
+                                                                14.0,
+                                                                color(if is_active {
+                                                                    TEXT_PRIMARY
+                                                                } else {
+                                                                    TEXT_SECONDARY
+                                                                }),
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(12.5))
+                                                                    .text_color(color(TEXT_PRIMARY))
+                                                                    .overflow_hidden()
+                                                                    .whitespace_nowrap()
+                                                                    .child(thread.title.clone()),
+                                                            ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .id(("chat-thread-del", idx))
+                                                            .size(px(22.0))
+                                                            .flex_shrink_0()
+                                                            .rounded(px(6.0))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .cursor_pointer()
+                                                            .hover(|s| s.bg(color(N700)))
+                                                            .active(|s| s.opacity(0.75))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                cx.listener(
+                                                                    move |this, _, window, cx| {
+                                                                        cx.stop_propagation();
+                                                                        this.delete_chat_thread(
+                                                                            &tid_del, window, cx,
+                                                                        );
+                                                                    },
+                                                                ),
+                                                            )
+                                                            .child(icon(
+                                                                "trash",
+                                                                11.5,
+                                                                color(TEXT_TERTIARY),
+                                                            )),
+                                                    )
+                                            }),
+                                    ),
                             )
                             .flex_1(),
                         ),
@@ -1534,17 +1685,7 @@ fn render_left_sidebar(
                         .flex()
                         .flex_row()
                         .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .size(px(6.0))
-                                .rounded(radius_pill())
-                                .bg(color(if app.ai_configured {
-                                    ACCENT_SUCCESS
-                                } else {
-                                    ACCENT_WARNING
-                                })),
-                        )
+                        
                         .child(
                             div()
                                 .text_size(px(11.0))
@@ -1555,47 +1696,6 @@ fn render_left_sidebar(
                                     "Setup AI"
                                 }),
                         ),
-                ),
-        )
-        // Bottom Footer Bar (TeX engine badge + Duplicate pill button)
-        .child(
-            div()
-                .h(px(38.0))
-                .px(px(6.0))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .text_size(px(11.5))
-                        .text_color(color(TEXT_TERTIARY))
-                        .child(ws.project.summary.tex_engine.label()),
-                )
-                .child(
-                    div()
-                        .id("ws-duplicate-btn")
-                        .h(px(28.0))
-                        .px(px(12.0))
-                        .rounded(radius_pill())
-                        .bg(color(BG_PANEL))
-                        .border_1()
-                        .border_color(color(BORDER_DIVIDER))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color(BG_ACTIVE)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.duplicate_current_project(window, cx);
-                            }),
-                        )
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(TEXT_PRIMARY))
-                        .child("Duplicate"),
                 ),
         );
     anim::expand_width_fade("ws-sidebar-anim", 200, ws.sidebar_width, sidebar_div)
@@ -1826,42 +1926,57 @@ pub fn render_workspace_overlays(
                 div()
                     .absolute()
                     .left(px(14.0))
-                    .w(px(236.0))
-                    .p(px(6.0))
-                    .rounded(px(16.0))
+                    .w(px(220.0))
+                    .py(px(4.0))
+                    .rounded(px(12.0))
                     .bg(color(BG_PANEL))
                     .border_1()
                     .border_color(color(BORDER_DIVIDER))
                     .shadow(menu_shadow())
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(menu_row("Rename", "pencil", cx.listener(move |this, _, w, cx| {
-                        this.open_modal(ActiveModal::RenameProject(pid_ren.clone()), &pname, w, cx);
-                    })))
-                    .child(menu_row("Delete", "trash", cx.listener(move |this, _, _, cx| {
-                        this.open_menu = None;
-                        this.delete_project(&pid_del, cx);
-                    })))
-                    .child(menu_row("Duplicate", "copy", cx.listener(|this, _, w, cx| {
-                        this.open_menu = None;
-                        this.duplicate_current_project(w, cx);
-                    })))
-                    .child(menu_row("Export (folder)", "download", cx.listener(|this, _, w, cx| {
-                        this.open_export_modal(w, cx);
-                    })))
-                    .child(div().my(px(4.0)).h(px(1.0)).bg(color(BORDER_DIVIDER)))
-                    .child(menu_row("pdfLaTeX", "sparkles", cx.listener(|this, _, _, cx| {
-                        this.set_engine(TexEngine::PdfLaTeX, cx);
-                    })))
-                    .child(menu_row("XeLaTeX", "sparkles", cx.listener(|this, _, _, cx| {
-                        this.set_engine(TexEngine::XeLaTeX, cx);
-                    })))
-                    .child(menu_row("LuaLaTeX", "sparkles", cx.listener(|this, _, _, cx| {
-                        this.set_engine(TexEngine::LuaLaTeX, cx);
-                    }))),
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(menu_row("Rename", "pencil", cx.listener(move |this, _, w, cx| {
+                                this.open_modal(ActiveModal::RenameProject(pid_ren.clone()), &pname, w, cx);
+                            })))
+                            .child(menu_row("Delete", "trash", cx.listener(move |this, _, _, cx| {
+                                this.open_menu = None;
+                                this.delete_project(&pid_del, cx);
+                            })))
+                            .child(menu_row("Duplicate", "copy", cx.listener(|this, _, w, cx| {
+                                this.open_menu = None;
+                                this.duplicate_current_project(w, cx);
+                            })))
+                            .child(menu_row("Export (folder)", "download", cx.listener(|this, _, w, cx| {
+                                this.open_export_modal(w, cx);
+                            }))),
+                    )
+                    .child(div().my(px(4.0)).w_full().h(px(1.0)).bg(color(BORDER_DIVIDER)))
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(menu_row("pdfLaTeX", "sparkles", cx.listener(|this, _, _, cx| {
+                                this.set_engine(TexEngine::PdfLaTeX, cx);
+                            })))
+                            .child(menu_row("XeLaTeX", "sparkles", cx.listener(|this, _, _, cx| {
+                                this.set_engine(TexEngine::XeLaTeX, cx);
+                            })))
+                            .child(menu_row("LuaLaTeX", "sparkles", cx.listener(|this, _, _, cx| {
+                                this.set_engine(TexEngine::LuaLaTeX, cx);
+                            }))),
+                    ),
             ))
         }
         ActiveMenu::PageStyleOptions => {
@@ -1884,116 +1999,135 @@ pub fn render_workspace_overlays(
                     .when(!ws.preview_fullscreen, |d| {
                         d.right(px((right_pane_width - 230.0).max(16.0)))
                     })
-                    .w(px(228.0))
-                    .p(px(6.0))
-                    .rounded(px(16.0))
+                    .w(px(216.0))
+                    .py(px(4.0))
+                    .rounded(px(12.0))
                     .bg(color(N50))
                     .border_1()
                     .border_color(color(N150))
                     .shadow(menu_shadow())
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                     .child(
                         div()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(0x737373))
-                            .child("VIEW MODE"),
-                    )
-                    .children(layouts.into_iter().enumerate().map(|(idx, layout)| {
-                        let active = ws.preview_layout == layout;
-                        div()
-                            .id(("layout-opt", idx))
-                            .h(px(32.0))
-                            .px(px(10.0))
-                            .rounded(px(10.0))
+                            .px(px(4.0))
                             .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(color(0xf1f1f1)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
-                                        w.preview_layout = layout;
-                                        w.current_page = 1;
-                                    }
-                                    this.open_menu = None;
-                                    cx.notify();
-                                }),
-                            )
+                            .flex_col()
+                            .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .text_color(color(N900))
-                                    .child(layout.label()),
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(0x737373))
+                                    .child("VIEW MODE"),
                             )
-                            .when(active, |d| d.child(icon("check", 13.0, color(N900))))
-                    }))
-                    .child(div().my(px(4.0)).h(px(1.0)).bg(color(N150)))
-                    .child(
-                        div()
-                            .px(px(10.0))
-                            .py(px(4.0))
-                            .text_size(px(10.5))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(color(0x737373))
-                            .child("PAGE SIZE"),
-                    )
-                    .children(sizes.into_iter().enumerate().map(|(idx, size)| {
-                        let active = ws.page_size == size;
-                        div()
-                            .id(("pagesize-opt", idx))
-                            .h(px(34.0))
-                            .px(px(10.0))
-                            .rounded(px(10.0))
-                            .flex()
-                            .flex_row()
-                            .items_center()
-                            .justify_between()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(color(0xf1f1f1)))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
-                                        w.page_size = size;
-                                        w.current_page = 1;
-                                    }
-                                    this.open_menu = None;
-                                    cx.notify();
-                                }),
-                            )
-                            .child(
+                            .children(layouts.into_iter().enumerate().map(|(idx, layout)| {
+                                let active = ws.preview_layout == layout;
                                 div()
+                                    .id(("layout-opt", idx))
+                                    .h(px(32.0))
+                                    .px(px(8.0))
+                                    .rounded(px(8.0))
                                     .flex()
                                     .flex_row()
                                     .items_center()
-                                    .gap(px(8.0))
-                                    .child(
-                                        div()
-                                            .text_size(px(13.0))
-                                            .text_color(color(N900))
-                                            .child(size.label()),
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color(0xf1f1f1)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let crate::app::AppScreen::Workspace(w) =
+                                                &mut this.screen
+                                            {
+                                                w.preview_layout = layout;
+                                                w.current_page = 1;
+                                            }
+                                            this.open_menu = None;
+                                            cx.notify();
+                                        }),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
-                                            .text_color(color(0x737373))
-                                            .child(size.subtitle()),
-                                    ),
+                                            .text_size(px(12.5))
+                                            .text_color(color(N900))
+                                            .child(layout.label()),
+                                    )
+                                    .when(active, |d| d.child(icon("check", 14.0, color(N900))))
+                            })),
+                    )
+                    .child(div().my(px(4.0)).w_full().h(px(1.0)).bg(color(N150)))
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(
+                                div()
+                                    .px(px(8.0))
+                                    .py(px(3.0))
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(color(0x737373))
+                                    .child("PAGE SIZE"),
                             )
-                            .when(active, |d| d.child(icon("check", 13.0, color(N900))))
-                    })),
+                            .children(sizes.into_iter().enumerate().map(|(idx, size)| {
+                                let active = ws.page_size == size;
+                                div()
+                                    .id(("pagesize-opt", idx))
+                                    .h(px(32.0))
+                                    .px(px(8.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .justify_between()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color(0xf1f1f1)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            if let crate::app::AppScreen::Workspace(w) =
+                                                &mut this.screen
+                                            {
+                                                w.page_size = size;
+                                                w.current_page = 1;
+                                            }
+                                            this.open_menu = None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .text_size(px(12.5))
+                                                    .text_color(color(N900))
+                                                    .child(size.label()),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .text_color(color(0x737373))
+                                                    .child(size.subtitle()),
+                                            ),
+                                    )
+                                    .when(active, |d| d.child(icon("check", 14.0, color(N900))))
+                            })),
+                    ),
             ))
         }
         ActiveMenu::PreviewMoreOptions => Some(anim::slide_from_top_abs(
@@ -2004,72 +2138,87 @@ pub fn render_workspace_overlays(
             div()
                 .absolute()
                 .right(px(130.0))
-                .w(px(210.0))
-                .p(px(6.0))
-                .rounded(px(16.0))
+                .w(px(204.0))
+                .py(px(4.0))
+                .rounded(px(12.0))
                 .bg(color(N50))
                 .border_1()
                 .border_color(color(N150))
                 .shadow(menu_shadow())
+                .overflow_hidden()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
                 .child(
                     div()
-                        .id("more-fullscreen")
-                        .h(px(34.0))
-                        .px(px(12.0))
-                        .rounded(px(10.0))
+                        .px(px(4.0))
                         .flex()
-                        .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color(0xf1f1f1)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
-                                    w.preview_fullscreen = !w.preview_fullscreen;
-                                }
-                                this.open_menu = None;
-                                cx.notify();
-                            }),
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .id("more-fullscreen")
+                                .h(px(32.0))
+                                .px(px(8.0))
+                                .rounded(px(8.0))
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(0xf1f1f1)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if let crate::app::AppScreen::Workspace(w) =
+                                            &mut this.screen
+                                        {
+                                            w.preview_fullscreen = !w.preview_fullscreen;
+                                        }
+                                        this.open_menu = None;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(12.5))
+                                        .text_color(color(N900))
+                                        .child(if ws.preview_fullscreen {
+                                            "Exit fullscreen"
+                                        } else {
+                                            "Fullscreen"
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(color(0x737373))
+                                        .child("F11"),
+                                ),
                         )
                         .child(
                             div()
-                                .text_size(px(13.0))
+                                .id("more-export")
+                                .h(px(32.0))
+                                .px(px(8.0))
+                                .rounded(px(8.0))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(0xf1f1f1)))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, w, cx| {
+                                        cx.stop_propagation();
+                                        this.open_export_modal(w, cx);
+                                    }),
+                                )
+                                .text_size(px(12.5))
                                 .text_color(color(N900))
-                                .child(if ws.preview_fullscreen {
-                                    "Exit fullscreen"
-                                } else {
-                                    "Fullscreen"
-                                }),
-                        )
-                        .child(div().text_size(px(12.0)).text_color(color(0x737373)).child("F11")),
-                )
-                .child(
-                    div()
-                        .id("more-export")
-                        .h(px(34.0))
-                        .px(px(12.0))
-                        .rounded(px(10.0))
-                        .flex()
-                        .items_center()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color(0xf1f1f1)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, w, cx| {
-                                cx.stop_propagation();
-                                this.open_export_modal(w, cx);
-                            }),
-                        )
-                        .text_size(px(13.0))
-                        .text_color(color(N900))
-                        .child("Export project files"),
+                                .child("Export project files"),
+                        ),
                 ),
         )),
         _ => None,
@@ -2109,14 +2258,14 @@ fn render_floating_diff_review_bar(
         let jump_file = file_name.clone();
         return div()
             .w_full()
-            .max_w(px(620.0))
+            .max_w(px(640.0))
             .px(px(14.0))
             .py(px(9.0))
             .rounded(px(14.0))
-            .bg(color(BG_APP))
+            .bg(color(AI_COMPOSER_BG))
             .border_1()
-            .border_color(color(BORDER_DIVIDER))
-            .shadow(menu_shadow())
+            .border_color(color(AI_COMPOSER_BORDER))
+            .shadow(popover_shadow())
             .occlude()
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
                 cx.stop_propagation();
@@ -2159,7 +2308,8 @@ fn render_floating_diff_review_bar(
                     .items_center()
                     .justify_center()
                     .cursor_pointer()
-                    .hover(|s| s.bg(color(N700)))
+                    .active(|s| s.opacity(0.8))
+                    .hover(|s| s.bg(color(AI_SURFACE_HOVER)))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, window, cx| {
@@ -2184,14 +2334,14 @@ fn render_floating_diff_review_bar(
 
     div()
         .w_full()
-        .max_w(px(620.0))
+        .max_w(px(640.0))
         .px(px(12.0))
         .py(px(8.0))
         .rounded(px(14.0))
-        .bg(color(BG_APP))
+        .bg(color(AI_COMPOSER_BG))
         .border_1()
-        .border_color(color(BORDER_DIVIDER))
-        .shadow(menu_shadow())
+        .border_color(color(AI_COMPOSER_BORDER))
+        .shadow(popover_shadow())
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
@@ -2333,7 +2483,8 @@ fn render_floating_diff_review_bar(
                         .items_center()
                         .justify_center()
                         .cursor_pointer()
-                        .hover(|s| s.bg(color(N700)))
+                        .hover(|s| s.bg(color(AI_SURFACE_HOVER)))
+                        .active(|s| s.opacity(0.8))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -2361,6 +2512,7 @@ fn render_floating_diff_review_bar(
                         .justify_center()
                         .cursor_pointer()
                         .hover(|s| s.bg(color(0x2ea043)))
+                        .active(|s| s.opacity(0.82))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|this, _, _, cx| {
@@ -2382,14 +2534,14 @@ fn render_floating_diff_review_bar(
 fn render_floating_status_card(msg: &str, cx: &mut Context<PrismApp>) -> Div {
     div()
         .w_full()
-        .max_w(px(620.0))
+        .max_w(px(640.0))
         .px(px(14.0))
         .py(px(10.0))
         .rounded(px(14.0))
-        .bg(color(BG_APP))
+        .bg(color(AI_COMPOSER_BG))
         .border_1()
-        .border_color(color(BORDER_DIVIDER))
-        .shadow(menu_shadow())
+        .border_color(color(AI_COMPOSER_BORDER))
+        .shadow(popover_shadow())
         .occlude()
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             cx.stop_propagation();
@@ -2417,7 +2569,8 @@ fn render_floating_status_card(msg: &str, cx: &mut Context<PrismApp>) -> Div {
                 .items_center()
                 .justify_center()
                 .cursor_pointer()
-                .hover(|s| s.bg(color(N800)))
+                .hover(|s| s.bg(color(AI_SURFACE_ELEVATED)))
+                .active(|s| s.opacity(0.78))
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(|this, _, _, cx| {

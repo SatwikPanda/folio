@@ -254,6 +254,9 @@ pub struct WorkspaceState {
     pub ai_attach_file: bool,
     pub ai_attach_diagnostics: bool,
     pub ai_dock_popover: Option<AiDockPopover>,
+    pub ai_last_selection_lines: Option<(usize, usize)>,
+    pub ai_copied_key: Option<String>,
+    pub _ai_copied_clear_task: Option<Task<()>>,
     pub ai_debug_traces: Vec<Arc<std::sync::Mutex<AiDebugTrace>>>,
     pub ai_debug_selected_id: Option<u64>,
     pub ai_debug_show_raw: bool,
@@ -1343,7 +1346,8 @@ impl PrismApp {
             ed.set_progressive_blur_enabled(blur_default, cx);
             ed
         });
-        let file_search_input = cx.new(|cx| TextInput::new(cx, "Filter files...").with_font_size(12.5));
+        let file_search_input =
+            cx.new(|cx| TextInput::new(cx, "Filter files or chats...").with_font_size(12.5));
         let new_file_input =
             cx.new(|cx| TextInput::new(cx, "filename.tex (Enter)").with_font_size(12.5));
         let dock_input = cx.new(|cx| TextInput::new(cx, "Ask anything").with_font_size(14.5));
@@ -1360,7 +1364,16 @@ impl PrismApp {
 
         let sub_ed = cx.subscribe(&editor, |this, _, ev: &CodeEditorEvent, cx| match ev {
             CodeEditorEvent::Changed => this.on_editor_text_changed(cx),
-            CodeEditorEvent::CursorMoved => {}
+            CodeEditorEvent::CursorMoved => {
+                let AppScreen::Workspace(w) = &mut this.screen else {
+                    return;
+                };
+                let new_sel = w.editor.read(cx).selected_line_context().map(|(s, e, _)| (s, e));
+                if new_sel != w.ai_last_selection_lines {
+                    w.ai_last_selection_lines = new_sel;
+                    cx.notify();
+                }
+            }
             CodeEditorEvent::AcceptDiffHunk(id) => this.accept_diff_hunk(*id, cx),
             CodeEditorEvent::RejectDiffHunk(id) => this.reject_diff_hunk(*id, cx),
             CodeEditorEvent::AcceptAllDiffHunks => this.accept_pending_ai_diff(cx),
@@ -1382,23 +1395,68 @@ impl PrismApp {
             }
             _ => {}
         });
-        let sub_dock = cx.subscribe(&dock_input, |this, _, ev: &TextInputEvent, cx| {
-            if let TextInputEvent::Submit(prompt) = ev
-                && !prompt.trim().is_empty()
-            {
-                let p = prompt.clone();
-                if let AppScreen::Workspace(w) = &mut this.screen {
-                    w.dock_input.update(cx, |ti, cx| ti.clear(cx));
+        let sub_dock = cx.subscribe(&dock_input, |this, _, ev: &TextInputEvent, cx| match ev {
+            TextInputEvent::Change => {
+                cx.notify();
+            }
+            TextInputEvent::Submit(prompt) => {
+                if !prompt.trim().is_empty() {
+                    let p = prompt.clone();
+                    if let AppScreen::Workspace(w) = &mut this.screen {
+                        w.dock_input.update(cx, |ti, cx| ti.clear(cx));
+                    }
+                    this.submit_inline_latex_edit(&p, None, cx);
                 }
-                this.submit_inline_latex_edit(&p, None, cx);
+            }
+            TextInputEvent::Cancel => {
+                let mut closed_pop = false;
+                let mut was_busy = false;
+                if let AppScreen::Workspace(w) = &mut this.screen {
+                    if w.ai_dock_popover.is_some() {
+                        w.ai_dock_popover = None;
+                        closed_pop = true;
+                    } else if w.ai_dock_busy {
+                        was_busy = true;
+                    } else {
+                        w.dock_input.update(cx, |ti, cx| ti.clear(cx));
+                    }
+                }
+                if was_busy {
+                    this.cancel_ai_edit(cx);
+                } else if closed_pop {
+                    cx.notify();
+                } else {
+                    cx.notify();
+                }
             }
         });
-        let sub_chat = cx.subscribe(&chat_tab_input, |this, _, ev: &TextInputEvent, cx| {
-            if let TextInputEvent::Submit(_) = ev
-                && let AppScreen::Workspace(w) = &this.screen
-                && let Some(OpenTab::Chat(cid)) = w.open_tabs.get(w.active_tab).cloned()
-            {
-                this.submit_active_chat_tab(&cid, cx);
+        let sub_chat = cx.subscribe(&chat_tab_input, |this, _, ev: &TextInputEvent, cx| match ev {
+            TextInputEvent::Change => {
+                cx.notify();
+            }
+            TextInputEvent::Submit(_) => {
+                if let AppScreen::Workspace(w) = &this.screen
+                    && let Some(OpenTab::Chat(cid)) = w.open_tabs.get(w.active_tab).cloned()
+                {
+                    this.submit_active_chat_tab(&cid, cx);
+                }
+            }
+            TextInputEvent::Cancel => {
+                let mut closed_pop = false;
+                let mut was_busy = false;
+                if let AppScreen::Workspace(w) = &mut this.screen {
+                    if w.ai_dock_popover.is_some() {
+                        w.ai_dock_popover = None;
+                        closed_pop = true;
+                    } else if w.ai_pending_chat_id.is_some() {
+                        was_busy = true;
+                    }
+                }
+                if was_busy {
+                    this.cancel_ai_edit(cx);
+                } else if closed_pop {
+                    cx.notify();
+                }
             }
         });
         let sub_cs = cx.subscribe(&comment_search_input, |_, _, ev: &TextInputEvent, cx| {
@@ -1507,6 +1565,9 @@ impl PrismApp {
             ai_attach_file: true,
             ai_attach_diagnostics: true,
             ai_dock_popover: None,
+            ai_last_selection_lines: None,
+            ai_copied_key: None,
+            _ai_copied_clear_task: None,
             ai_debug_traces: Vec::new(),
             ai_debug_selected_id: None,
             ai_debug_show_raw: false,
@@ -2656,6 +2717,287 @@ impl PrismApp {
         cx.notify();
     }
 
+    pub fn quick_select_ai_provider(&mut self, provider: AiProvider, cx: &mut Context<Self>) {
+        self.settings.ai_provider = provider;
+        self.settings.ai_base_url.clear();
+        let next_model = self
+            .settings_discovered_models
+            .get(&provider)
+            .and_then(|list| list.first().map(|m| m.id.clone()))
+            .unwrap_or_else(|| provider.default_model().to_string());
+        self.settings.ai_model = next_model.clone();
+        self.settings_custom_model_input
+            .update(cx, |ti, cx| ti.set_text(next_model, cx));
+        let default_url = provider.default_base_url().to_string();
+        self.settings_base_url_input
+            .update(cx, |ti, cx| ti.set_text(default_url, cx));
+        self.ai_configured =
+            !provider.requires_api_key() || self.storage.secure_store().has_api_key(provider);
+        self.smooth_scrolls.get("ai-model-picker-scroll").reset();
+        self.persist_settings_live(cx);
+        self.show_toast(format!("Switched provider to {}", provider.label()), cx);
+        cx.notify();
+    }
+
+    pub fn clear_editor_selection(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.editor.update(cx, |ed, cx| ed.clear_selection(cx));
+            w.ai_last_selection_lines = None;
+        }
+        cx.notify();
+    }
+
+    pub fn copy_with_feedback(
+        &mut self,
+        key: String,
+        text: String,
+        toast: &str,
+        cx: &mut Context<Self>,
+    ) {
+        cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.ai_copied_key = Some(key.clone());
+            let task = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(std::time::Duration::from_millis(1800))
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let AppScreen::Workspace(w) = &mut this.screen
+                        && w.ai_copied_key.as_deref() == Some(key.as_str())
+                    {
+                        w.ai_copied_key = None;
+                        cx.notify();
+                    }
+                });
+            });
+            w._ai_copied_clear_task = Some(task);
+        }
+        self.show_toast(toast, cx);
+        cx.notify();
+    }
+
+    pub fn regenerate_chat_reply(
+        &mut self,
+        chat_id: &str,
+        assistant_msg_idx: usize,
+        cx: &mut Context<Self>,
+    ) {
+        let is_busy = match &self.screen {
+            AppScreen::Workspace(w) => w.ai_pending_chat_id.is_some(),
+            _ => return,
+        };
+        if is_busy {
+            self.show_toast("Please wait for the current AI reply to finish", cx);
+            return;
+        }
+        let truncated = if let AppScreen::Workspace(w) = &mut self.screen {
+            if let Some(thread) = w.project.meta.chats.iter_mut().find(|c| c.id == chat_id) {
+                if assistant_msg_idx > 0 && assistant_msg_idx <= thread.messages.len() {
+                    thread.messages.truncate(assistant_msg_idx);
+                    let _ = self
+                        .storage
+                        .save_project_meta(&w.project.summary.id, &w.project.meta);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if truncated {
+            cx.notify();
+            self.dispatch_ai_reply(chat_id.to_string(), cx);
+        }
+    }
+
+    pub fn reuse_chat_prompt(
+        &mut self,
+        prompt: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.chat_tab_input
+                .update(cx, |ti, cx| ti.set_text(prompt, cx));
+            window.focus(&w.chat_tab_input.focus_handle(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn clear_chat_thread(&mut self, chat_id: &str, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            if w.ai_pending_chat_id.as_deref() == Some(chat_id) {
+                self.cancel_ai_edit(cx);
+            }
+        }
+        if let AppScreen::Workspace(w) = &mut self.screen
+            && let Some(thread) = w.project.meta.chats.iter_mut().find(|c| c.id == chat_id)
+        {
+            thread.messages.clear();
+            thread.title = "New chat".to_string();
+            let _ = self
+                .storage
+                .save_project_meta(&w.project.summary.id, &w.project.meta);
+        }
+        self.show_toast("Cleared conversation", cx);
+        cx.notify();
+    }
+
+    pub fn delete_chat_thread(
+        &mut self,
+        chat_id: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let was_pending = match &self.screen {
+            AppScreen::Workspace(w) => w.ai_pending_chat_id.as_deref() == Some(chat_id),
+            _ => return,
+        };
+        if was_pending {
+            self.cancel_ai_edit(cx);
+        }
+        let next_tab_idx = if let AppScreen::Workspace(w) = &mut self.screen {
+            w.project.meta.chats.retain(|c| c.id != chat_id);
+            let _ = self
+                .storage
+                .save_project_meta(&w.project.summary.id, &w.project.meta);
+            let mut removed_active = false;
+            if let Some(pos) = w
+                .open_tabs
+                .iter()
+                .position(|t| matches!(t, OpenTab::Chat(id) if id == chat_id))
+            {
+                if pos == w.active_tab {
+                    removed_active = true;
+                }
+                if w.open_tabs.len() > 1 {
+                    w.open_tabs.remove(pos);
+                    if w.active_tab >= w.open_tabs.len() {
+                        w.active_tab = w.open_tabs.len() - 1;
+                    } else if pos < w.active_tab {
+                        w.active_tab = w.active_tab.saturating_sub(1);
+                    }
+                } else {
+                    let main = w.project.summary.active_main_file.clone();
+                    w.open_tabs[0] = OpenTab::File(main);
+                    w.active_tab = 0;
+                    removed_active = true;
+                }
+            }
+            if removed_active {
+                Some(w.active_tab)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(idx) = next_tab_idx {
+            self.activate_tab(idx, window, cx);
+        }
+        self.show_toast("Deleted chat", cx);
+        cx.notify();
+    }
+
+    pub fn switch_to_active_editor_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let target_idx = match &self.screen {
+            AppScreen::Workspace(w) => w
+                .open_tabs
+                .iter()
+                .position(|t| matches!(t, OpenTab::File(f) if !is_image_file(f)))
+                .or_else(|| w.open_tabs.iter().position(|t| matches!(t, OpenTab::File(_)))),
+            _ => return,
+        };
+        if let Some(idx) = target_idx {
+            self.activate_tab(idx, window, cx);
+        } else {
+            let main = match &self.screen {
+                AppScreen::Workspace(w) => w.project.summary.active_main_file.clone(),
+                _ => return,
+            };
+            self.open_file_tab(&main, window, cx);
+        }
+    }
+
+    pub fn apply_chat_code_to_editor(
+        &mut self,
+        code: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let trimmed = code.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let (target_file, original_text, base_revision) = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            let target_file = Self::resolve_target_tex_file(w, &self.storage);
+            let latest = w
+                .file_buffers
+                .get(&target_file)
+                .cloned()
+                .unwrap_or_else(|| w.editor.read(cx).text().to_string());
+            let rev = w.edit_revision;
+            (target_file, latest, rev)
+        };
+        let norm_orig = original_text.replace("\r\n", "\n");
+        let proposed = if trimmed.contains("\\documentclass") {
+            trimmed.replace("\r\n", "\n")
+        } else {
+            let (sel_start, sel_end) = match &self.screen {
+                AppScreen::Workspace(w) => {
+                    let active_is_target = matches!(
+                        w.open_tabs.get(w.active_tab),
+                        Some(OpenTab::File(f)) if f == &target_file
+                    );
+                    if active_is_target {
+                        w.editor.read(cx).selection_byte_range()
+                    } else {
+                        (0, 0)
+                    }
+                }
+                _ => (0, 0),
+            };
+            if sel_start < sel_end && sel_end <= norm_orig.len() {
+                format!(
+                    "{}{}{}",
+                    &norm_orig[..sel_start],
+                    trimmed,
+                    &norm_orig[sel_end..]
+                )
+            } else if let Some(end_doc) = norm_orig.rfind("\\end{document}") {
+                let before = norm_orig[..end_doc].trim_end();
+                format!("{before}\n\n{trimmed}\n\n{}", &norm_orig[end_doc..])
+            } else if norm_orig.trim().is_empty() {
+                trimmed.to_string()
+            } else {
+                format!("{}\n\n{trimmed}\n", norm_orig.trim_end())
+            }
+        };
+        let wrapped = format!("```latex\n{proposed}\n```");
+        let applied = self.enter_inline_ai_diff(
+            &target_file,
+            "Apply snippet from AI Chat",
+            &original_text,
+            base_revision,
+            &wrapped,
+            None,
+            cx,
+        );
+        if applied {
+            self.open_file_tab(&target_file, window, cx);
+            self.show_toast("Staged code diff for review", cx);
+        } else {
+            self.show_toast("No changes to apply (snippet matches file)", cx);
+        }
+        cx.notify();
+    }
+
     pub fn refresh_composer_models(&mut self, cx: &mut Context<Self>) {
         let provider = self.settings.ai_provider;
         let base_url = self.settings.resolved_ai_base_url();
@@ -2692,60 +3034,38 @@ impl PrismApp {
     pub fn build_composer_model_options(&self) -> Vec<AiModelOption> {
         let provider = self.settings.ai_provider;
         let mut out: Vec<AiModelOption> = Vec::new();
-        fn push_unique_model(out: &mut Vec<AiModelOption>, id: String, hint: &str) {
+        fn push_unique_model(out: &mut Vec<AiModelOption>, id: String) {
             if !id.is_empty() && !out.iter().any(|m| m.id == id) {
-                out.push(AiModelOption {
-                    id,
-                    hint: hint.to_string(),
-                });
+                out.push(AiModelOption { id });
             }
         }
         let active = self.settings.resolved_ai_model();
-        push_unique_model(&mut out, active, "Current");
+        push_unique_model(&mut out, active);
         if let Some(list) = self.settings_discovered_models.get(&provider) {
             // Surface fast flash / lite models first for quick switching.
             for m in list.iter().filter(|m| {
                 let l = m.id.to_ascii_lowercase();
                 l.contains("flash-lite") || l.contains("mini") || l.contains("haiku")
             }) {
-                push_unique_model(&mut out, m.id.clone(), "Fast");
+                push_unique_model(&mut out, m.id.clone());
             }
             for m in list {
-                let hint = if m.id.to_ascii_lowercase().contains("flash") {
-                    "Fast"
-                } else if m.id.to_ascii_lowercase().contains("pro")
-                    || m.id.to_ascii_lowercase().contains("sonnet")
-                {
-                    "Balanced"
-                } else {
-                    ""
-                };
-                push_unique_model(&mut out, m.id.clone(), hint);
-                if out.len() >= 10 {
-                    break;
-                }
+                push_unique_model(&mut out, m.id.clone());
             }
         } else {
-            let defaults: &[(&str, &str)] = match provider {
+            let defaults: &[&str] = match provider {
                 AiProvider::Gemini => &[
-                    ("gemini-3.5-flash-lite", "Fastest"),
-                    ("gemini-3.5-flash", "Fast"),
-                    ("gemini-flash-lite-latest", "Fast"),
-                    ("gemini-2.5-flash-lite", "Legacy"),
+                    "gemini-3.5-flash-lite",
+                    "gemini-3.5-flash",
+                    "gemini-flash-lite-latest",
+                    "gemini-2.5-flash-lite",
                 ],
-                AiProvider::OpenAiCompatible => &[
-                    ("gpt-4o-mini", "Fast"),
-                    ("gpt-4.1-mini", "Fast"),
-                    ("gpt-4o", "Balanced"),
-                ],
-                AiProvider::Anthropic => &[
-                    ("claude-3-5-haiku-latest", "Fast"),
-                    ("claude-sonnet-4-20250514", "Balanced"),
-                ],
-                AiProvider::Ollama => &[("llama3.2", "Local"), ("qwen2.5-coder", "Code")],
+                AiProvider::OpenAiCompatible => &["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"],
+                AiProvider::Anthropic => &["claude-3-5-haiku-latest", "claude-sonnet-4-20250514"],
+                AiProvider::Ollama => &["llama3.2", "qwen2.5-coder"],
             };
-            for (id, hint) in defaults {
-                push_unique_model(&mut out, (*id).to_string(), hint);
+            for id in defaults {
+                push_unique_model(&mut out, (*id).to_string());
             }
         }
         out
@@ -2802,6 +3122,15 @@ impl PrismApp {
             ws.ai_dock_status.clone()
         };
 
+        let store = self.storage.secure_store();
+        let provider_configured = [
+            !AiProvider::Gemini.requires_api_key() || store.has_api_key(AiProvider::Gemini),
+            !AiProvider::OpenAiCompatible.requires_api_key()
+                || store.has_api_key(AiProvider::OpenAiCompatible),
+            !AiProvider::Anthropic.requires_api_key() || store.has_api_key(AiProvider::Anthropic),
+            !AiProvider::Ollama.requires_api_key() || store.has_api_key(AiProvider::Ollama),
+        ];
+
         AiComposerState {
             active_file: active_file.to_string(),
             selection_lines,
@@ -2810,15 +3139,20 @@ impl PrismApp {
             attach_diagnostics: ws.ai_attach_diagnostics,
             fast_mode: ws.ai_fast_mode,
             popover: ws.ai_dock_popover,
+            provider: self.settings.ai_provider,
+            provider_label: self.settings.ai_provider.short_label(),
+            provider_configured,
             model_badge: self.settings.active_model_label(),
             active_model_id: self.settings.resolved_ai_model(),
             model_options: self.build_composer_model_options(),
+            model_picker_scroller: self.smooth_scrolls.get("ai-model-picker-scroll"),
             has_api_key: self.ai_configured,
             is_busy: busy,
             live_status_text,
             telemetry_pill,
             slow_warning,
             has_error,
+            copied_key: ws.ai_copied_key.clone(),
         }
     }
 
@@ -3693,18 +4027,29 @@ impl PrismApp {
                 .get(&target_file)
                 .cloned()
                 .unwrap_or_else(|| w.editor.read(cx).text().to_string());
-            let diags = w
-                .compile_result
-                .diagnostics
-                .iter()
-                .map(|d| format!("{}:{} — {}", d.file, d.line, d.message))
-                .collect();
-            let document_context = if settings.ai_include_document_context {
+            let diags = if w.ai_attach_diagnostics {
+                w.compile_result
+                    .diagnostics
+                    .iter()
+                    .map(|d| format!("{}:{} — {}", d.file, d.line, d.message))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let selection_context = w.editor.read(cx).selected_line_context();
+            let document_context = if w.ai_attach_file
+                || w.ai_attach_diagnostics
+                || selection_context.is_some()
+            {
                 Some(AiDocumentContext {
                     file_name: target_file.clone(),
-                    latex_source: source.clone(),
+                    latex_source: if w.ai_attach_file {
+                        source.clone()
+                    } else {
+                        String::new()
+                    },
                     diagnostics: diags,
-                    selection_context: None,
+                    selection_context,
                 })
             } else {
                 None

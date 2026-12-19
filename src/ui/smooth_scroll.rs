@@ -50,6 +50,40 @@ impl SmoothScrollHandle {
         inner.handle.set_offset(point(px(0.0), px(0.0)));
     }
 
+    pub fn is_scrolled_from_bottom(&self, threshold_px: f32) -> bool {
+        let inner = self.inner.borrow();
+        let max_y = f32::from(inner.handle.max_offset().height).max(0.0);
+        if max_y <= threshold_px {
+            return false;
+        }
+        let cur_y = (-f32::from(inner.handle.offset().y)).clamp(0.0, max_y);
+        (max_y - cur_y) > threshold_px
+    }
+
+    pub fn scroll_to_bottom(&self, window: &mut Window) {
+        let should_schedule = {
+            let mut inner = self.inner.borrow_mut();
+            let max_y = f32::from(inner.handle.max_offset().height).max(0.0);
+            if max_y <= 0.5 {
+                return;
+            }
+            inner.target_y = Some(max_y);
+            if inner.last_frame.is_none() {
+                inner.last_frame = Some(Instant::now());
+            }
+            if !inner.frame_scheduled {
+                inner.frame_scheduled = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_schedule {
+            self.schedule_frame(window);
+        }
+        window.refresh();
+    }
+
     pub fn on_wheel(&self, event: &ScrollWheelEvent, window: &mut Window, cx: &mut App) {
         let dy = compute_wheel_delta_y(event.delta);
         if dy.abs() <= 0.001 {

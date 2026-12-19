@@ -8,6 +8,12 @@ pub fn lerp(from: f32, to: f32, t: f32) -> f32 {
     from + (to - from) * t.clamp(0.0, 1.0)
 }
 
+/// Smooth cosine pulse wave mapped from `[min_opacity, max_opacity]` for `t` in `[0.0, 1.0]`.
+pub fn pulse_wave_opacity(t: f32, min_opacity: f32, max_opacity: f32) -> f32 {
+    let wave = 0.5 - 0.5 * (t * std::f32::consts::TAU).cos();
+    lerp(min_opacity, max_opacity, wave)
+}
+
 pub const LENIS_LERP: f32 = 0.1;
 pub const SCROLL_SETTLE_EPSILON: f32 = 0.25;
 
@@ -133,6 +139,54 @@ pub fn expand_width_fade(
         .into_any_element()
 }
 
+#[inline(never)]
+pub fn pulse_opacity(
+    id: impl Into<ElementId>,
+    duration_ms: u64,
+    min_opacity: f32,
+    max_opacity: f32,
+    el: Div,
+) -> AnyElement {
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(duration_ms)).repeat(),
+        move |this, t| this.opacity(pulse_wave_opacity(t, min_opacity, max_opacity)),
+    )
+    .into_any_element()
+}
+
+#[inline(never)]
+pub fn pop_up_fade(
+    id: impl Into<ElementId>,
+    duration_ms: u64,
+    offset_px: f32,
+    el: Div,
+) -> AnyElement {
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(duration_ms)).with_easing(ease_out_quint()),
+        move |this, t| this.mt(px(lerp(offset_px, 0.0, t))).opacity(t),
+    )
+    .into_any_element()
+}
+
+#[inline(never)]
+pub fn stagger_slide_up_fade(
+    id: impl Into<ElementId>,
+    index: usize,
+    base_ms: u64,
+    offset_px: f32,
+    el: Div,
+) -> AnyElement {
+    let duration_ms = base_ms + (index.min(5) as u64) * 35;
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(duration_ms)).with_easing(ease_out_quint()),
+        move |this, t| this.opacity(t).mt(px(lerp(offset_px, 0.0, t))),
+    )
+    .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -144,6 +198,20 @@ mod tests {
         assert!((lerp(10.0, 30.0, 1.0) - 30.0).abs() < 1e-6);
         assert!((lerp(10.0, 30.0, -0.5) - 10.0).abs() < 1e-6);
         assert!((lerp(10.0, 30.0, 1.5) - 30.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn pulse_wave_opacity_stays_within_bounds() {
+        let min_o = 0.35;
+        let max_o = 1.0;
+        assert!((pulse_wave_opacity(0.0, min_o, max_o) - min_o).abs() < 1e-5);
+        assert!((pulse_wave_opacity(0.5, min_o, max_o) - max_o).abs() < 1e-5);
+        assert!((pulse_wave_opacity(1.0, min_o, max_o) - min_o).abs() < 1e-5);
+        for i in 0..=40 {
+            let t = i as f32 / 40.0;
+            let v = pulse_wave_opacity(t, min_o, max_o);
+            assert!(v >= min_o - 1e-5 && v <= max_o + 1e-5, "out of range: {v}");
+        }
     }
 
     #[test]

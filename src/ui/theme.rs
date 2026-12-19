@@ -90,6 +90,47 @@ pub const SYNTAX_COMMENT: u32 = 0x888888;
 pub const SYNTAX_OPTION: u32 = 0xa3d9c2;
 pub const SYNTAX_DELIM: u32 = 0xdcdcdc;
 
+// AI Composer & Chat surfaces (Mobbin-informed ChatGPT / Gemini / Claude / Grok dark palette)
+pub const AI_COMPOSER_BG: u32 = 0x1b1c1f;
+pub const AI_COMPOSER_BG_FOCUSED: u32 = 0x1f2126;
+pub const AI_COMPOSER_BORDER: u32 = 0x2d3036;
+pub const AI_COMPOSER_BORDER_FOCUSED: u32 = 0x4b5563;
+pub const AI_SURFACE_ELEVATED: u32 = 0x24262b;
+pub const AI_SURFACE_HOVER: u32 = 0x2d3038;
+pub const AI_SURFACE_ACTIVE: u32 = 0x353944;
+pub const AI_POPOVER_BG: u32 = 0x17181c;
+pub const AI_CODE_BG: u32 = 0x111215;
+pub const AI_CODE_HEADER_BG: u32 = 0x191b20;
+pub const AI_INLINE_CODE_BG: u32 = 0x25272e;
+pub const AI_ACCENT_BLUE: u32 = 0x5ea2ff;
+pub const AI_ACCENT_FAST: u32 = 0x34d399;
+#[allow(dead_code)]
+pub const AI_ACCENT_REASON: u32 = 0xa78bfa;
+
+// Two-tier stacked AI dock palette (neutral dark ramp + Prism navy/cyan brand accents)
+pub const AI_DOCK_TRAY_BG: u32 = N800;
+pub const AI_DOCK_TRAY_BORDER: u32 = 0x2c2f33;
+pub const AI_DOCK_TRAY_HOVER: u32 = N700;
+pub const AI_DOCK_CARD_BG: u32 = 0x282a2d;
+pub const AI_DOCK_CARD_BG_FOCUSED: u32 = 0x2b2e33;
+pub const AI_DOCK_CARD_BORDER: u32 = N600;
+pub const AI_DOCK_CARD_BORDER_FOCUSED: u32 = 0x1e4c7a;
+pub const AI_DOCK_GHOST_HOVER: u32 = 0x35383d;
+pub const AI_DOCK_SEND_IDLE_BG: u32 = TOOLS_BG_HOVER;
+pub const AI_DOCK_SEND_IDLE_HOVER: u32 = 0x103b96;
+pub const AI_DOCK_SEND_READY_BG: u32 = TOOLS_TEXT;
+pub const AI_DOCK_SEND_READY_HOVER: u32 = 0xc6f1f7;
+pub const AI_DOCK_SEND_READY_FG: u32 = TOOLS_BG;
+
+pub fn provider_accent_color(provider: crate::models::AiProvider) -> u32 {
+    match provider {
+        crate::models::AiProvider::Gemini => 0x5ea2ff,
+        crate::models::AiProvider::OpenAiCompatible => 0x10a37f,
+        crate::models::AiProvider::Anthropic => 0xd97757,
+        crate::models::AiProvider::Ollama => 0xa1a1aa,
+    }
+}
+
 #[inline]
 pub fn color(hex: u32) -> Hsla {
     rgb(hex).into()
@@ -117,6 +158,7 @@ pub fn menu_shadow() -> Vec<BoxShadow> {
     ]
 }
 
+#[allow(dead_code)]
 pub fn dock_shadow() -> Vec<BoxShadow> {
     vec![
         BoxShadow {
@@ -128,6 +170,49 @@ pub fn dock_shadow() -> Vec<BoxShadow> {
         BoxShadow {
             color: rgba(0x00000059).into(),
             offset: point(px(0.0), px(2.0)),
+            blur_radius: px(10.0),
+            spread_radius: px(0.0),
+        },
+    ]
+}
+
+pub fn composer_shadow(focused: bool) -> Vec<BoxShadow> {
+    let mut shadows = vec![
+        BoxShadow {
+            color: rgba(0x00000099).into(),
+            offset: point(px(0.0), px(12.0)),
+            blur_radius: px(32.0),
+            spread_radius: px(0.0),
+        },
+        BoxShadow {
+            color: rgba(0x00000066).into(),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(10.0),
+            spread_radius: px(0.0),
+        },
+    ];
+    if focused {
+        shadows.push(BoxShadow {
+            color: rgba(0xade8f01c).into(),
+            offset: point(px(0.0), px(0.0)),
+            blur_radius: px(18.0),
+            spread_radius: px(1.0),
+        });
+    }
+    shadows
+}
+
+pub fn popover_shadow() -> Vec<BoxShadow> {
+    vec![
+        BoxShadow {
+            color: rgba(0x000000a8).into(),
+            offset: point(px(0.0), px(14.0)),
+            blur_radius: px(34.0),
+            spread_radius: px(0.0),
+        },
+        BoxShadow {
+            color: rgba(0x00000070).into(),
+            offset: point(px(0.0), px(3.0)),
             blur_radius: px(10.0),
             spread_radius: px(0.0),
         },

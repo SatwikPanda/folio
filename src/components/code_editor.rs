@@ -275,6 +275,23 @@ impl LatexCodeEditor {
         Some((s_line + 1, e_line + 1, slice.to_string()))
     }
 
+    pub fn clear_selection(&mut self, cx: &mut Context<Self>) {
+        if !self.selected_range.is_empty() {
+            let caret = self.cursor_offset();
+            self.selected_range = caret..caret;
+            self.selection_reversed = false;
+            cx.emit(CodeEditorEvent::CursorMoved);
+            cx.notify();
+        }
+    }
+
+    pub fn selection_byte_range(&self) -> (usize, usize) {
+        let len = self.content.len();
+        let s = self.selected_range.start.min(self.selected_range.end).min(len);
+        let e = self.selected_range.start.max(self.selected_range.end).min(len);
+        (s, e)
+    }
+
     #[allow(dead_code)]
     pub fn word_wrap_enabled(&self) -> bool {
         self.word_wrap

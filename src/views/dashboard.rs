@@ -770,26 +770,34 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
             div()
                 .absolute()
                 .right(px(142.0))
-                .w(px(210.0))
-                .p(px(6.0))
-                .rounded(px(16.0))
+                .w(px(200.0))
+                .py(px(4.0))
+                .rounded(px(12.0))
                 .bg(color(BG_PANEL))
                 .border_1()
                 .border_color(color(BORDER_DIVIDER))
                 .shadow(menu_shadow())
+                .overflow_hidden()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(menu_row("Blank project", "plus", cx.listener(|this, _, w, cx| {
-                    this.open_menu = None;
-                    this.create_and_open_blank(w, cx);
-                })))
-                .child(menu_row("Example project", "sparkles", cx.listener(|this, _, w, cx| {
-                    this.open_menu = None;
-                    this.create_and_open_example(w, cx);
-                }))),
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(menu_row("Blank project", "plus", cx.listener(|this, _, w, cx| {
+                            this.open_menu = None;
+                            this.create_and_open_blank(w, cx);
+                        })))
+                        .child(menu_row("Example project", "sparkles", cx.listener(|this, _, w, cx| {
+                            this.open_menu = None;
+                            this.create_and_open_example(w, cx);
+                        }))),
+                ),
         )),
         ActiveMenu::DashboardImport => Some(anim::slide_from_top_abs(
             "dash-menu-import",
@@ -799,24 +807,32 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
             div()
                 .absolute()
                 .right(px(254.0))
-                .w(px(230.0))
-                .p(px(6.0))
-                .rounded(px(16.0))
+                .w(px(216.0))
+                .py(px(4.0))
+                .rounded(px(12.0))
                 .bg(color(BG_PANEL))
                 .border_1()
                 .border_color(color(BORDER_DIVIDER))
                 .shadow(menu_shadow())
+                .overflow_hidden()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .child(menu_row("Import Folder", "folder", cx.listener(|this, _, w, cx| {
-                    this.open_modal(ActiveModal::ImportFolder, "", w, cx);
-                })))
-                .child(menu_row("Import .tex File", "file_tex", cx.listener(|this, _, w, cx| {
-                    this.open_modal(ActiveModal::ImportTexFile, "", w, cx);
-                }))),
+                .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                .child(
+                    div()
+                        .px(px(4.0))
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(menu_row("Import Folder", "folder", cx.listener(|this, _, w, cx| {
+                            this.open_modal(ActiveModal::ImportFolder, "", w, cx);
+                        })))
+                        .child(menu_row("Import .tex File", "file_tex", cx.listener(|this, _, w, cx| {
+                            this.open_modal(ActiveModal::ImportTexFile, "", w, cx);
+                        }))),
+                ),
         )),
         ActiveMenu::ProjectRow(pid) => {
             let pid1 = pid.clone();
@@ -837,34 +853,49 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
                 div()
                     .absolute()
                     .right(px(40.0))
-                    .w(px(200.0))
-                    .p(px(6.0))
-                    .rounded(px(16.0))
+                    .w(px(192.0))
+                    .py(px(4.0))
+                    .rounded(px(12.0))
                     .bg(color(BG_PANEL))
                     .border_1()
                     .border_color(color(BORDER_DIVIDER))
                     .shadow(menu_shadow())
+                    .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
                     .occlude()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                    .child(menu_row("Open", "external_link", cx.listener(move |this, _, w, cx| {
-                        this.open_menu = None;
-                        this.open_project(&pid1, w, cx);
-                    })))
-                    .child(menu_row("Rename", "pencil", cx.listener(move |this, _, w, cx| {
-                        this.open_modal(ActiveModal::RenameProject(pid2.clone()), &current_name, w, cx);
-                    })))
-                    .child(menu_row("Duplicate", "copy", cx.listener(move |this, _, _, cx| {
-                        this.open_menu = None;
-                        this.duplicate_project(&pid3, cx);
-                    })))
-                    .child(div().my(px(4.0)).h(px(1.0)).bg(color(BORDER_DIVIDER)))
-                    .child(menu_row("Delete", "trash", cx.listener(move |this, _, _, cx| {
-                        this.open_menu = None;
-                        this.delete_project(&pid4, cx);
-                    }))),
+                    .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(menu_row("Open", "external_link", cx.listener(move |this, _, w, cx| {
+                                this.open_menu = None;
+                                this.open_project(&pid1, w, cx);
+                            })))
+                            .child(menu_row("Rename", "pencil", cx.listener(move |this, _, w, cx| {
+                                this.open_modal(ActiveModal::RenameProject(pid2.clone()), &current_name, w, cx);
+                            })))
+                            .child(menu_row("Duplicate", "copy", cx.listener(move |this, _, _, cx| {
+                                this.open_menu = None;
+                                this.duplicate_project(&pid3, cx);
+                            }))),
+                    )
+                    .child(div().my(px(4.0)).w_full().h(px(1.0)).bg(color(BORDER_DIVIDER)))
+                    .child(
+                        div()
+                            .px(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(menu_row("Delete", "trash", cx.listener(move |this, _, _, cx| {
+                                this.open_menu = None;
+                                this.delete_project(&pid4, cx);
+                            }))),
+                    ),
             ))
         }
         _ => None,
@@ -878,20 +909,20 @@ pub fn menu_row(
 ) -> gpui::Stateful<Div> {
     div()
         .id(label)
-        .h(px(38.0))
-        .px(px(12.0))
-        .rounded(px(10.0))
+        .h(px(32.0))
+        .px(px(8.0))
+        .rounded(px(8.0))
         .flex()
         .flex_row()
         .items_center()
-        .gap(px(10.0))
+        .gap(px(6.0))
         .cursor_pointer()
         .hover(|s| s.bg(color(BG_ACTIVE)))
         .on_mouse_down(MouseButton::Left, on_click)
-        .child(icon(icon_name, 14.0, color(TEXT_SECONDARY)))
+        .child(icon(icon_name, 15.5, color(TEXT_SECONDARY)))
         .child(
             div()
-                .text_size(px(13.0))
+                .text_size(px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(color(TEXT_PRIMARY))
                 .child(label),
