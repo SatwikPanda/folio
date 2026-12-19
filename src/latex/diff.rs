@@ -16,6 +16,19 @@ pub struct DiffLine {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DiffHunk {
+    pub id: usize,
+    /// 0-based line index range `[new_start_line..new_end_line)` in the current (proposed/live) buffer.
+    /// For pure deletions, `new_start_line == new_end_line`.
+    pub new_start_line: usize,
+    pub new_end_line: usize,
+    /// 1-based starting line number in the original document (for ghost gutter display).
+    pub old_start_line_1based: usize,
+    pub removed_lines: Vec<String>,
+    pub added_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ParsedAiEdit {
     pub summary: String,
     pub updated_latex: Option<String>,
@@ -143,6 +156,7 @@ pub fn compute_line_diff(old: &str, new: &str) -> Vec<DiffLine> {
 }
 
 /// Returns `(added_lines, removed_lines)`.
+#[allow(dead_code)]
 pub fn diff_stats(lines: &[DiffLine]) -> (usize, usize) {
     let mut added = 0usize;
     let mut removed = 0usize;
@@ -154,6 +168,155 @@ pub fn diff_stats(lines: &[DiffLine]) -> (usize, usize) {
         }
     }
     (added, removed)
+}
+
+/// Groups contiguous runs of `Removed` and/or `Added` lines from `compute_line_diff`
+/// into ordered `DiffHunk`s with sequential IDs `0, 1, 2, ...` and 0-based line ranges
+/// `[new_start_line..new_end_line)` in `proposed`.
+pub fn compute_diff_hunks(original: &str, proposed: &str) -> Vec<DiffHunk> {
+    let diff = compute_line_diff(original, proposed);
+    let mut hunks = Vec::new();
+    let mut old_cursor = 0usize;
+    let mut new_cursor = 0usize;
+
+    let mut active_new_start: Option<usize> = None;
+    let mut active_old_start_1based: Option<usize> = None;
+    let mut removed_lines: Vec<String> = Vec::new();
+    let mut added_lines: Vec<String> = Vec::new();
+
+    let flush = |hunks: &mut Vec<DiffHunk>,
+                 active_new_start: &mut Option<usize>,
+                 active_old_start_1based: &mut Option<usize>,
+                 removed_lines: &mut Vec<String>,
+                 added_lines: &mut Vec<String>,
+                 new_cursor: usize| {
+        if let Some(new_start_line) = active_new_start.take() {
+            let old_start_line_1based = active_old_start_1based.take().unwrap_or(1);
+            let id = hunks.len();
+            hunks.push(DiffHunk {
+                id,
+                new_start_line,
+                new_end_line: new_cursor,
+                old_start_line_1based,
+                removed_lines: std::mem::take(removed_lines),
+                added_lines: std::mem::take(added_lines),
+            });
+        }
+    };
+
+    for line in diff {
+        match line.kind {
+            DiffLineKind::Context => {
+                flush(
+                    &mut hunks,
+                    &mut active_new_start,
+                    &mut active_old_start_1based,
+                    &mut removed_lines,
+                    &mut added_lines,
+                    new_cursor,
+                );
+                old_cursor += 1;
+                new_cursor += 1;
+            }
+            DiffLineKind::Removed => {
+                if active_new_start.is_none() {
+                    active_new_start = Some(new_cursor);
+                    active_old_start_1based = Some(line.old_line.unwrap_or(old_cursor + 1));
+                } else if removed_lines.is_empty() {
+                    active_old_start_1based = Some(line.old_line.unwrap_or(old_cursor + 1));
+                }
+                removed_lines.push(line.text);
+                old_cursor += 1;
+            }
+            DiffLineKind::Added => {
+                if active_new_start.is_none() {
+                    active_new_start = Some(new_cursor);
+                    active_old_start_1based = Some(old_cursor + 1);
+                }
+                added_lines.push(line.text);
+                new_cursor += 1;
+            }
+        }
+    }
+
+    flush(
+        &mut hunks,
+        &mut active_new_start,
+        &mut active_old_start_1based,
+        &mut removed_lines,
+        &mut added_lines,
+        new_cursor,
+    );
+
+    hunks
+}
+
+/// Replaces lines `[hunk.new_start_line..hunk.new_end_line)` in `current_text` with
+/// `hunk.removed_lines`, removes `hunk_id`, and shifts subsequent hunks by
+/// `removed_lines.len() as isize - added_lines.len() as isize`.
+pub fn reject_hunk_in_text(
+    current_text: &str,
+    hunks: &[DiffHunk],
+    hunk_id: usize,
+) -> Option<(String, Vec<DiffHunk>)> {
+    let pos = hunks.iter().position(|h| h.id == hunk_id)?;
+    let target = &hunks[pos];
+    let norm = current_text.replace("\r\n", "\n");
+    let mut lines: Vec<String> = split_normalized_lines(&norm)
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+
+    let start = target.new_start_line.min(lines.len());
+    let end = target.new_end_line.clamp(start, lines.len());
+    lines.splice(start..end, target.removed_lines.iter().cloned());
+    let updated_text = lines.join("\n");
+
+    let delta = target.removed_lines.len() as isize - target.added_lines.len() as isize;
+    let mut remaining = Vec::with_capacity(hunks.len().saturating_sub(1));
+    for (idx, h) in hunks.iter().enumerate() {
+        if idx == pos {
+            continue;
+        }
+        let mut next = h.clone();
+        let is_after = next.new_start_line > target.new_start_line
+            || (next.new_start_line == target.new_start_line && idx > pos);
+        if is_after {
+            next.new_start_line = (next.new_start_line as isize + delta).max(0) as usize;
+            next.new_end_line = (next.new_end_line as isize + delta).max(0) as usize;
+        }
+        remaining.push(next);
+    }
+
+    Some((updated_text, remaining))
+}
+
+/// Accepts a single hunk by removing it from the pending hunk list (its added lines
+/// are already present in the live buffer).
+pub fn accept_hunk_in_hunks(hunks: &[DiffHunk], hunk_id: usize) -> Vec<DiffHunk> {
+    hunks.iter().filter(|h| h.id != hunk_id).cloned().collect()
+}
+
+/// Reverts all remaining pending hunks in reverse line order, preserving any hunks
+/// that were already individually accepted and removed from `hunks`.
+pub fn reject_all_remaining_hunks(current_text: &str, hunks: &[DiffHunk]) -> String {
+    let mut text = current_text.replace("\r\n", "\n");
+    let mut remaining = hunks.to_vec();
+    let mut order: Vec<(usize, usize, usize)> = remaining
+        .iter()
+        .enumerate()
+        .map(|(idx, h)| (h.new_start_line, idx, h.id))
+        .collect();
+    order.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
+
+    for (_, _, hunk_id) in order {
+        if let Some((next_text, next_remaining)) = reject_hunk_in_text(&text, &remaining, hunk_id) {
+            text = next_text;
+            remaining = next_remaining;
+        }
+    }
+
+    text
 }
 
 fn extract_json_object(raw: &str) -> Option<Value> {
@@ -463,5 +626,125 @@ mod tests {
 
         let no = format_change_log_message("main.tex", false, 2, 0, "Added conclusion.");
         assert!(no.starts_with("Declined changes to main.tex (+2 / -0 lines)"));
+    }
+
+    #[test]
+    fn compute_diff_hunks_groups_and_accept_then_reject_works() {
+        let orig = "L1\nOLD_A\nL3\nL4\nOLD_B\nL6";
+        let prop = "L1\nNEW_A1\nNEW_A2\nL3\nL4\nNEW_B\nL6";
+
+        let hunks = compute_diff_hunks(orig, prop);
+        assert_eq!(hunks.len(), 2);
+        assert_eq!(hunks[0].id, 0);
+        assert_eq!(hunks[0].new_start_line, 1);
+        assert_eq!(hunks[0].new_end_line, 3);
+        assert_eq!(hunks[0].old_start_line_1based, 2);
+        assert_eq!(hunks[0].removed_lines, vec!["OLD_A"]);
+        assert_eq!(hunks[0].added_lines, vec!["NEW_A1", "NEW_A2"]);
+
+        assert_eq!(hunks[1].id, 1);
+        assert_eq!(hunks[1].new_start_line, 5);
+        assert_eq!(hunks[1].new_end_line, 6);
+        assert_eq!(hunks[1].old_start_line_1based, 5);
+        assert_eq!(hunks[1].removed_lines, vec!["OLD_B"]);
+        assert_eq!(hunks[1].added_lines, vec!["NEW_B"]);
+
+        // Accept hunk 0, then reject hunk 1.
+        let after_accept = accept_hunk_in_hunks(&hunks, 0);
+        assert_eq!(after_accept.len(), 1);
+        let (after_reject, rem) = reject_hunk_in_text(prop, &after_accept, 1).unwrap();
+        assert!(rem.is_empty());
+        assert_eq!(after_reject, "L1\nNEW_A1\nNEW_A2\nL3\nL4\nOLD_B\nL6");
+    }
+
+    #[test]
+    fn reject_both_hunks_restores_exact_original() {
+        let orig = "h1\na\nb\nmid1\nmid2\nx\nend";
+        let prop = "h1\nA\nmid1\nmid2\nX1\nX2\nX3\nend";
+
+        let hunks = compute_diff_hunks(orig, prop);
+        assert_eq!(hunks.len(), 2);
+
+        let (t1, rem1) = reject_hunk_in_text(prop, &hunks, 0).unwrap();
+        assert_eq!(rem1.len(), 1);
+        // Hunk 0 had delta = 2 - 1 = +1, so hunk 1 shifted from 4..7 to 5..8.
+        assert_eq!(rem1[0].new_start_line, 5);
+        assert_eq!(rem1[0].new_end_line, 8);
+
+        let (t2, rem2) = reject_hunk_in_text(&t1, &rem1, 1).unwrap();
+        assert!(rem2.is_empty());
+        assert_eq!(t2, orig);
+    }
+
+    #[test]
+    fn pure_insertion_and_deletion_hunks_reject_cleanly() {
+        // Pure insertions at start, middle, end
+        let orig = "a\nb\nc";
+        let prop_ins = "top\na\nmid\nb\nc\nbot";
+        let hunks_ins = compute_diff_hunks(orig, prop_ins);
+        assert_eq!(hunks_ins.len(), 3);
+        assert_eq!(reject_all_remaining_hunks(prop_ins, &hunks_ins), orig);
+
+        // Pure deletions at start, middle, end
+        let orig_del = "top\na\nmid\nb\nc\nbot";
+        let prop_del = "a\nb\nc";
+        let hunks_del = compute_diff_hunks(orig_del, prop_del);
+        assert_eq!(hunks_del.len(), 3);
+        for h in &hunks_del {
+            assert_eq!(h.new_start_line, h.new_end_line);
+        }
+        assert_eq!(reject_all_remaining_hunks(prop_del, &hunks_del), orig_del);
+    }
+
+    #[test]
+    fn eof_trailing_newline_and_empty_file_roundtrip() {
+        // Add trailing newline
+        let h1 = compute_diff_hunks("a\nb", "a\nb\n");
+        assert_eq!(h1.len(), 1);
+        assert_eq!(reject_all_remaining_hunks("a\nb\n", &h1), "a\nb");
+
+        // Remove trailing newline
+        let h2 = compute_diff_hunks("a\nb\n", "a\nb");
+        assert_eq!(h2.len(), 1);
+        assert_eq!(h2[0].new_start_line, 2);
+        assert_eq!(h2[0].new_end_line, 2);
+        assert_eq!(reject_all_remaining_hunks("a\nb", &h2), "a\nb\n");
+
+        // Empty -> non-empty (with & without trailing newline)
+        let h3 = compute_diff_hunks("", "hello\n");
+        assert_eq!(h3.len(), 1);
+        assert_eq!(reject_all_remaining_hunks("hello\n", &h3), "");
+
+        let h4 = compute_diff_hunks("", "hello");
+        assert_eq!(h4.len(), 1);
+        assert_eq!(reject_all_remaining_hunks("hello", &h4), "");
+
+        // Non-empty -> empty
+        let h5 = compute_diff_hunks("hello\n", "");
+        assert_eq!(h5.len(), 1);
+        assert_eq!(h5[0].new_start_line, 0);
+        assert_eq!(h5[0].new_end_line, 0);
+        assert_eq!(reject_all_remaining_hunks("", &h5), "hello\n");
+
+        let h6 = compute_diff_hunks("hello", "");
+        assert_eq!(h6.len(), 1);
+        assert_eq!(reject_all_remaining_hunks("", &h6), "hello");
+
+        // Identical files produce no hunks
+        assert!(compute_diff_hunks("", "").is_empty());
+        assert!(compute_diff_hunks("same\n", "same\n").is_empty());
+    }
+
+    #[test]
+    fn reject_all_remaining_hunks_preserves_accepted_hunks() {
+        let orig = "L1\nOLD1\nL3\nOLD2\nL5\nOLD3\nL7";
+        let prop = "L1\nNEW1\nNEW1b\nL3\nNEW2\nL5\nL7";
+        let hunks = compute_diff_hunks(orig, prop);
+        assert_eq!(hunks.len(), 3);
+
+        // Accept middle hunk (id = 1), then reject all remaining (ids = 0 and 2).
+        let remaining = accept_hunk_in_hunks(&hunks, 1);
+        let reverted = reject_all_remaining_hunks(prop, &remaining);
+        assert_eq!(reverted, "L1\nOLD1\nL3\nNEW2\nL5\nOLD3\nL7");
     }
 }

@@ -7,10 +7,10 @@ Handles all external I/O: local project storage, Windows DPAPI encrypted secret 
 - **`mod.rs`**: Exports `ai`, `secure_store`, `storage`.
 - **`storage.rs`**: Local disk manager (`LocalStorage`) storing projects, `.tex`/image assets, version snapshots, and `AppSettings` JSON under the user's local app data directory. Also holds `EXAMPLE_MAIN_TEX`, `BLANK_MAIN_TEX`, and `generate_diagram_jpeg`.
 - **`secure_store.rs`**: Encrypted API key vault (`SecureStore`, `SecretVault`) backed by Windows DPAPI (`CryptProtectData` / `CryptUnprotectData` via `protect_bytes` / `unprotect_bytes`). Keeps each `AiProvider`'s API key encrypted independently on disk.
-- **`ai.rs`**: Multi-provider AI client over WinHTTP supporting **Gemini**, **OpenAI**, **Anthropic**, and **Ollama**:
-  - Request/response builders & parsers: `build_gemini_request_body`, `build_openai_request_body`, `build_anthropic_request_body`, `parse_*_response`.
+- **`ai.rs`**: Multi-provider AI client over a persistent thread-safe WinHTTP HTTP/2 session supporting **Gemini**, **OpenAI**, **Anthropic**, and **Ollama**:
+  - Request/response builders & parsers: `build_gemini_request_body` / `_ex` (omits `thinkingLevel: "low"` on Gemini 4 and Fast mode Gemini 3 to prevent v1beta stalls; supports `fast_mode` and `selection_context`), `build_openai_request_body` / `_ex` (`reasoning_effort` scaled by `fast_mode` + JSON mode), `build_anthropic_request_body`, `parse_*_response`.
   - Model discovery & validation: `fetch_available_models`, `parse_*_models_response`, `parse_ollama_tags_response`, `validate_model_name`, `DiscoveredModel`.
-  - Execution & diagnostics: `send_ai_chat`, `send_ai_latex_edit`, `test_ai_connection`, `parse_http_url`, `format_winhttp_code`, `AiChatRequest`, `AiDocumentContext`, `HttpTimeouts`.
+  - Execution, cancellation & wire telemetry: `send_ai_latex_edit_streaming_traced`, `send_ai_chat_streaming_traced`, `send_ai_latex_edit_streaming`, `probe_model_stream_benchmark`, `AiCancelToken` (double-close-safe WinHTTP handle cancellation), `AiDebugTrace` (sanitized payload, timings, SSE event timeline, raw excerpt — never logs API keys), `AiModelBenchmarkRow`, `AiRequestPhase`, `send_ai_chat`, `send_ai_latex_edit`, `test_ai_connection`, `parse_http_url`, `format_winhttp_code`, `AiChatRequest`, `AiDocumentContext`, `HttpTimeouts`. Tight `[u8; 4096]` `WinHttpReadData` streaming loop with HTTP/1.1 & HTTP/2 session support and SSE headers (`Accept: text/event-stream`, `Cache-Control: no-cache`, `Accept-Encoding: identity`).
 
 ## Security Invariants
 

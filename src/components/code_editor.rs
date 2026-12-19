@@ -1,21 +1,28 @@
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
+use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, CursorStyle, ElementId, ElementInputHandler, Entity,
-    EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
+    App, Bounds, ClipboardItem, Context, Corners, CursorStyle, ElementId, ElementInputHandler,
+    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
     LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, UTF16Selection, Window, actions,
-    div, fill, font, point, prelude::*, px, relative, size,
+    RenderImage, ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
+    Window, actions, div, fill, font, point, prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::latex::diff::DiffHunk;
 use crate::latex::highlight::highlight_latex_line;
+use crate::render::editor_blur::{
+    EditorBlurCache, EditorBlurMetrics, EditorBlurRow, blend_rgb, editor_bottom_blur_config,
+    editor_top_blur_config,
+};
+use crate::ui::assets::icon;
 use crate::ui::theme::{
     BG_CODE, BG_PANEL, BORDER_INPUT, FONT_MONO, N450, TEXT_EDITOR_HINT, TEXT_PRIMARY,
-    TEXT_SECONDARY, color, color_alpha, radius_pill, ui_font_family,
+    TEXT_SECONDARY, color, color_alpha, menu_shadow, radius_pill, ui_font_family,
 };
 
 actions!(
@@ -85,10 +92,49 @@ pub fn bind_code_editor_keys(cx: &mut App) {
     ]);
 }
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub enum CodeEditorEvent {
     Changed,
     CursorMoved,
+    AcceptDiffHunk(usize),
+    RejectDiffHunk(usize),
+    AcceptAllDiffHunks,
+    RejectAllDiffHunks,
+    FocusDiffHunk(usize),
+}
+
+#[derive(Debug, Clone)]
+pub struct EditorInlineDiff {
+    pub hunks: Vec<DiffHunk>,
+    pub active_hunk_id: Option<usize>,
+}
+
+#[derive(Debug, Clone)]
+enum DisplayRow {
+    /// Ghost removed line rendered inline above its hunk's added lines (not in `self.content`).
+    DiffRemoved {
+        hunk_id: usize,
+        old_line_num: usize,
+        seg_text: String,
+        is_first_of_line: bool,
+        #[allow(dead_code)]
+        is_first_row_of_hunk: bool,
+    },
+    /// Real line segment from `self.visual_rows[visual_row_idx]` (or `self.line_ranges[visual_row_idx]` when wrap is off).
+    BufferRow {
+        visual_row_idx: usize,
+        hunk_id: Option<usize>,
+        #[allow(dead_code)]
+        is_first_row_of_hunk: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct DisplayRowLayout {
+    display_rows: Vec<DisplayRow>,
+    vis_to_display: Vec<usize>,
+    hunk_first_display_row: Vec<(usize, usize)>,
 }
 
 use crate::ui::anim::{SCROLL_SETTLE_EPSILON, lenis_damp_step};
@@ -143,6 +189,15 @@ pub struct LatexCodeEditor {
     visual_rows_dirty: bool,
     cached_wrap_cols: usize,
     measured_char_width: Option<f32>,
+    inline_diff: Option<EditorInlineDiff>,
+    display_rows: Vec<DisplayRow>,
+    vis_to_display: Vec<usize>,
+    display_rows_dirty: bool,
+    hunk_first_display_row: Vec<(usize, usize)>,
+    cached_plus_marker: Option<ShapedLine>,
+    cached_minus_marker: Option<ShapedLine>,
+    progressive_blur_enabled: bool,
+    blur_cache: EditorBlurCache,
 }
 
 impl EventEmitter<CodeEditorEvent> for LatexCodeEditor {}
@@ -187,11 +242,37 @@ impl LatexCodeEditor {
             visual_rows_dirty: true,
             cached_wrap_cols: 0,
             measured_char_width: None,
+            inline_diff: None,
+            display_rows: Vec::new(),
+            vis_to_display: Vec::new(),
+            display_rows_dirty: false,
+            hunk_first_display_row: Vec::new(),
+            cached_plus_marker: None,
+            cached_minus_marker: None,
+            progressive_blur_enabled: true,
+            blur_cache: EditorBlurCache::new(),
         }
     }
 
     pub fn text(&self) -> &str {
         &self.content
+    }
+
+    /// Returns 1-based `(start_line, end_line, selected_text)` when the user has a non-empty selection.
+    pub fn selected_line_context(&self) -> Option<(usize, usize, String)> {
+        let start = self.selected_range.start.min(self.selected_range.end);
+        let end = self.selected_range.start.max(self.selected_range.end);
+        if start >= end || end > self.content.len() {
+            return None;
+        }
+        let slice = self.content.get(start..end)?;
+        if slice.trim().is_empty() {
+            return None;
+        }
+        let (s_line, _) = find_line_col(&self.line_ranges, self.content.len(), start);
+        let (e_line, _) =
+            find_line_col(&self.line_ranges, self.content.len(), end.saturating_sub(1));
+        Some((s_line + 1, e_line + 1, slice.to_string()))
     }
 
     #[allow(dead_code)]
@@ -209,9 +290,196 @@ impl LatexCodeEditor {
         if self.word_wrap != enabled {
             self.word_wrap = enabled;
             self.visual_rows_dirty = true;
+            self.display_rows_dirty = self.inline_diff.is_some();
             self.shaped_code_cache.clear();
             cx.notify();
         }
+    }
+
+    #[allow(dead_code)]
+    pub fn inline_diff_hunks(&self) -> &[DiffHunk] {
+        self.inline_diff
+            .as_ref()
+            .map(|d| d.hunks.as_slice())
+            .unwrap_or(&[])
+    }
+
+    pub fn active_hunk_id(&self) -> Option<usize> {
+        self.inline_diff.as_ref().and_then(|d| d.active_hunk_id)
+    }
+
+    pub fn set_inline_diff(&mut self, hunks: Vec<DiffHunk>, cx: &mut Context<Self>) {
+        if hunks.is_empty() {
+            self.clear_inline_diff(cx);
+            return;
+        }
+        let prev_active = self.inline_diff.as_ref().and_then(|d| d.active_hunk_id);
+        let active_hunk_id = prev_active
+            .filter(|id| hunks.iter().any(|h| h.id == *id))
+            .or_else(|| hunks.first().map(|h| h.id));
+        self.inline_diff = Some(EditorInlineDiff {
+            hunks,
+            active_hunk_id,
+        });
+        self.display_rows_dirty = true;
+        self.bottom_padding_px = 248.0;
+        self.ensure_layout_if_known();
+
+        let viewport_h = self
+            .last_bounds
+            .map(|b| f32::from(b.size.height))
+            .unwrap_or(500.0);
+        let any_visible = self.hunk_first_display_row.iter().any(|&(_, disp_idx)| {
+            let raw_y = disp_idx as f32 * self.line_height - self.scroll_y;
+            raw_y >= 0.0 && raw_y < viewport_h - self.line_height
+        });
+        if any_visible {
+            self.clamp_scroll();
+        } else if let Some(&(_, first_disp)) = self
+            .active_hunk_id()
+            .and_then(|id| self.hunk_first_display_row.iter().find(|&&(hid, _)| hid == id))
+            .or_else(|| self.hunk_first_display_row.first())
+        {
+            let target_y = (first_disp as f32 * self.line_height - viewport_h * 0.25)
+                .max(0.0)
+                .min(self.max_scroll_y());
+            self.target_scroll_y = target_y;
+        }
+        cx.notify();
+    }
+
+    pub fn clear_inline_diff(&mut self, cx: &mut Context<Self>) {
+        self.inline_diff = None;
+        self.display_rows.clear();
+        self.vis_to_display.clear();
+        self.hunk_first_display_row.clear();
+        self.display_rows_dirty = false;
+        self.bottom_padding_px = 190.0;
+        self.clamp_scroll();
+        cx.notify();
+    }
+
+    pub fn set_progressive_blur_enabled(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        if self.progressive_blur_enabled != enabled {
+            self.progressive_blur_enabled = enabled;
+            cx.notify();
+        }
+    }
+
+    pub fn drain_blur_images(&mut self) -> Vec<Arc<RenderImage>> {
+        self.blur_cache.take_cached_images()
+    }
+
+    /// Replaces the full buffer text without resetting scroll, wiping undo history, or selecting all.
+    pub fn replace_text_preserving_view(
+        &mut self,
+        new_text: &str,
+        push_undo: bool,
+        emit_changed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        if push_undo {
+            self.push_undo();
+        }
+        let normalized: String = if new_text.contains('\r') {
+            new_text.replace("\r\n", "\n").replace('\r', "\n")
+        } else {
+            new_text.to_string()
+        };
+        let new_ranges = compute_line_ranges(&normalized);
+        self.update_line_caches_diff(&normalized, &new_ranges);
+
+        let caret = clamp_char_boundary(&normalized, self.cursor_offset());
+        self.all_ascii = normalized.is_ascii();
+        self.content = normalized;
+        self.line_ranges = new_ranges;
+        self.selected_range = caret..caret;
+        self.selection_reversed = false;
+        self.marked_range = None;
+        self.visual_rows_dirty = true;
+        self.display_rows_dirty = self.inline_diff.is_some();
+        self.ensure_layout_if_known();
+        self.clamp_scroll();
+
+        if emit_changed {
+            cx.emit(CodeEditorEvent::Changed);
+        }
+        cx.notify();
+    }
+
+    pub fn scroll_to_hunk(&mut self, hunk_id: usize, cx: &mut Context<Self>) {
+        let Some(diff) = self.inline_diff.as_mut() else {
+            return;
+        };
+        if !diff.hunks.iter().any(|h| h.id == hunk_id) {
+            return;
+        }
+        diff.active_hunk_id = Some(hunk_id);
+        self.ensure_layout_if_known();
+        if let Some(&(_, disp_idx)) = self
+            .hunk_first_display_row
+            .iter()
+            .find(|&&(id, _)| id == hunk_id)
+        {
+            let viewport_h = self
+                .last_bounds
+                .map(|b| f32::from(b.size.height))
+                .unwrap_or(500.0);
+            let usable_h = (viewport_h - 140.0).max(self.line_height * 3.0);
+            let target_y = (disp_idx as f32 * self.line_height - usable_h * 0.5
+                + self.line_height * 0.5)
+                .max(0.0)
+                .min(self.max_scroll_y());
+            self.target_scroll_y = target_y;
+        }
+        cx.emit(CodeEditorEvent::FocusDiffHunk(hunk_id));
+        cx.notify();
+    }
+
+    pub fn navigate_hunk(&mut self, delta: isize, cx: &mut Context<Self>) -> Option<usize> {
+        let next_id = {
+            let diff = self.inline_diff.as_ref()?;
+            if diff.hunks.is_empty() {
+                return None;
+            }
+            let len = diff.hunks.len() as isize;
+            let cur = diff
+                .active_hunk_id
+                .and_then(|id| diff.hunks.iter().position(|h| h.id == id))
+                .unwrap_or(0) as isize;
+            let next_idx = (cur + delta).rem_euclid(len) as usize;
+            diff.hunks[next_idx].id
+        };
+        self.scroll_to_hunk(next_id, cx);
+        Some(next_id)
+    }
+
+    fn update_line_caches_diff(&mut self, new_text: &str, new_ranges: &[LineRange]) {
+        let next_ver = self.next_line_version.wrapping_add(1);
+        let mut bumped_any = false;
+        let mut next_versions = Vec::with_capacity(new_ranges.len());
+
+        for (idx, new_lr) in new_ranges.iter().enumerate() {
+            let unchanged = self.line_ranges.get(idx).is_some_and(|old_lr| {
+                self.content.get(old_lr.start..old_lr.end)
+                    == new_text.get(new_lr.start..new_lr.end)
+            });
+            if unchanged && let Some(&old_ver) = self.line_versions.get(idx) {
+                next_versions.push(old_ver);
+            } else {
+                next_versions.push(next_ver);
+                bumped_any = true;
+            }
+        }
+
+        if bumped_any {
+            self.next_line_version = next_ver;
+        }
+        self.line_versions = next_versions;
+        let new_len = new_ranges.len();
+        self.shaped_code_cache.retain(|(l, _), (ver, _)| {
+            *l < new_len && self.line_versions.get(*l).copied() == Some(*ver)
+        });
     }
 
     pub fn replace_byte_range(
@@ -239,6 +507,12 @@ impl LatexCodeEditor {
         self.line_ranges = compute_line_ranges(&self.content);
         self.reset_line_caches();
         self.visual_rows_dirty = true;
+        self.inline_diff = None;
+        self.display_rows.clear();
+        self.vis_to_display.clear();
+        self.hunk_first_display_row.clear();
+        self.display_rows_dirty = false;
+        self.bottom_padding_px = 190.0;
         self.selected_range = 0..0;
         self.selection_reversed = false;
         self.marked_range = None;
@@ -263,29 +537,70 @@ impl LatexCodeEditor {
             let target_offset = lr.start;
             self.selected_range = target_offset..target_offset;
             self.selection_reversed = false;
-            self.ensure_visual_rows_if_known();
+            self.ensure_layout_if_known();
             let vis_idx = self.visual_row_for_offset(target_offset);
-            let target_y = (vis_idx as f32 * self.line_height - 100.0).max(0.0);
+            let disp_idx = self.display_row_for_visual_row(vis_idx);
+            let target_y = (disp_idx as f32 * self.line_height - 100.0).max(0.0);
             self.target_scroll_y = target_y.min(self.max_scroll_y());
             cx.emit(CodeEditorEvent::CursorMoved);
             cx.notify();
         }
     }
 
+    fn current_wrap_cols(&self) -> Option<usize> {
+        let bounds = self.last_bounds?;
+        let char_w = self.measured_char_width.unwrap_or(self.font_size * 0.6);
+        Some(compute_wrap_cols(
+            f32::from(bounds.size.width),
+            self.gutter_width,
+            char_w,
+        ))
+    }
+
     fn ensure_visual_rows_if_known(&mut self) {
-        if !self.word_wrap || !self.visual_rows_dirty {
+        if !self.word_wrap {
             return;
         }
-        if let Some(bounds) = self.last_bounds {
-            let char_w = self.measured_char_width.unwrap_or(self.font_size * 0.6);
-            let avail_w = (f32::from(bounds.size.width) - self.gutter_width - 28.0).max(80.0);
-            let wrap_cols = (avail_w / char_w).floor().max(12.0) as usize;
+        let Some(wrap_cols) = self.current_wrap_cols() else {
+            return;
+        };
+        if self.visual_rows_dirty || self.cached_wrap_cols != wrap_cols {
             if self.cached_wrap_cols != wrap_cols {
                 self.shaped_code_cache.clear();
             }
             self.visual_rows = compute_visual_rows(&self.content, &self.line_ranges, wrap_cols);
             self.cached_wrap_cols = wrap_cols;
             self.visual_rows_dirty = false;
+            if self.inline_diff.is_some() {
+                self.display_rows_dirty = true;
+            }
+        }
+    }
+
+    fn ensure_layout_if_known(&mut self) {
+        self.ensure_visual_rows_if_known();
+        if self.display_rows_dirty {
+            if let Some(diff) = &self.inline_diff {
+                let wrap_cols = self
+                    .current_wrap_cols()
+                    .unwrap_or_else(|| self.cached_wrap_cols.max(80));
+                let use_wrap = self.word_wrap && !self.visual_rows.is_empty();
+                let layout = compute_display_rows(
+                    self.line_ranges.len(),
+                    &self.visual_rows,
+                    use_wrap,
+                    diff,
+                    wrap_cols,
+                );
+                self.display_rows = layout.display_rows;
+                self.vis_to_display = layout.vis_to_display;
+                self.hunk_first_display_row = layout.hunk_first_display_row;
+            } else {
+                self.display_rows.clear();
+                self.vis_to_display.clear();
+                self.hunk_first_display_row.clear();
+            }
+            self.display_rows_dirty = false;
         }
     }
 
@@ -294,6 +609,25 @@ impl LatexCodeEditor {
             self.visual_rows.len().max(1)
         } else {
             self.line_ranges.len().max(1)
+        }
+    }
+
+    fn total_display_rows(&self) -> usize {
+        if self.inline_diff.is_some() && !self.display_rows.is_empty() {
+            self.display_rows.len().max(1)
+        } else {
+            self.total_visual_rows()
+        }
+    }
+
+    fn display_row_for_visual_row(&self, vis_idx: usize) -> usize {
+        if self.inline_diff.is_some() && !self.vis_to_display.is_empty() {
+            self.vis_to_display
+                .get(vis_idx)
+                .copied()
+                .unwrap_or_else(|| self.display_rows.len().saturating_sub(1))
+        } else {
+            vis_idx
         }
     }
 
@@ -325,7 +659,7 @@ impl LatexCodeEditor {
             .last_bounds
             .map(|b| f32::from(b.size.height))
             .unwrap_or(500.0);
-        let total_h = self.total_visual_rows() as f32 * self.line_height + self.bottom_padding_px;
+        let total_h = self.total_display_rows() as f32 * self.line_height + self.bottom_padding_px;
         (total_h - viewport_h).max(0.0)
     }
 
@@ -379,9 +713,10 @@ impl LatexCodeEditor {
     }
 
     fn ensure_cursor_visible(&mut self) {
-        self.ensure_visual_rows_if_known();
+        self.ensure_layout_if_known();
         let vis_idx = self.visual_row_for_offset(self.cursor_offset());
-        let line_top = vis_idx as f32 * self.line_height;
+        let disp_idx = self.display_row_for_visual_row(vis_idx);
+        let line_top = disp_idx as f32 * self.line_height;
         let line_bottom = line_top + self.line_height;
         let viewport_h = self
             .last_bounds
@@ -452,8 +787,16 @@ impl LatexCodeEditor {
         let clamped = clamp_char_range(&self.content, range);
         let start = clamped.start;
         let end = clamped.end;
-        let had_newline_removed = self.content[start..end].contains('\n');
-        let has_newline_inserted = clean.contains('\n');
+        let edit_start_line = self.line_col_for_offset(start).0;
+        let edit_end_line = self.line_col_for_offset(end).0;
+        let old_newlines = self.content[start..end]
+            .bytes()
+            .filter(|&b| b == b'\n')
+            .count();
+        let new_newlines = clean.bytes().filter(|&b| b == b'\n').count();
+        let line_delta = new_newlines as isize - old_newlines as isize;
+        let had_newline_removed = old_newlines > 0;
+        let has_newline_inserted = new_newlines > 0;
         let removed_non_ascii = !self.content[start..end].is_ascii();
 
         self.content.replace_range(start..end, &clean);
@@ -479,6 +822,44 @@ impl LatexCodeEditor {
         }
 
         self.visual_rows_dirty = true;
+        let mut accepted_hunk_ids = Vec::new();
+        if let Some(diff) = self.inline_diff.as_mut() {
+            let mut remaining = Vec::with_capacity(diff.hunks.len());
+            for mut h in diff.hunks.drain(..) {
+                let overlaps = if h.new_start_line == h.new_end_line {
+                    edit_start_line <= h.new_start_line && h.new_start_line <= edit_end_line
+                } else {
+                    h.new_start_line <= edit_end_line && edit_start_line < h.new_end_line
+                };
+                if overlaps {
+                    accepted_hunk_ids.push(h.id);
+                } else {
+                    if h.new_start_line > edit_end_line {
+                        h.new_start_line =
+                            (h.new_start_line as isize + line_delta).max(0) as usize;
+                        h.new_end_line = (h.new_end_line as isize + line_delta).max(0) as usize;
+                    }
+                    remaining.push(h);
+                }
+            }
+            if remaining.is_empty() {
+                self.inline_diff = None;
+                self.display_rows.clear();
+                self.vis_to_display.clear();
+                self.hunk_first_display_row.clear();
+                self.display_rows_dirty = false;
+                self.bottom_padding_px = 190.0;
+            } else {
+                if let Some(active) = diff.active_hunk_id
+                    && !remaining.iter().any(|h| h.id == active)
+                {
+                    diff.active_hunk_id = Some(remaining[0].id);
+                }
+                diff.hunks = remaining;
+                self.display_rows_dirty = true;
+            }
+        }
+
         let new_end = start + clean.len();
         self.selected_range = if select_replacement {
             start..new_end
@@ -489,6 +870,11 @@ impl LatexCodeEditor {
         self.marked_range = None;
         if scroll_to_cursor {
             self.ensure_cursor_visible();
+        } else if self.display_rows_dirty {
+            self.ensure_layout_if_known();
+        }
+        for id in accepted_hunk_ids {
+            cx.emit(CodeEditorEvent::AcceptDiffHunk(id));
         }
         cx.emit(CodeEditorEvent::Changed);
         cx.emit(CodeEditorEvent::CursorMoved);
@@ -769,6 +1155,7 @@ impl LatexCodeEditor {
     fn toggle_word_wrap(&mut self, _: &CeToggleWordWrap, _: &mut Window, cx: &mut Context<Self>) {
         self.word_wrap = !self.word_wrap;
         self.visual_rows_dirty = true;
+        self.display_rows_dirty = self.inline_diff.is_some();
         self.shaped_code_cache.clear();
         self.ensure_cursor_visible();
         self.clamp_scroll();
@@ -819,6 +1206,7 @@ impl LatexCodeEditor {
             self.line_ranges = compute_line_ranges(&self.content);
             self.reset_line_caches();
             self.visual_rows_dirty = true;
+            self.display_rows_dirty = self.inline_diff.is_some();
             self.selected_range = prev_sel;
             self.selection_reversed = false;
             self.ensure_cursor_visible();
@@ -836,6 +1224,7 @@ impl LatexCodeEditor {
             self.line_ranges = compute_line_ranges(&self.content);
             self.reset_line_caches();
             self.visual_rows_dirty = true;
+            self.display_rows_dirty = self.inline_diff.is_some();
             self.selected_range = next_sel;
             self.selection_reversed = false;
             self.ensure_cursor_visible();
@@ -851,6 +1240,56 @@ impl LatexCodeEditor {
         let rel_y = f32::from(pos.y - bounds.top()) + self.scroll_y;
         let text_left = bounds.left() + px(self.gutter_width + 12.0);
         let rel_x = (pos.x - text_left).max(px(0.0));
+
+        if self.inline_diff.is_some() && !self.display_rows.is_empty() {
+            let disp_idx = ((rel_y / self.line_height).floor() as isize)
+                .clamp(0, self.display_rows.len().saturating_sub(1) as isize)
+                as usize;
+            return match &self.display_rows[disp_idx] {
+                DisplayRow::DiffRemoved { hunk_id, .. } => {
+                    let line_idx = self
+                        .inline_diff
+                        .as_ref()
+                        .and_then(|d| d.hunks.iter().find(|h| h.id == *hunk_id))
+                        .map(|h| h.new_start_line)
+                        .unwrap_or(0);
+                    if let Some(lr) = self.line_ranges.get(line_idx) {
+                        lr.start.min(self.content.len())
+                    } else {
+                        self.content.len()
+                    }
+                }
+                DisplayRow::BufferRow { visual_row_idx, .. } => {
+                    let vis_idx = *visual_row_idx;
+                    if self.word_wrap && !self.visual_rows.is_empty() {
+                        let Some(row) = self.visual_rows.get(vis_idx) else {
+                            return 0;
+                        };
+                        if let Some((_, shaped)) = self
+                            .last_shaped_lines
+                            .iter()
+                            .find(|(idx, _)| *idx == disp_idx)
+                        {
+                            let col = shaped.closest_index_for_x(rel_x).min(row.end - row.start);
+                            return row.start + col;
+                        }
+                        return row.start;
+                    }
+                    let Some(lr) = self.line_ranges.get(vis_idx) else {
+                        return 0;
+                    };
+                    if let Some((_, shaped)) = self
+                        .last_shaped_lines
+                        .iter()
+                        .find(|(idx, _)| *idx == disp_idx)
+                    {
+                        let col = shaped.closest_index_for_x(rel_x).min(lr.end - lr.start);
+                        return lr.start + col;
+                    }
+                    lr.start
+                }
+            };
+        }
 
         if self.word_wrap && !self.visual_rows.is_empty() {
             let vis_idx = ((rel_y / self.line_height).floor() as isize)
@@ -1077,7 +1516,9 @@ struct CodeEditorElement {
 }
 
 struct PaintedLine {
-    vis_idx: usize,
+    display_idx: usize,
+    is_buffer_row: bool,
+    diff_marker_shaped: Option<ShapedLine>,
     line_num_shaped: Option<ShapedLine>,
     y: Pixels,
     code_shaped: Option<ShapedLine>,
@@ -1089,11 +1530,15 @@ struct CodePrepaintState {
     quads: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
     scrollbar: Option<PaintQuad>,
+    has_diff: bool,
     new_num_shapes: Vec<((usize, bool), ShapedLine)>,
     new_code_shapes: Vec<((usize, usize), u64, ShapedLine)>,
     new_hint_line: Option<ShapedLine>,
+    new_plus_marker: Option<ShapedLine>,
+    new_minus_marker: Option<ShapedLine>,
     new_char_width: Option<f32>,
     new_visual_rows: Option<(Vec<VisualRow>, usize)>,
+    new_display_layout: Option<DisplayRowLayout>,
 }
 
 impl IntoElement for CodeEditorElement {
@@ -1171,10 +1616,9 @@ impl Element for CodeEditorElement {
         let mut fresh_visual_rows: Option<Vec<VisualRow>> = None;
         let mut new_visual_rows: Option<(Vec<VisualRow>, usize)> = None;
         let mut wrap_cache_valid = true;
+        let wrap_cols = compute_wrap_cols(f32::from(bounds.size.width), gutter_w, char_w);
 
         if ed.word_wrap {
-            let avail_w = (f32::from(bounds.size.width) - gutter_w - 28.0).max(80.0);
-            let wrap_cols = (avail_w / char_w).floor().max(12.0) as usize;
             if ed.cached_wrap_cols != wrap_cols {
                 wrap_cache_valid = false;
             }
@@ -1192,26 +1636,61 @@ impl Element for CodeEditorElement {
         } else {
             &[]
         };
+        let use_wrap = ed.word_wrap && !active_visual_rows.is_empty();
 
-        let total_rows = if ed.word_wrap {
-            active_visual_rows.len().max(1)
+        let active_diff = ed.inline_diff.as_ref().filter(|d| !d.hunks.is_empty());
+        let has_diff = active_diff.is_some();
+        let active_hunk_id = active_diff.and_then(|d| d.active_hunk_id);
+
+        let mut fresh_display_layout: Option<DisplayRowLayout> = None;
+        let mut new_display_layout: Option<DisplayRowLayout> = None;
+        if let Some(diff) = active_diff {
+            if ed.display_rows_dirty
+                || ed.display_rows.is_empty()
+                || new_visual_rows.is_some()
+                || (ed.word_wrap && !wrap_cache_valid)
+            {
+                let layout = compute_display_rows(
+                    ed.line_ranges.len(),
+                    active_visual_rows,
+                    use_wrap,
+                    diff,
+                    wrap_cols,
+                );
+                new_display_layout = Some(layout.clone());
+                fresh_display_layout = Some(layout);
+            }
+        }
+
+        let active_display_rows: Option<&[DisplayRow]> = if has_diff {
+            Some(
+                fresh_display_layout
+                    .as_ref()
+                    .map(|l| l.display_rows.as_slice())
+                    .unwrap_or(ed.display_rows.as_slice()),
+            )
         } else {
-            ed.line_ranges.len().max(1)
+            None
         };
+
+        let row_count = if let Some(drows) = active_display_rows {
+            drows.len()
+        } else if use_wrap {
+            active_visual_rows.len()
+        } else {
+            ed.line_ranges.len()
+        };
+        let total_rows = row_count.max(1);
 
         let viewport_h = f32::from(bounds.size.height).max(1.0);
         let first_row = (ed.scroll_y / lh).floor().max(0.0) as usize;
         let visible_count = ((viewport_h / lh).ceil() as usize) + 2;
-        let last_row = if ed.word_wrap {
-            (first_row + visible_count).min(active_visual_rows.len())
-        } else {
-            (first_row + visible_count).min(ed.line_ranges.len())
-        };
+        let last_row = (first_row + visible_count).min(row_count);
         let first_row = first_row.min(last_row);
 
         let cursor_offset = ed.cursor_offset();
         let (active_line_idx, _) = ed.line_col_for_offset(cursor_offset);
-        let cursor_vis_row = if ed.word_wrap && !active_visual_rows.is_empty() {
+        let cursor_vis_row = if use_wrap {
             find_visual_row_for_offset(
                 active_visual_rows,
                 &ed.line_ranges,
@@ -1230,10 +1709,114 @@ impl Element for CodeEditorElement {
         let mut new_num_shapes = Vec::new();
         let mut new_code_shapes = Vec::new();
         let mut new_hint_line = None;
+        let mut new_plus_marker = None;
+        let mut new_minus_marker = None;
+        let mut cached_plus = ed.cached_plus_marker.clone();
+        let mut cached_minus = ed.cached_minus_marker.clone();
         let mut last_highlighted: Option<(usize, Vec<TextRun>)> = None;
 
-        for vis_idx in first_row..last_row {
-            let row = if ed.word_wrap {
+        for disp_idx in first_row..last_row {
+            let y = bounds.top() + px(disp_idx as f32 * lh - ed.scroll_y);
+
+            let (vis_idx, hunk_id) = if let Some(drows) = active_display_rows {
+                match &drows[disp_idx] {
+                    DisplayRow::DiffRemoved {
+                        old_line_num,
+                        seg_text,
+                        is_first_of_line,
+                        ..
+                    } => {
+                        // Full-row removed tint + left accent bar
+                        quads.push(fill(
+                            Bounds::new(point(bounds.left(), y), size(bounds.size.width, px(lh))),
+                            color_alpha(0xff3d2f22),
+                        ));
+                        quads.push(fill(
+                            Bounds::new(point(bounds.left(), y), size(px(3.0), px(lh))),
+                            color(0xff3d2f),
+                        ));
+
+                        let diff_marker_shaped = if *is_first_of_line {
+                            if let Some(m) = &cached_minus {
+                                Some(m.clone())
+                            } else {
+                                let txt: SharedString = "-".into();
+                                let runs = [TextRun {
+                                    len: txt.len(),
+                                    font: ed.mono_font.clone(),
+                                    color: color(0xff7b72),
+                                    background_color: None,
+                                    underline: None,
+                                    strikethrough: None,
+                                }];
+                                let shaped = window
+                                    .text_system()
+                                    .shape_line(txt, px(12.5), &runs, None);
+                                new_minus_marker = Some(shaped.clone());
+                                cached_minus = Some(shaped.clone());
+                                Some(shaped)
+                            }
+                        } else {
+                            None
+                        };
+
+                        let line_num_shaped = if *is_first_of_line {
+                            let num_text: SharedString = format!("{old_line_num}").into();
+                            let num_runs = [TextRun {
+                                len: num_text.len(),
+                                font: ed.mono_font.clone(),
+                                color: color(N450),
+                                background_color: None,
+                                underline: None,
+                                strikethrough: None,
+                            }];
+                            Some(window.text_system().shape_line(
+                                num_text,
+                                px(12.5),
+                                &num_runs,
+                                None,
+                            ))
+                        } else {
+                            None
+                        };
+
+                        let code_shaped = if !seg_text.is_empty() {
+                            let mut runs = highlight_latex_line(seg_text, &ed.mono_font);
+                            for run in &mut runs {
+                                run.color.a *= 0.68;
+                            }
+                            let shared: SharedString = seg_text.clone().into();
+                            Some(
+                                window
+                                    .text_system()
+                                    .shape_line(shared, font_sz, &runs, None),
+                            )
+                        } else {
+                            None
+                        };
+
+                        painted_lines.push(PaintedLine {
+                            display_idx: disp_idx,
+                            is_buffer_row: false,
+                            diff_marker_shaped,
+                            line_num_shaped,
+                            y,
+                            code_shaped,
+                            hint_shaped: None,
+                        });
+                        continue;
+                    }
+                    DisplayRow::BufferRow {
+                        visual_row_idx,
+                        hunk_id,
+                        ..
+                    } => (*visual_row_idx, *hunk_id),
+                }
+            } else {
+                (disp_idx, None)
+            };
+
+            let row = if use_wrap {
                 active_visual_rows[vis_idx].clone()
             } else {
                 let lr = &ed.line_ranges[vis_idx];
@@ -1250,18 +1833,58 @@ impl Element for CodeEditorElement {
             let lr = &ed.line_ranges[line_idx];
             let full_line_str = &ed.content[lr.start..lr.end];
             let seg_str = &ed.content[row.start..row.end];
-            let y = bounds.top() + px(vis_idx as f32 * lh - ed.scroll_y);
             let is_active_line = line_idx == active_line_idx;
 
-            if is_active_line {
+            let diff_marker_shaped = if let Some(id) = hunk_id {
+                let tint = if active_hunk_id == Some(id) {
+                    0x22c55e2e
+                } else {
+                    0x22c55e1e
+                };
                 quads.push(fill(
-                    Bounds::new(
-                        point(bounds.left() + px(gutter_w + 6.0), y),
-                        size(bounds.size.width - px(gutter_w + 14.0), px(lh)),
-                    ),
-                    color_alpha(0xffffff0a),
+                    Bounds::new(point(bounds.left(), y), size(bounds.size.width, px(lh))),
+                    color_alpha(tint),
                 ));
-            }
+                quads.push(fill(
+                    Bounds::new(point(bounds.left(), y), size(px(3.0), px(lh))),
+                    color(0x22c55e),
+                ));
+
+                if row.is_first_of_line {
+                    if let Some(m) = &cached_plus {
+                        Some(m.clone())
+                    } else {
+                        let txt: SharedString = "+".into();
+                        let runs = [TextRun {
+                            len: txt.len(),
+                            font: ed.mono_font.clone(),
+                            color: color(0x4ade80),
+                            background_color: None,
+                            underline: None,
+                            strikethrough: None,
+                        }];
+                        let shaped = window
+                            .text_system()
+                            .shape_line(txt, px(12.5), &runs, None);
+                        new_plus_marker = Some(shaped.clone());
+                        cached_plus = Some(shaped.clone());
+                        Some(shaped)
+                    }
+                } else {
+                    None
+                }
+            } else {
+                if is_active_line {
+                    quads.push(fill(
+                        Bounds::new(
+                            point(bounds.left() + px(gutter_w + 6.0), y),
+                            size(bounds.size.width - px(gutter_w + 14.0), px(lh)),
+                        ),
+                        color_alpha(0xffffff0a),
+                    ));
+                }
+                None
+            };
 
             let line_num_shaped = if row.is_first_of_line {
                 if let Some(cached) = ed.shaped_num_cache.get(&(line_idx, is_active_line)) {
@@ -1395,7 +2018,9 @@ impl Element for CodeEditorElement {
             }
 
             painted_lines.push(PaintedLine {
-                vis_idx,
+                display_idx: disp_idx,
+                is_buffer_row: true,
+                diff_marker_shaped,
                 y,
                 line_num_shaped,
                 code_shaped,
@@ -1426,11 +2051,15 @@ impl Element for CodeEditorElement {
             quads,
             cursor: cursor_quad,
             scrollbar,
+            has_diff,
             new_num_shapes,
             new_code_shapes,
             new_hint_line,
+            new_plus_marker,
+            new_minus_marker,
             new_char_width,
             new_visual_rows,
+            new_display_layout,
         }
     }
 
@@ -1459,11 +2088,24 @@ impl Element for CodeEditorElement {
             window.paint_quad(q);
         }
 
+        let num_min_x = if prepaint.has_diff {
+            bounds.left() + px(15.0)
+        } else {
+            bounds.left() + px(4.0)
+        };
         let mut cached_shapes = Vec::with_capacity(prepaint.lines.len());
         for pl in prepaint.lines.drain(..) {
+            if let Some(marker) = pl.diff_marker_shaped {
+                let _ = marker.paint(
+                    point(bounds.left() + px(6.0), pl.y + px(2.0)),
+                    lh,
+                    window,
+                    cx,
+                );
+            }
             if let Some(line_num_shaped) = pl.line_num_shaped {
                 let num_w = line_num_shaped.width;
-                let num_x = (bounds.left() + px(gutter_w) - num_w).max(bounds.left() + px(4.0));
+                let num_x = (bounds.left() + px(gutter_w) - num_w).max(num_min_x);
                 let _ = line_num_shaped.paint(point(num_x, pl.y + px(2.0)), lh, window, cx);
             }
 
@@ -1473,7 +2115,9 @@ impl Element for CodeEditorElement {
             }
             if let Some(code) = pl.code_shaped {
                 let _ = code.paint(text_origin, lh, window, cx);
-                cached_shapes.push((pl.vis_idx, code));
+                if pl.is_buffer_row {
+                    cached_shapes.push((pl.display_idx, code));
+                }
             }
         }
 
@@ -1498,6 +2142,12 @@ impl Element for CodeEditorElement {
                 ed.cached_wrap_cols = wrap_cols;
                 ed.visual_rows_dirty = false;
             }
+            if let Some(layout) = prepaint.new_display_layout.take() {
+                ed.display_rows = layout.display_rows;
+                ed.vis_to_display = layout.vis_to_display;
+                ed.hunk_first_display_row = layout.hunk_first_display_row;
+                ed.display_rows_dirty = false;
+            }
             if ed.shaped_num_cache.len() > 1024 {
                 ed.shaped_num_cache.clear();
             }
@@ -1513,7 +2163,264 @@ impl Element for CodeEditorElement {
             if let Some(hint) = prepaint.new_hint_line.take() {
                 ed.cached_hint_line = Some(hint);
             }
+            if let Some(plus) = prepaint.new_plus_marker.take() {
+                ed.cached_plus_marker = Some(plus);
+            }
+            if let Some(minus) = prepaint.new_minus_marker.take() {
+                ed.cached_minus_marker = Some(minus);
+            }
         });
+
+        // Stage 2: Overlay EditorBlurCache top & bottom progressive blur strips here.
+        let (blur_enabled, has_diff, scroll_y, viewport_w, viewport_h) = {
+            let ed = self.editor.read(cx);
+            (
+                ed.progressive_blur_enabled,
+                ed.inline_diff.is_some(),
+                ed.scroll_y,
+                f32::from(bounds.size.width),
+                f32::from(bounds.size.height),
+            )
+        };
+
+        if !blur_enabled {
+            let mut cache = self.editor.update(cx, |ed, _| std::mem::take(&mut ed.blur_cache));
+            cache.clear(window, cx);
+            self.editor.update(cx, |ed, _| ed.blur_cache = cache);
+            return;
+        }
+
+        if viewport_w < 16.0 || viewport_h < 16.0 {
+            return;
+        }
+
+        let bottom_h = if has_diff { 242.0_f32 } else { 206.0_f32 }.min(viewport_h);
+        let bottom_cfg = editor_bottom_blur_config(bottom_h);
+        let top_cfg = editor_top_blur_config(scroll_y).map(|mut cfg| {
+            cfg.height_px = cfg.height_px.min(viewport_h * 0.5);
+            cfg
+        });
+
+        let bottom_top = viewport_h - bottom_cfg.height_px;
+        let max_pad = ((bottom_cfg.max_sigma * 2.5).ceil() + 240.0 + 64.0).max(360.0);
+        let top_limit = top_cfg.as_ref().map(|c| c.height_px + max_pad);
+
+        // Snapshot only rows intersecting either blur band (typically ~10-14 lines total).
+        let (metrics, owned_rows) = {
+            let ed = self.editor.read(cx);
+            let char_w = ed.measured_char_width.unwrap_or(ed.font_size * 0.6);
+            let lh = ed.line_height;
+            let sel = ed.selected_range.start.min(ed.selected_range.end)
+                ..ed.selected_range.start.max(ed.selected_range.end);
+            let (active_line_idx, _) =
+                find_line_col(&ed.line_ranges, ed.content.len(), sel.end);
+            let active_hunk_id = ed.inline_diff.as_ref().and_then(|d| d.active_hunk_id);
+            let total_rows = if ed.inline_diff.is_some() {
+                ed.display_rows.len()
+            } else if ed.word_wrap {
+                ed.visual_rows.len()
+            } else {
+                ed.line_ranges.len()
+            };
+
+            let last_needed = total_rows;
+            let mut rows_out: Vec<OwnedBlurRow> = Vec::with_capacity(24);
+            let mut disp_idx = if top_limit.is_some() {
+                0usize
+            } else {
+                ((bottom_top - max_pad + scroll_y) / lh).floor().max(0.0) as usize
+            };
+            while disp_idx < last_needed {
+                let y_px = disp_idx as f32 * lh - scroll_y;
+                if y_px > viewport_h + max_pad {
+                    break;
+                }
+                let in_top = top_limit.is_some_and(|lim| y_px + lh >= -max_pad && y_px <= lim);
+                let in_bottom = y_px + lh >= bottom_top - max_pad && y_px <= viewport_h + max_pad;
+                if !in_top && !in_bottom {
+                    if let Some(lim) = top_limit
+                        && y_px > lim
+                    {
+                        let jump = ((bottom_top - max_pad + scroll_y) / lh).floor().max(0.0) as usize;
+                        if jump > disp_idx {
+                            disp_idx = jump;
+                            continue;
+                        }
+                    }
+                    disp_idx += 1;
+                    continue;
+                }
+
+                if ed.inline_diff.is_some() {
+                    if let Some(dr) = ed.display_rows.get(disp_idx) {
+                        match dr {
+                            DisplayRow::DiffRemoved {
+                                old_line_num,
+                                seg_text,
+                                is_first_of_line,
+                                ..
+                            } => {
+                                let row_bg = blend_rgb(BG_CODE, 0xff3d2f, 0x22 as f32 / 255.0);
+                                rows_out.push(OwnedBlurRow {
+                                    display_row_idx: disp_idx,
+                                    y_px,
+                                    line_number: if *is_first_of_line {
+                                        Some(*old_line_num)
+                                    } else {
+                                        None
+                                    },
+                                    gutter_marker: if *is_first_of_line { Some('-') } else { None },
+                                    is_active: false,
+                                    row_bg_rgb: Some(row_bg),
+                                    accent_bar_rgb: Some(0xff3d2f),
+                                    text: seg_text.clone(),
+                                    text_dimmed: true,
+                                    selection_bytes: None,
+                                    content_version: (*old_line_num as u64) ^ 0xD1FF_0001,
+                                });
+                            }
+                            DisplayRow::BufferRow {
+                                visual_row_idx,
+                                hunk_id,
+                                ..
+                            } => {
+                                if let Some(row_data) = build_owned_buffer_blur_row(
+                                    ed,
+                                    disp_idx,
+                                    y_px,
+                                    *visual_row_idx,
+                                    *hunk_id,
+                                    active_hunk_id,
+                                    active_line_idx,
+                                    &sel,
+                                ) {
+                                    rows_out.push(row_data);
+                                }
+                            }
+                        }
+                    }
+                } else if let Some(row_data) = build_owned_buffer_blur_row(
+                    ed,
+                    disp_idx,
+                    y_px,
+                    disp_idx,
+                    None,
+                    active_hunk_id,
+                    active_line_idx,
+                    &sel,
+                ) {
+                    rows_out.push(row_data);
+                }
+
+                disp_idx += 1;
+            }
+
+            let doc_revision = {
+                use std::collections::hash_map::DefaultHasher;
+                use std::hash::{Hash, Hasher};
+                let mut h = DefaultHasher::new();
+                ed.next_line_version.hash(&mut h);
+                ed.content.len().hash(&mut h);
+                ed.line_ranges.len().hash(&mut h);
+                ed.display_rows.len().hash(&mut h);
+                sel.start.hash(&mut h);
+                sel.end.hash(&mut h);
+                active_line_idx.hash(&mut h);
+                ed.word_wrap.hash(&mut h);
+                ed.cached_wrap_cols.hash(&mut h);
+                ed.font_size.to_bits().hash(&mut h);
+                ed.line_height.to_bits().hash(&mut h);
+                ed.gutter_width.to_bits().hash(&mut h);
+                BG_CODE.hash(&mut h);
+                if let Some(diff) = ed.inline_diff.as_ref() {
+                    true.hash(&mut h);
+                    diff.hunks.len().hash(&mut h);
+                    diff.active_hunk_id.hash(&mut h);
+                    for hunk in &diff.hunks {
+                        hunk.id.hash(&mut h);
+                        hunk.new_start_line.hash(&mut h);
+                        hunk.new_end_line.hash(&mut h);
+                        hunk.old_start_line_1based.hash(&mut h);
+                    }
+                } else {
+                    false.hash(&mut h);
+                }
+                h.finish()
+            };
+
+            let metrics = EditorBlurMetrics {
+                viewport_width: viewport_w,
+                viewport_height: viewport_h,
+                line_height: lh,
+                font_size: ed.font_size,
+                gutter_width: ed.gutter_width,
+                char_width: char_w,
+                bg_rgb: BG_CODE,
+                scroll_y,
+                word_wrap: ed.word_wrap,
+                wrap_cols: ed.cached_wrap_cols,
+                doc_revision,
+            };
+            (metrics, rows_out)
+        };
+
+        let borrowed_rows: Vec<EditorBlurRow<'_>> = owned_rows
+            .iter()
+            .map(|r| EditorBlurRow {
+                display_row_idx: r.display_row_idx,
+                y_px: r.y_px,
+                line_number: r.line_number,
+                gutter_marker: r.gutter_marker,
+                is_active: r.is_active,
+                row_bg_rgb: r.row_bg_rgb,
+                accent_bar_rgb: r.accent_bar_rgb,
+                text: r.text.as_str(),
+                text_dimmed: r.text_dimmed,
+                selection_bytes: r.selection_bytes.clone(),
+                content_version: r.content_version,
+            })
+            .collect();
+
+        let mut cache = self.editor.update(cx, |ed, _| std::mem::take(&mut ed.blur_cache));
+
+        let bottom_img =
+            cache.render_strip(&bottom_cfg, bottom_top, &metrics, &borrowed_rows, window, cx);
+        let top_img = if let Some(cfg) = &top_cfg {
+            cache.render_strip(cfg, 0.0, &metrics, &borrowed_rows, window, cx)
+        } else {
+            None
+        };
+
+        self.editor.update(cx, |ed, _| {
+            ed.blur_cache = cache;
+        });
+
+        if let Some(img) = bottom_img {
+            let strip_bounds = Bounds::new(
+                point(bounds.left(), bounds.bottom() - px(bottom_cfg.height_px)),
+                size(bounds.size.width, px(bottom_cfg.height_px)),
+            );
+            let _ = window.paint_image(
+                strip_bounds,
+                Corners {
+                    top_left: px(0.0),
+                    top_right: px(0.0),
+                    bottom_right: px(15.0),
+                    bottom_left: px(15.0),
+                },
+                img,
+                0,
+                false,
+            );
+        }
+
+        if let (Some(cfg), Some(img)) = (top_cfg, top_img) {
+            let strip_bounds = Bounds::new(
+                bounds.origin,
+                size(bounds.size.width, px(cfg.height_px)),
+            );
+            let _ = window.paint_image(strip_bounds, Corners::default(), img, 0, false);
+        }
     }
 }
 
@@ -1530,6 +2437,32 @@ impl Render for LatexCodeEditor {
             }
             self.schedule_smooth_scroll_frame(window, cx);
         }
+
+        let viewport_h = self
+            .last_bounds
+            .map(|b| f32::from(b.size.height))
+            .unwrap_or(500.0);
+        let visible_hunk_pills: Vec<(usize, f32, f32)> = if self.inline_diff.is_some() {
+            self.hunk_first_display_row
+                .iter()
+                .filter_map(|&(hunk_id, display_idx)| {
+                    let raw_y = display_idx as f32 * self.line_height - self.scroll_y;
+                    if raw_y > -self.line_height && raw_y < viewport_h {
+                        let top_y = raw_y.max(4.0);
+                        let right_offset = if self.word_wrap && top_y < 36.0 {
+                            74.0
+                        } else {
+                            14.0
+                        };
+                        Some((hunk_id, top_y, right_offset))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
 
         div()
             .relative()
@@ -1600,6 +2533,82 @@ impl Render for LatexCodeEditor {
                         .child("Wrap"),
                 )
             })
+            .children(visible_hunk_pills.into_iter().map(|(hunk_id, top_y, right_offset)| {
+                div()
+                    .id(("diff-hunk-pill", hunk_id))
+                    .absolute()
+                    .top(px(top_y))
+                    .right(px(right_offset))
+                    .flex()
+                    .items_center()
+                    .gap(px(2.0))
+                    .p(px(2.0))
+                    .bg(color(0x16181c))
+                    .border_1()
+                    .border_color(color(0x2b2e37))
+                    .rounded(px(8.0))
+                    .shadow(menu_shadow())
+                    .cursor(CursorStyle::Arrow)
+                    .occlude()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .id(("diff-hunk-accept", hunk_id))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .text_size(px(11.0))
+                            .text_color(color(0x4ade80))
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(color_alpha(0x22c55e28)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(CodeEditorEvent::AcceptDiffHunk(hunk_id));
+                                }),
+                            )
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(icon("check", 11.0, color(0x4ade80)))
+                            .child("Accept"),
+                    )
+                    .child(
+                        div()
+                            .id(("diff-hunk-reject", hunk_id))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(6.0))
+                            .text_size(px(11.0))
+                            .text_color(color(0xf87171))
+                            .cursor(CursorStyle::PointingHand)
+                            .hover(|s| s.bg(color_alpha(0xff3d2f28)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |_, _, _, cx| {
+                                    cx.stop_propagation();
+                                    cx.emit(CodeEditorEvent::RejectDiffHunk(hunk_id));
+                                }),
+                            )
+                            .on_mouse_up(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .child(icon("close", 11.0, color(0xf87171)))
+                            .child("Reject"),
+                    )
+            }))
     }
 }
 
@@ -1607,6 +2616,81 @@ impl Focusable for LatexCodeEditor {
     fn focus_handle(&self, _: &App) -> FocusHandle {
         self.focus_handle.clone()
     }
+}
+
+struct OwnedBlurRow {
+    display_row_idx: usize,
+    y_px: f32,
+    line_number: Option<usize>,
+    gutter_marker: Option<char>,
+    is_active: bool,
+    row_bg_rgb: Option<u32>,
+    accent_bar_rgb: Option<u32>,
+    text: String,
+    text_dimmed: bool,
+    selection_bytes: Option<Range<usize>>,
+    content_version: u64,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_owned_buffer_blur_row(
+    ed: &LatexCodeEditor,
+    disp_idx: usize,
+    y_px: f32,
+    vis_idx: usize,
+    hunk_id: Option<usize>,
+    active_hunk_id: Option<usize>,
+    active_line_idx: usize,
+    sel: &Range<usize>,
+) -> Option<OwnedBlurRow> {
+    let (line_idx, start, end, is_first_of_line) = if ed.word_wrap {
+        let vr = ed.visual_rows.get(vis_idx)?;
+        (vr.line_idx, vr.start, vr.end, vr.is_first_of_line)
+    } else {
+        let lr = ed.line_ranges.get(vis_idx)?;
+        (vis_idx, lr.start, lr.end, true)
+    };
+    let text = ed.content.get(start..end)?.to_string();
+    let is_active = line_idx == active_line_idx;
+    let (row_bg_rgb, accent_bar_rgb, gutter_marker) = if let Some(id) = hunk_id {
+        let alpha = if active_hunk_id == Some(id) {
+            0x2e as f32 / 255.0
+        } else {
+            0x1e as f32 / 255.0
+        };
+        (
+            Some(blend_rgb(BG_CODE, 0x22c55e, alpha)),
+            Some(0x22c55e),
+            if is_first_of_line { Some('+') } else { None },
+        )
+    } else {
+        (None, None, None)
+    };
+    let selection_bytes = if !sel.is_empty() && sel.end > start && sel.start < end {
+        let s0 = sel.start.saturating_sub(start).min(end - start);
+        let s1 = (sel.end - start).min(end - start);
+        if s1 > s0 { Some(s0..s1) } else { None }
+    } else {
+        None
+    };
+    let content_version = ed.line_versions.get(line_idx).copied().unwrap_or(0);
+    Some(OwnedBlurRow {
+        display_row_idx: disp_idx,
+        y_px,
+        line_number: if is_first_of_line {
+            Some(line_idx + 1)
+        } else {
+            None
+        },
+        gutter_marker,
+        is_active,
+        row_bg_rgb,
+        accent_bar_rgb,
+        text,
+        text_dimmed: false,
+        selection_bytes,
+        content_version,
+    })
 }
 
 fn find_line_col(line_ranges: &[LineRange], content_len: usize, offset: usize) -> (usize, usize) {
@@ -1696,6 +2780,14 @@ fn compute_line_ranges(text: &str) -> Vec<LineRange> {
         end: text.len(),
     });
     ranges
+}
+
+fn clamp_char_boundary(content: &str, offset: usize) -> usize {
+    let mut pos = offset.min(content.len());
+    while pos > 0 && !content.is_char_boundary(pos) {
+        pos -= 1;
+    }
+    pos
 }
 
 fn clamp_char_range(content: &str, range: Range<usize>) -> Range<usize> {
@@ -1837,6 +2929,133 @@ fn compute_visual_rows(content: &str, line_ranges: &[LineRange], max_cols: usize
         }
     }
     rows
+}
+
+fn compute_wrap_cols(viewport_width: f32, gutter_width: f32, char_w: f32) -> usize {
+    let avail_w = (viewport_width - gutter_width - 28.0).max(80.0);
+    (avail_w / char_w).floor().max(12.0) as usize
+}
+
+fn compute_display_rows(
+    line_count: usize,
+    visual_rows: &[VisualRow],
+    use_wrap: bool,
+    inline_diff: &EditorInlineDiff,
+    wrap_cols: usize,
+) -> DisplayRowLayout {
+    let mut sorted_hunks: Vec<&DiffHunk> = inline_diff.hunks.iter().collect();
+    sorted_hunks.sort_by_key(|h| (h.new_start_line, h.id));
+
+    let vis_count = if use_wrap {
+        visual_rows.len()
+    } else {
+        line_count
+    };
+    let mut display_rows = Vec::with_capacity(vis_count + sorted_hunks.len() * 2);
+    let mut vis_to_display = Vec::with_capacity(vis_count);
+    let mut hunk_first_display_row: Vec<(usize, usize)> = Vec::with_capacity(sorted_hunks.len());
+
+    let mut vis_cursor = 0usize;
+    let mut rem_hunk_cursor = 0usize;
+    let mut recorded_hunk_ids: Vec<usize> = Vec::with_capacity(sorted_hunks.len());
+
+    for line_idx in 0..=line_count {
+        // Emit ghost removed rows for any hunk starting at `line_idx` (including trailing deletions at `line_count`).
+        while rem_hunk_cursor < sorted_hunks.len()
+            && sorted_hunks[rem_hunk_cursor].new_start_line < line_idx
+        {
+            rem_hunk_cursor += 1;
+        }
+        let mut h_idx = rem_hunk_cursor;
+        while h_idx < sorted_hunks.len() && sorted_hunks[h_idx].new_start_line == line_idx {
+            let h = sorted_hunks[h_idx];
+            if !h.removed_lines.is_empty() {
+                let mut first_for_hunk = !recorded_hunk_ids.contains(&h.id);
+                for (rem_offset, rem_line) in h.removed_lines.iter().enumerate() {
+                    let old_line_num = h.old_start_line_1based + rem_offset;
+                    let segs = if use_wrap {
+                        wrap_line_segments(rem_line, wrap_cols)
+                    } else {
+                        vec![0..rem_line.len()]
+                    };
+                    for (seg_idx, seg) in segs.into_iter().enumerate() {
+                        let disp_idx = display_rows.len();
+                        if first_for_hunk {
+                            hunk_first_display_row.push((h.id, disp_idx));
+                            recorded_hunk_ids.push(h.id);
+                        }
+                        display_rows.push(DisplayRow::DiffRemoved {
+                            hunk_id: h.id,
+                            old_line_num,
+                            seg_text: rem_line[seg].to_string(),
+                            is_first_of_line: seg_idx == 0,
+                            is_first_row_of_hunk: first_for_hunk,
+                        });
+                        first_for_hunk = false;
+                    }
+                }
+            }
+            h_idx += 1;
+        }
+
+        if line_idx == line_count {
+            break;
+        }
+
+        let line_hunk_id = sorted_hunks
+            .iter()
+            .find(|h| h.new_start_line <= line_idx && line_idx < h.new_end_line)
+            .map(|h| h.id);
+
+        if use_wrap {
+            while vis_cursor < visual_rows.len() && visual_rows[vis_cursor].line_idx == line_idx {
+                let disp_idx = display_rows.len();
+                let is_first_row_of_hunk = if let Some(id) = line_hunk_id {
+                    if !recorded_hunk_ids.contains(&id) {
+                        hunk_first_display_row.push((id, disp_idx));
+                        recorded_hunk_ids.push(id);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                vis_to_display.push(disp_idx);
+                display_rows.push(DisplayRow::BufferRow {
+                    visual_row_idx: vis_cursor,
+                    hunk_id: line_hunk_id,
+                    is_first_row_of_hunk,
+                });
+                vis_cursor += 1;
+            }
+        } else {
+            let disp_idx = display_rows.len();
+            let is_first_row_of_hunk = if let Some(id) = line_hunk_id {
+                if !recorded_hunk_ids.contains(&id) {
+                    hunk_first_display_row.push((id, disp_idx));
+                    recorded_hunk_ids.push(id);
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            vis_to_display.push(disp_idx);
+            display_rows.push(DisplayRow::BufferRow {
+                visual_row_idx: line_idx,
+                hunk_id: line_hunk_id,
+                is_first_row_of_hunk,
+            });
+        }
+    }
+
+    DisplayRowLayout {
+        display_rows,
+        vis_to_display,
+        hunk_first_display_row,
+    }
 }
 
 fn find_visual_row_for_offset(
@@ -2051,5 +3270,60 @@ mod tests {
         assert!(gpui::Keystroke::parse("alt-z").is_ok());
         assert!(gpui::Keystroke::parse("ctrl-backspace").is_ok());
         assert!(gpui::Keystroke::parse("alt-backspace").is_ok());
+    }
+
+    #[test]
+    fn compute_display_rows_maps_removed_added_trailing_and_wrap() {
+        let orig = "keep0\nremoved line one that wraps\nkeep2\ntrailing_deleted";
+        let prop = "keep0\nadded1\nkeep2";
+        let hunks = crate::latex::diff::compute_diff_hunks(orig, prop);
+        assert_eq!(hunks.len(), 2);
+
+        let diff = EditorInlineDiff {
+            hunks,
+            active_hunk_id: Some(0),
+        };
+        let ranges = compute_line_ranges(prop);
+
+        // Unwrapped layout:
+        // disp 0: keep0 (vis 0)
+        // disp 1: DiffRemoved "removed line one that wraps" (hunk 0, first of hunk 0)
+        // disp 2: added1 (vis 1, hunk 0)
+        // disp 3: keep2 (vis 2)
+        // disp 4: DiffRemoved "trailing_deleted" (hunk 1, first of hunk 1)
+        let unwrapped = compute_display_rows(ranges.len(), &[], false, &diff, 80);
+        assert_eq!(unwrapped.display_rows.len(), 5);
+        assert_eq!(unwrapped.vis_to_display, vec![0, 2, 3]);
+        assert_eq!(unwrapped.hunk_first_display_row, vec![(0, 1), (1, 4)]);
+        assert!(matches!(
+            &unwrapped.display_rows[1],
+            DisplayRow::DiffRemoved {
+                hunk_id: 0,
+                old_line_num: 2,
+                is_first_of_line: true,
+                is_first_row_of_hunk: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            &unwrapped.display_rows[2],
+            DisplayRow::BufferRow {
+                visual_row_idx: 1,
+                hunk_id: Some(0),
+                is_first_row_of_hunk: false,
+            }
+        ));
+
+        // Wrapped layout (max_cols = 12) splits the long removed line into multiple DiffRemoved rows.
+        let vis_rows = compute_visual_rows(prop, &ranges, 12);
+        let wrapped = compute_display_rows(ranges.len(), &vis_rows, true, &diff, 12);
+        let removed_h0_count = wrapped
+            .display_rows
+            .iter()
+            .filter(|r| matches!(r, DisplayRow::DiffRemoved { hunk_id: 0, .. }))
+            .count();
+        assert!(removed_h0_count >= 2);
+        assert_eq!(wrapped.vis_to_display.len(), vis_rows.len());
+        assert_eq!(wrapped.hunk_first_display_row[0], (0, 1));
     }
 }

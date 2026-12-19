@@ -9,7 +9,7 @@ Defines the two top-level application screens rendered by `PrismApp`: the projec
   - Renders header, search/sort/view-mode controls (list vs grid), project cards/rows, project actions (open, rename, duplicate, export, delete), and settings trigger.
   - Overlay modals/menus are rendered via `render_dashboard_overlays` above the base screen.
 - **`workspace.rs`**: Active project workspace (`render_workspace`, `render_workspace_overlays`, `zoom_step`):
-  - Coordinates the collapsible file/outline/AI sidebar, multi-tab code editor + pending AI diff review + floating `ai_dock`, draggable vertical splitters (`SplitterKind`), right-side PDF preview (`pdf_preview`) or `tools_panel`, and fullscreen preview mode (`F11`).
+  - Coordinates the collapsible file/outline/AI sidebar, multi-tab code editor (with live inline AI diff review and editor progressive blur) + ChatGPT-inspired floating `ai_dock` (shared actions with Chat Tab) + unified AI Review Bar (`render_floating_diff_review_bar`) + instant Stop cancellation, draggable vertical splitters (`SplitterKind`), right-side PDF preview (`pdf_preview`) or `tools_panel` (including `AI Debug`), and fullscreen preview mode (`F11`).
   - Overlay popups (menus, export/new-file/rename modals, settings) are rendered via `render_workspace_overlays`.
 
 ## Conventions

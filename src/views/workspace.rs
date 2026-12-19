@@ -11,28 +11,30 @@ use crate::app::{
     SplitterKind, WorkspaceState, clamp_right_pane_width,
 };
 use crate::ui::assets::icon;
-use crate::components::ai_dock::{AiDockActions, ChatTabActions, render_chat_tab_view, render_floating_ai_dock};
+use crate::components::ai_dock::{
+    AiDockActions, ChatTabActions, render_chat_tab_view, render_floating_ai_dock,
+};
 use crate::components::pdf_preview::{
     PdfPreviewActions, PdfPreviewViewState, PreviewInlineEditView, render_pdf_preview,
 };
 use crate::components::settings_panel::SettingsTab;
-use crate::components::tools_panel::{ToolsPanelActions, render_tools_panel};
-use crate::latex::diff::DiffLineKind;
+use crate::components::tools_panel::{AiDebugViewState, ToolsPanelActions, render_tools_panel};
 use crate::models::{
     OpenTab, PageSize, PreviewLayout, SidebarTab, TexEngine, ZoomLevel, is_image_file,
 };
-use crate::ui::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
+use crate::ui::smooth_scroll::smooth_scroll_y;
 use crate::ui::theme::{
     ACCENT_SUCCESS, ACCENT_WARNING, BG_ACTIVE, BG_APP, BG_CODE, BG_HOVER, BG_PANEL, BORDER_CODE,
-    BORDER_DIVIDER, BORDER_INPUT, FONT_MONO, N50, N150, N700, N800, N900, TEXT_PRIMARY,
-    TEXT_SECONDARY, TEXT_TERTIARY, TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT, active_tab_shadow, color,
-    color_alpha, menu_shadow, radius_pill,
+    BORDER_DIVIDER, BORDER_INPUT, N50, N150, N700, N800, N900, TEXT_PRIMARY, TEXT_SECONDARY,
+    TEXT_TERTIARY, TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT, active_tab_shadow, color, color_alpha,
+    menu_shadow, radius_pill,
 };
 use crate::views::dashboard::menu_row;
 
 pub fn render_workspace(
     app: &PrismApp,
     ws: &WorkspaceState,
+    window: &gpui::Window,
     window_width: f32,
     cx: &mut Context<PrismApp>,
 ) -> Div {
@@ -52,12 +54,117 @@ pub fn render_workspace(
         ws.sidebar_width,
     );
 
+    let active_tex_file = match &active_tab_item {
+        Some(OpenTab::File(f)) if !is_image_file(f) => f.clone(),
+        _ => ws.project.summary.active_main_file.clone(),
+    };
+    let composer_state = app.build_ai_composer_state(ws, &active_tex_file, cx);
+    let make_dock_actions = |submit_cb: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>| -> AiDockActions {
+        let e_stop = app_entity.clone();
+        let e_pop = app_entity.clone();
+        let e_close = app_entity.clone();
+        let e_fast = app_entity.clone();
+        let e_file = app_entity.clone();
+        let e_diag = app_entity.clone();
+        let e_qp = app_entity.clone();
+        let e_sel = app_entity.clone();
+        let e_ref = app_entity.clone();
+        let e_set = app_entity.clone();
+        let e_dbg = app_entity.clone();
+        AiDockActions {
+            on_submit_prompt: submit_cb,
+            on_stop: Rc::new(move |_, cx| {
+                e_stop.update(cx, |this, cx| this.cancel_ai_edit(cx));
+            }),
+            on_toggle_popover: Rc::new(move |pop, _, cx| {
+                e_pop.update(cx, |this, cx| {
+                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                        w.ai_dock_popover = if w.ai_dock_popover == Some(pop) {
+                            None
+                        } else {
+                            Some(pop)
+                        };
+                    }
+                    cx.notify();
+                });
+            }),
+            on_close_popover: Rc::new(move |_, cx| {
+                e_close.update(cx, |this, cx| {
+                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                        w.ai_dock_popover = None;
+                    }
+                    cx.notify();
+                });
+            }),
+            on_toggle_fast_mode: Rc::new(move |_, cx| {
+                e_fast.update(cx, |this, cx| {
+                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                        w.ai_fast_mode = !w.ai_fast_mode;
+                        let label = if w.ai_fast_mode {
+                            "Fast mode (low latency)"
+                        } else {
+                            "Reason mode (deeper thinking)"
+                        };
+                        this.show_toast(label, cx);
+                    }
+                    cx.notify();
+                });
+            }),
+            on_toggle_attach_file: Rc::new(move |_, cx| {
+                e_file.update(cx, |this, cx| {
+                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                        w.ai_attach_file = !w.ai_attach_file;
+                    }
+                    cx.notify();
+                });
+            }),
+            on_toggle_attach_diagnostics: Rc::new(move |_, cx| {
+                e_diag.update(cx, |this, cx| {
+                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                        w.ai_attach_diagnostics = !w.ai_attach_diagnostics;
+                    }
+                    cx.notify();
+                });
+            }),
+            on_quick_prompt: Rc::new(move |prompt, _, cx| {
+                e_qp.update(cx, |this, cx| {
+                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                        w.ai_dock_popover = None;
+                    }
+                    this.submit_inline_latex_edit(&prompt, None, cx);
+                });
+            }),
+            on_select_model: Rc::new(move |model_id, _, cx| {
+                e_sel.update(cx, |this, cx| this.quick_select_ai_model(model_id, cx));
+            }),
+            on_refresh_models: Rc::new(move |_, cx| {
+                e_ref.update(cx, |this, cx| this.refresh_composer_models(cx));
+            }),
+            on_open_ai_settings: Rc::new(move |w, cx| {
+                e_set.update(cx, |this, cx| {
+                    this.open_settings(SettingsTab::Models, w, cx);
+                });
+            }),
+            on_open_ai_debug: Rc::new(move |_, cx| {
+                e_dbg.update(cx, |this, cx| this.open_ai_debug_tab(cx));
+            }),
+        }
+    };
+
     div()
         .size_full()
         .bg(color(BG_APP))
         .p(px(8.0))
         .flex()
         .flex_row()
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                && w.ai_dock_popover.is_some()
+            {
+                w.ai_dock_popover = None;
+                cx.notify();
+            }
+        }))
         // 1. Left Sidebar
         .when(ws.sidebar_open && !ws.preview_fullscreen, |d| {
             d.child(render_left_sidebar(app, ws, cx)).child(
@@ -112,21 +219,18 @@ pub fn render_workspace(
                                     .find(|c| c.id == chat_id)
                                     .map(|c| c.messages.clone())
                                     .unwrap_or_default();
-                                let is_loading =
-                                    ws.ai_pending_chat_id.as_deref() == Some(chat_id.as_str());
-                                let model_badge = app.settings.active_model_label();
                                 let cid1 = chat_id.clone();
                                 let cid2 = chat_id.clone();
                                 let e1 = app_entity.clone();
                                 let e2 = app_entity.clone();
-                                let e3 = app_entity.clone();
-                                let e4 = app_entity.clone();
+                                let e_copy = app_entity.clone();
+                                let chat_composer = composer_state.clone();
+                                let streaming_preview = ws.ai_streaming_chat_preview.clone();
                                 render_chat_tab_view(
                                     &msgs,
                                     &ws.chat_tab_input,
-                                    &model_badge,
-                                    app.ai_configured,
-                                    is_loading,
+                                    &chat_composer,
+                                    &streaming_preview,
                                     app.smooth_scrolls.get("chat-messages-scroll"),
                                     ChatTabActions {
                                         on_review_paper: Rc::new(move |_, cx| {
@@ -139,26 +243,20 @@ pub fn render_workspace(
                                                 );
                                             });
                                         }),
-                                        on_submit: Rc::new(move |_, cx| {
+                                        on_copy_message: Rc::new(move |txt, _, cx| {
+                                            e_copy.update(cx, |this, cx| {
+                                                cx.write_to_clipboard(gpui::ClipboardItem::new_string(txt));
+                                                this.show_toast("Copied reply", cx);
+                                            });
+                                        }),
+                                        dock: make_dock_actions(Rc::new(move |_, cx| {
                                             let cid = cid2.clone();
                                             e2.update(cx, |this, cx| {
                                                 this.submit_active_chat_tab(&cid, cx);
                                             });
-                                        }),
-                                        on_attach: Rc::new(move |_, cx| {
-                                            e3.update(cx, |this, cx| {
-                                                this.show_toast(
-                                                    "Open any project .tex file in a tab to include it as AI context",
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                        on_open_ai_settings: Rc::new(move |w, cx| {
-                                            e4.update(cx, |this, cx| {
-                                                this.open_settings(SettingsTab::Models, w, cx);
-                                            });
-                                        }),
+                                        })),
                                     },
+                                    window,
                                     cx,
                                 )
                             } else if let Some(img_name) = active_image_file {
@@ -190,20 +288,23 @@ pub fn render_workspace(
                                             .text_color(color(TEXT_TERTIARY))
                                             .child(img_name),
                                     )
-                            } else if let Some(diff) = ws.pending_ai_diff.as_ref().filter(|d| {
-                                matches!(&active_tab_item, Some(OpenTab::File(f)) if f == &d.file_name)
-                            }) {
-                                render_inline_diff_view(
-                                    diff,
-                                    app.smooth_scrolls.get("ai-diff-scroll"),
-                                    cx,
-                                )
                             } else {
                                 div().size_full().child(ws.editor.clone())
                             })
                             // Floating Bottom AI Dock (shown on code/file tabs, not chat tabs)
                             .when(!is_chat_tab, |d| {
-                                let model_badge = app.settings.active_model_label();
+                                let active_is_diff_file = ws
+                                    .pending_ai_diff
+                                    .as_ref()
+                                    .is_some_and(|diff| {
+                                        matches!(&active_tab_item, Some(OpenTab::File(f)) if f == &diff.file_name)
+                                    });
+                                let active_hunk_id = if active_is_diff_file {
+                                    ws.editor.read(cx).active_hunk_id()
+                                } else {
+                                    None
+                                };
+                                let dock_submit_e = app_entity.clone();
                                 let dock_wrap = div()
                                     .absolute()
                                     .left(px(16.0))
@@ -213,33 +314,12 @@ pub fn render_workspace(
                                     .items_center()
                                     .gap(px(8.0))
                                     .when_some(ws.pending_ai_diff.as_ref(), |col, diff| {
-                                        col.child(render_floating_diff_action_bar(diff, cx))
-                                    })
-                                    .when(ws.pending_ai_diff.is_none() && ws.ai_dock_busy, |col| {
-                                        col.child(
-                                            div()
-                                                .px(px(12.0))
-                                                .py(px(6.0))
-                                                .rounded(radius_pill())
-                                                .bg(color(BG_APP))
-                                                .border_1()
-                                                .border_color(color(BORDER_DIVIDER))
-                                                .occlude()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                })
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(8.0))
-                                                .child(icon("sparkles", 13.0, color(TEXT_SECONDARY)))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(12.0))
-                                                        .text_color(color(TEXT_SECONDARY))
-                                                        .child("Generating LaTeX changes..."),
-                                                ),
-                                        )
+                                        col.child(render_floating_diff_review_bar(
+                                            diff,
+                                            active_is_diff_file,
+                                            active_hunk_id,
+                                            cx,
+                                        ))
                                     })
                                     .when(ws.pending_ai_diff.is_none() && !ws.ai_dock_busy, |col| {
                                         col.when_some(ws.ai_dock_status.as_ref(), |c, msg| {
@@ -248,38 +328,13 @@ pub fn render_workspace(
                                     })
                                     .child(render_floating_ai_dock(
                                         &ws.dock_input,
-                                        &model_badge,
-                                        app.ai_configured,
-                                        ws.ai_dock_busy,
-                                        AiDockActions {
-                                            on_submit_prompt: {
-                                                let e = app_entity.clone();
-                                                Rc::new(move |w, cx| {
-                                                    e.update(cx, |this, cx| {
-                                                        this.submit_dock_prompt(w, cx);
-                                                    });
-                                                })
-                                            },
-                                            on_attach: {
-                                                let e = app_entity.clone();
-                                                Rc::new(move |_, cx| {
-                                                    e.update(cx, |this, cx| {
-                                                        this.show_toast(
-                                                            "Active .tex file & diagnostics are included automatically when enabled in Settings",
-                                                            cx,
-                                                        );
-                                                    });
-                                                })
-                                            },
-                                            on_open_ai_settings: {
-                                                let e = app_entity.clone();
-                                                Rc::new(move |w, cx| {
-                                                    e.update(cx, |this, cx| {
-                                                        this.open_settings(SettingsTab::Models, w, cx);
-                                                    });
-                                                })
-                                            },
-                                        },
+                                        &composer_state,
+                                        make_dock_actions(Rc::new(move |w, cx| {
+                                            dock_submit_e.update(cx, |this, cx| {
+                                                this.submit_dock_prompt(w, cx);
+                                            });
+                                        })),
+                                        window,
                                         cx,
                                     ));
                                 d.child(anim::slide_from_bottom_abs(
@@ -355,9 +410,72 @@ pub fn render_workspace(
                         .cloned()
                         .collect();
 
+                    let ats_report = if ws.tools_tab == crate::models::ToolsTab::AtsScore {
+                        let ats_source = match &active_tab_item {
+                            Some(OpenTab::File(f)) if !is_image_file(f) => ws
+                                .file_buffers
+                                .get(f)
+                                .cloned()
+                                .unwrap_or_default(),
+                            _ => ws
+                                .file_buffers
+                                .get(&ws.project.summary.active_main_file)
+                                .cloned()
+                                .unwrap_or_default(),
+                        };
+                        let ats_jd = ws.ats_jd_input.read(cx).text().to_string();
+                        crate::latex::ats::compute_ats_report(
+                            &ats_source,
+                            &ats_jd,
+                            ws.cached_pages.len().max(1),
+                        )
+                    } else {
+                        crate::latex::ats::AtsReport {
+                            overall_score: 0,
+                            grade_label: "",
+                            has_job_description: false,
+                            word_count: 0,
+                            estimated_pages: 1,
+                            bullet_count: 0,
+                            quantified_bullets: 0,
+                            action_verb_bullets: 0,
+                            categories: Vec::new(),
+                            matched_keywords: Vec::new(),
+                            missing_keywords: Vec::new(),
+                            top_suggestions: Vec::new(),
+                        }
+                    };
+
+                    let ai_trace_snaps: Vec<crate::services::ai::AiDebugTrace> =
+                        if ws.tools_tab == crate::models::ToolsTab::AiDebug {
+                            ws.ai_debug_traces
+                                .iter()
+                                .filter_map(|t| t.lock().ok().map(|g| g.clone()))
+                                .collect()
+                        } else {
+                            Vec::new()
+                        };
+                    let active_model_id = app.settings.resolved_ai_model();
+                    let ai_debug_state = AiDebugViewState {
+                        active_provider_label: app.settings.ai_provider.label(),
+                        active_model: &active_model_id,
+                        traces: &ai_trace_snaps,
+                        selected_id: ws.ai_debug_selected_id,
+                        show_raw: ws.ai_debug_show_raw,
+                        benchmarks: &ws.ai_debug_benchmarks,
+                        benchmark_busy: ws.ai_debug_benchmark_busy,
+                        test_busy: ws.ai_debug_test_busy,
+                        live_elapsed_ms: ws
+                            .ai_request_started_at
+                            .map(|st| st.elapsed().as_millis() as u64)
+                            .unwrap_or(0),
+                    };
+
                     render_tools_panel(
                         ws.tools_tab,
                         &ws.stats,
+                        &ats_report,
+                        &ws.ats_jd_input,
                         &ws.project.meta.versions,
                         &filtered_comments,
                         ws.comment_filter,
@@ -365,6 +483,7 @@ pub fn render_workspace(
                         &ws.comment_draft_input,
                         true,
                         &ws.compile_result.diagnostics,
+                        &ai_debug_state,
                         app.smooth_scrolls.get("tools-body"),
                         ToolsPanelActions {
                             on_select_tab: {
@@ -447,6 +566,72 @@ pub fn render_workspace(
                                     e.update(cx, |this, cx| {
                                         this.trigger_ai_fix_one(&diag, window, cx);
                                     });
+                                })
+                            },
+                            on_improve_ats_ai: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| {
+                                        this.improve_resume_ats_with_ai(cx);
+                                    });
+                                })
+                            },
+                            on_ai_debug_test_stream: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| this.run_ai_debug_test_stream(cx));
+                                })
+                            },
+                            on_ai_debug_benchmark: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| this.run_ai_debug_benchmark_models(cx));
+                                })
+                            },
+                            on_ai_debug_copy_report: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| this.copy_ai_debug_report(cx));
+                                })
+                            },
+                            on_ai_debug_clear: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| this.clear_ai_debug_traces(cx));
+                                })
+                            },
+                            on_ai_debug_select_trace: {
+                                let e = app_entity.clone();
+                                Rc::new(move |tid, _, cx| {
+                                    e.update(cx, |this, cx| {
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                                            w.ai_debug_selected_id = Some(tid);
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            },
+                            on_ai_debug_toggle_raw: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| {
+                                        if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                                            w.ai_debug_show_raw = !w.ai_debug_show_raw;
+                                        }
+                                        cx.notify();
+                                    });
+                                })
+                            },
+                            on_ai_debug_use_model: {
+                                let e = app_entity.clone();
+                                Rc::new(move |mid, _, cx| {
+                                    e.update(cx, |this, cx| this.quick_select_ai_model(mid, cx));
+                                })
+                            },
+                            on_ai_debug_stop: {
+                                let e = app_entity.clone();
+                                Rc::new(move |_, cx| {
+                                    e.update(cx, |this, cx| this.cancel_ai_edit(cx));
                                 })
                             },
                         },
@@ -1911,263 +2096,97 @@ pub fn zoom_step(current: ZoomLevel, zoom_in: bool) -> ZoomLevel {
     }
 }
 
-fn render_inline_diff_view(
+fn render_floating_diff_review_bar(
     diff: &PendingAiDiff,
-    scroller: SmoothScrollHandle,
+    active_is_diff_file: bool,
+    active_hunk_id: Option<usize>,
     cx: &mut Context<PrismApp>,
 ) -> Div {
-    let added = diff.added_lines;
-    let removed = diff.removed_lines;
-    let summary = diff.summary.clone();
     let file_name = diff.file_name.clone();
-    let mono_font = FONT_MONO;
+    let hunk_count = diff.hunks.len();
 
-    div()
-        .size_full()
-        .bg(color(BG_CODE))
-        .flex()
-        .flex_col()
-        .overflow_hidden()
-        // Diff header bar
-        .child(
-            div()
-                .w_full()
-                .px(px(16.0))
-                .py(px(10.0))
-                .bg(color(BG_PANEL))
-                .border_b_1()
-                .border_color(color(BORDER_DIVIDER))
-                .flex()
-                .flex_row()
-                .items_center()
-                .justify_between()
-                .gap(px(12.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(8.0))
-                                .child(icon("sparkles", 13.0, color(TEXT_SECONDARY)))
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(color(TEXT_PRIMARY))
-                                        .child(format!("Proposed changes to {file_name}")),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded(radius_pill())
-                                        .bg(color_alpha(0x2ea0432e))
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color(0x56d364))
-                                        .child(format!("+{added}")),
-                                )
-                                .child(
-                                    div()
-                                        .px(px(7.0))
-                                        .py(px(2.0))
-                                        .rounded(radius_pill())
-                                        .bg(color_alpha(0xf851492e))
-                                        .text_size(px(11.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color(0xff7b72))
-                                        .child(format!("-{removed}")),
-                                ),
-                        )
-                        .when(!summary.trim().is_empty(), |d| {
-                            d.child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(color(TEXT_SECONDARY))
-                                    .child(summary),
-                            )
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .flex_row()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .id("diff-header-reject-btn")
-                                .h(px(28.0))
-                                .px(px(12.0))
-                                .rounded(px(8.0))
-                                .bg(color(N800))
-                                .border_1()
-                                .border_color(color(BORDER_DIVIDER))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(color(N700)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.reject_pending_ai_diff(cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color(TEXT_PRIMARY))
-                                        .child("No, Discard"),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .id("diff-header-accept-btn")
-                                .h(px(28.0))
-                                .px(px(12.0))
-                                .rounded(px(8.0))
-                                .bg(color(0x238636))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(color(0x2ea043)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.accept_pending_ai_diff(cx);
-                                    }),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(12.0))
-                                        .font_weight(FontWeight::SEMIBOLD)
-                                        .text_color(color(0xffffff))
-                                        .child("Yes, Apply"),
-                                ),
-                        ),
-                ),
-        )
-        // Smooth-scrollable line diff body
-        .child(
-            smooth_scroll_y(
-                "ai-diff-scroll",
-                scroller,
+    if !active_is_diff_file {
+        let jump_file = file_name.clone();
+        return div()
+            .w_full()
+            .max_w(px(620.0))
+            .px(px(14.0))
+            .py(px(9.0))
+            .rounded(px(14.0))
+            .bg(color(BG_APP))
+            .border_1()
+            .border_color(color(BORDER_DIVIDER))
+            .shadow(menu_shadow())
+            .occlude()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .flex()
+            .flex_row()
+            .items_center()
+            .justify_between()
+            .gap(px(12.0))
+            .child(
                 div()
-                    .pt(px(8.0))
-                    .pb(px(184.0))
+                    .flex_1()
+                    .min_w_0()
                     .flex()
-                    .flex_col()
-                    .children(diff.diff_lines.iter().enumerate().map(|(idx, line)| {
-                        let (row_bg, gutter_accent, marker, marker_color, text_col) =
-                            match line.kind {
-                                DiffLineKind::Removed => (
-                                    color_alpha(0xff3d2f24),
-                                    color(0xff5c52),
-                                    "-",
-                                    color(0xff7b72),
-                                    color(0xffc9c4),
-                                ),
-                                DiffLineKind::Added => (
-                                    color_alpha(0x009f2028),
-                                    color(0x3fb950),
-                                    "+",
-                                    color(0x56d364),
-                                    color(0xb3f0be),
-                                ),
-                                DiffLineKind::Context => (
-                                    color(BG_CODE),
-                                    color(BG_CODE),
-                                    " ",
-                                    color(TEXT_TERTIARY),
-                                    color(TEXT_SECONDARY),
-                                ),
-                            };
-                        let old_num = line
-                            .old_line
-                            .map(|n| format!("{n:>4}"))
-                            .unwrap_or_else(|| "    ".to_string());
-                        let new_num = line
-                            .new_line
-                            .map(|n| format!("{n:>4}"))
-                            .unwrap_or_else(|| "    ".to_string());
-                        let display_text = if line.text.is_empty() {
-                            " ".to_string()
-                        } else {
-                            line.text.clone()
-                        };
-
+                    .flex_row()
+                    .items_center()
+                    .gap(px(8.0))
+                    .child(icon("sparkles", 13.0, color(TEXT_SECONDARY)))
+                    .child(
                         div()
-                            .id(("diff-line", idx))
-                            .w_full()
-                            .min_h(px(21.0))
-                            .px(px(12.0))
-                            .py(px(1.5))
-                            .bg(row_bg)
-                            .border_l_2()
-                            .border_color(gutter_accent)
-                            .font_family(mono_font)
-                            .text_size(px(12.5))
-                            .line_height(px(18.0))
-                            .flex()
-                            .flex_row()
-                            .items_start()
-                            .gap(px(10.0))
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .w(px(74.0))
-                                    .flex()
-                                    .flex_row()
-                                    .justify_between()
-                                    .text_color(color(TEXT_TERTIARY))
-                                    .child(old_num)
-                                    .child(new_num),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .w(px(14.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(marker_color)
-                                    .child(marker),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_color(text_col)
-                                    .child(display_text),
-                            )
-                    })),
+                            .text_size(px(12.0))
+                            .text_color(color(TEXT_PRIMARY))
+                            .overflow_hidden()
+                            .child(format!(
+                                "Pending AI changes in {file_name} ({hunk_count} {})",
+                                if hunk_count == 1 { "hunk" } else { "hunks" }
+                            )),
+                    ),
             )
-            .flex_1(),
-        )
-}
+            .child(
+                div()
+                    .id("dock-diff-view-btn")
+                    .h(px(26.0))
+                    .px(px(12.0))
+                    .rounded(radius_pill())
+                    .bg(color(N800))
+                    .border_1()
+                    .border_color(color(BORDER_DIVIDER))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(color(N700)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            this.open_file_tab(&jump_file, window, cx);
+                        }),
+                    )
+                    .text_size(px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(color(TEXT_PRIMARY))
+                    .child("View"),
+            );
+    }
 
-fn render_floating_diff_action_bar(diff: &PendingAiDiff, cx: &mut Context<PrismApp>) -> Div {
     let summary = diff.summary.clone();
-    let file_name = diff.file_name.clone();
-    let added = diff.added_lines;
-    let removed = diff.removed_lines;
+    let added = diff.pending_added_lines();
+    let removed = diff.pending_removed_lines();
+    let current_idx_1based = active_hunk_id
+        .and_then(|id| diff.hunks.iter().position(|h| h.id == id))
+        .map(|i| i + 1)
+        .unwrap_or(1);
 
     div()
         .w_full()
         .max_w(px(620.0))
-        .px(px(14.0))
-        .py(px(10.0))
+        .px(px(12.0))
+        .py(px(8.0))
         .rounded(px(14.0))
         .bg(color(BG_APP))
         .border_1()
@@ -2181,7 +2200,7 @@ fn render_floating_diff_action_bar(diff: &PendingAiDiff, cx: &mut Context<PrismA
         .flex_row()
         .items_center()
         .justify_between()
-        .gap(px(12.0))
+        .gap(px(10.0))
         .child(
             div()
                 .flex_1()
@@ -2191,15 +2210,58 @@ fn render_floating_diff_action_bar(diff: &PendingAiDiff, cx: &mut Context<PrismA
                 .gap(px(2.0))
                 .child(
                     div()
-                        .text_size(px(12.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(TEXT_PRIMARY))
-                        .child(format!("Apply AI changes to {file_name}? (+{added} / -{removed})")),
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(icon("sparkles", 12.5, color(TEXT_SECONDARY)))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(TEXT_PRIMARY))
+                                .child(file_name),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(radius_pill())
+                                .bg(color_alpha(0x2ea0432e))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(0x56d364))
+                                .child(format!("+{added}")),
+                        )
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(radius_pill())
+                                .bg(color_alpha(0xf851492e))
+                                .text_size(px(10.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(0xff7b72))
+                                .child(format!("-{removed}")),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.0))
+                                .text_color(color(TEXT_TERTIARY))
+                                .child(format!(
+                                    "{current_idx_1based}/{hunk_count} {}",
+                                    if hunk_count == 1 { "hunk" } else { "hunks" }
+                                )),
+                        ),
                 )
                 .when(!summary.trim().is_empty(), |d| {
                     d.child(
                         div()
-                            .text_size(px(11.5))
+                            .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .whitespace_nowrap()
+                            .text_size(px(11.0))
                             .text_color(color(TEXT_SECONDARY))
                             .child(summary),
                     )
@@ -2211,12 +2273,58 @@ fn render_floating_diff_action_bar(diff: &PendingAiDiff, cx: &mut Context<PrismA
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(5.0))
+                .when(hunk_count > 1, |row| {
+                    row.child(
+                        div()
+                            .id("dock-diff-prev-hunk")
+                            .size(px(26.0))
+                            .rounded(px(7.0))
+                            .bg(color(N800))
+                            .border_1()
+                            .border_color(color(BORDER_DIVIDER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(N700)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.navigate_diff_hunk(-1, cx);
+                                }),
+                            )
+                            .child(icon("chevron_up", 12.0, color(TEXT_SECONDARY))),
+                    )
+                    .child(
+                        div()
+                            .id("dock-diff-next-hunk")
+                            .size(px(26.0))
+                            .rounded(px(7.0))
+                            .bg(color(N800))
+                            .border_1()
+                            .border_color(color(BORDER_DIVIDER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(N700)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.navigate_diff_hunk(1, cx);
+                                }),
+                            )
+                            .child(icon("chevron_down", 12.0, color(TEXT_SECONDARY))),
+                    )
+                })
                 .child(
                     div()
-                        .id("dock-diff-no-btn")
-                        .h(px(28.0))
-                        .px(px(12.0))
+                        .id("dock-diff-reject-all-btn")
+                        .h(px(26.0))
+                        .px(px(10.0))
                         .rounded(radius_pill())
                         .bg(color(N800))
                         .border_1()
@@ -2235,17 +2343,17 @@ fn render_floating_diff_action_bar(diff: &PendingAiDiff, cx: &mut Context<PrismA
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(color(TEXT_PRIMARY))
-                                .child("No"),
+                                .child("Reject All"),
                         ),
                 )
                 .child(
                     div()
-                        .id("dock-diff-yes-btn")
-                        .h(px(28.0))
-                        .px(px(14.0))
+                        .id("dock-diff-accept-all-btn")
+                        .h(px(26.0))
+                        .px(px(12.0))
                         .rounded(radius_pill())
                         .bg(color(0x238636))
                         .flex()
@@ -2262,10 +2370,10 @@ fn render_floating_diff_action_bar(diff: &PendingAiDiff, cx: &mut Context<PrismA
                         )
                         .child(
                             div()
-                                .text_size(px(12.0))
+                                .text_size(px(11.5))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(color(0xffffff))
-                                .child("Yes"),
+                                .child("Accept All"),
                         ),
                 ),
         )

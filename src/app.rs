@@ -9,15 +9,18 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use gpui::{
     AnyElement, App, Context, Entity, Focusable, FontWeight, KeyBinding, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ScrollWheelEvent, Subscription, Task, Window,
-    actions, div, prelude::*, px,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, RenderImage, ScrollWheelEvent, Subscription,
+    Task, Window, actions, div, prelude::*, px,
 };
 use uuid::Uuid;
 
 use crate::services::ai::{
-    AiChatRequest, AiDocumentContext, DiscoveredModel, fetch_available_models, parse_http_url,
-    send_ai_latex_edit, test_ai_connection, validate_model_name,
+    AiCancelToken, AiChatRequest, AiDebugTrace, AiDocumentContext, AiModelBenchmarkRow,
+    AiRequestPhase, DiscoveredModel, fetch_available_models, next_ai_trace_id, parse_http_url,
+    probe_model_stream_benchmark, send_ai_chat_streaming_traced,
+    send_ai_latex_edit_streaming_traced, test_ai_connection, validate_model_name,
 };
+use crate::components::ai_dock::{AiComposerState, AiDockPopover, AiModelOption};
 use crate::ui::anim;
 use crate::render::blur::{PagePlacement, PreviewBlurCache, ProgressiveBlurConfig};
 use crate::render::pdf_raster::{
@@ -37,8 +40,8 @@ use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::titlebar::render_floating_window_controls;
 use crate::latex::compiler::{CompileResult, compile_project};
 use crate::latex::diff::{
-    DiffLine, compute_line_diff, diff_stats, format_change_log_message,
-    parse_ai_latex_edit_response,
+    DiffHunk, accept_hunk_in_hunks, compute_diff_hunks, format_change_log_message,
+    parse_ai_latex_edit_response, reject_all_remaining_hunks, reject_hunk_in_text,
 };
 use crate::latex::parser::{DocBlock, compute_stats, parse_outline};
 use crate::latex::source_sync::{build_safe_latex_replacement, find_editable_latex_range};
@@ -62,10 +65,15 @@ actions!(
         AppCloseOverlay,
         AppSave,
         AppFocusAiDock,
+        AppOpenSettings,
         AppZoomFit,
         AppZoomIn,
         AppZoomOut,
         AppToggleFullscreenPreview,
+        AppAiNextHunk,
+        AppAiPrevHunk,
+        AppAiAcceptAllDiff,
+        AppAiRejectAllDiff,
     ]
 );
 
@@ -76,10 +84,20 @@ pub fn bind_app_keys(cx: &mut App) {
         KeyBinding::new("cmd-s", AppSave, None),
         KeyBinding::new("ctrl-k", AppFocusAiDock, None),
         KeyBinding::new("cmd-k", AppFocusAiDock, None),
+        KeyBinding::new("ctrl-,", AppOpenSettings, None),
+        KeyBinding::new("cmd-,", AppOpenSettings, None),
         KeyBinding::new("ctrl-0", AppZoomFit, None),
         KeyBinding::new("ctrl-=", AppZoomIn, None),
         KeyBinding::new("ctrl--", AppZoomOut, None),
         KeyBinding::new("f11", AppToggleFullscreenPreview, None),
+        KeyBinding::new("f7", AppAiNextHunk, None),
+        KeyBinding::new("alt-down", AppAiNextHunk, None),
+        KeyBinding::new("shift-f7", AppAiPrevHunk, None),
+        KeyBinding::new("alt-up", AppAiPrevHunk, None),
+        KeyBinding::new("ctrl-shift-enter", AppAiAcceptAllDiff, None),
+        KeyBinding::new("cmd-shift-enter", AppAiAcceptAllDiff, None),
+        KeyBinding::new("ctrl-shift-backspace", AppAiRejectAllDiff, None),
+        KeyBinding::new("cmd-shift-backspace", AppAiRejectAllDiff, None),
     ]);
 }
 
@@ -166,11 +184,27 @@ pub struct PendingAiDiff {
     pub file_name: String,
     pub prompt: String,
     pub summary: String,
-    pub proposed_text: String,
-    pub diff_lines: Vec<DiffLine>,
-    pub added_lines: usize,
-    pub removed_lines: usize,
+    #[allow(dead_code)]
+    pub raw_response: String,
+    #[allow(dead_code)]
+    pub original_text: String,
+    pub hunks: Vec<DiffHunk>,
+    #[allow(dead_code)]
+    pub total_hunks: usize,
+    pub accepted_added: usize,
+    pub accepted_removed: usize,
+    pub rejected_hunks: usize,
     pub source_chat_id: Option<String>,
+}
+
+impl PendingAiDiff {
+    pub fn pending_added_lines(&self) -> usize {
+        self.hunks.iter().map(|h| h.added_lines.len()).sum()
+    }
+
+    pub fn pending_removed_lines(&self) -> usize {
+        self.hunks.iter().map(|h| h.removed_lines.len()).sum()
+    }
 }
 
 pub struct WorkspaceState {
@@ -213,12 +247,27 @@ pub struct WorkspaceState {
     pub ai_pending_chat_id: Option<String>,
     pub ai_dock_busy: bool,
     pub ai_dock_status: Option<String>,
+    pub ai_streaming_chat_preview: String,
+    pub ai_request_started_at: Option<Instant>,
+    pub ai_cancel_token: Option<AiCancelToken>,
+    pub ai_fast_mode: bool,
+    pub ai_attach_file: bool,
+    pub ai_attach_diagnostics: bool,
+    pub ai_dock_popover: Option<AiDockPopover>,
+    pub ai_debug_traces: Vec<Arc<std::sync::Mutex<AiDebugTrace>>>,
+    pub ai_debug_selected_id: Option<u64>,
+    pub ai_debug_show_raw: bool,
+    pub ai_debug_benchmarks: Vec<AiModelBenchmarkRow>,
+    pub ai_debug_benchmark_busy: bool,
+    pub ai_debug_test_busy: bool,
+    pub _ai_debug_task: Option<Task<()>>,
     pub pending_ai_diff: Option<PendingAiDiff>,
     pub dock_input: Entity<TextInput>,
     pub chat_tab_input: Entity<TextInput>,
     pub comment_filter: CommentFilter,
     pub comment_search_input: Entity<TextInput>,
     pub comment_draft_input: Entity<TextInput>,
+    pub ats_jd_input: Entity<TextInput>,
     pub preview_blur_config: ProgressiveBlurConfig,
     pub preview_blur_cache: Rc<RefCell<PreviewBlurCache>>,
     pub preview_render_cache: PreviewRenderCache,
@@ -455,6 +504,7 @@ pub struct PrismApp {
     pub settings: AppSettings,
     pub ai_configured: bool,
     pub settings_open: bool,
+    pub settings_backdrop_blur: Option<Arc<RenderImage>>,
     pub settings_tab: SettingsTab,
     pub settings_show_api_key: bool,
     pub settings_search_input: Entity<TextInput>,
@@ -485,6 +535,7 @@ pub struct PrismApp {
     pub screen_transition_seq: u64,
     pub toast_seq: u64,
     pub smooth_scrolls: SmoothScrollRegistry,
+    pending_dropped_images: Vec<Arc<RenderImage>>,
     _toast_task: Option<Task<()>>,
     _ai_test_task: Option<Task<()>>,
     _ai_models_task: Option<Task<()>>,
@@ -570,6 +621,7 @@ impl PrismApp {
             settings,
             ai_configured,
             settings_open: false,
+            settings_backdrop_blur: None,
             settings_tab: SettingsTab::General,
             settings_show_api_key: false,
             settings_search_input,
@@ -600,6 +652,7 @@ impl PrismApp {
             screen_transition_seq: 0,
             toast_seq: 0,
             smooth_scrolls: SmoothScrollRegistry::default(),
+            pending_dropped_images: Vec::new(),
             _toast_task: None,
             _ai_test_task: None,
             _ai_models_task: None,
@@ -723,6 +776,13 @@ impl PrismApp {
             window.focus(&self.settings_api_key_input.focus_handle(cx));
         }
 
+        if !self.settings_open {
+            if let Some(old) = self.settings_backdrop_blur.take() {
+                self.pending_dropped_images.push(old);
+            }
+            self.settings_backdrop_blur =
+                crate::render::blur::capture_blurred_window_backdrop(3.2, 0.42);
+        }
         self.settings_open = true;
         if tab == SettingsTab::Models {
             self.fetch_models_for_settings(cx);
@@ -865,6 +925,9 @@ impl PrismApp {
 
     pub fn close_settings(&mut self, cx: &mut Context<Self>) {
         self.settings_open = false;
+        if let Some(old) = self.settings_backdrop_blur.take() {
+            self.pending_dropped_images.push(old);
+        }
         self.settings_show_api_key = false;
         self.settings_testing_ai = false;
         self.settings_test_result = None;
@@ -885,6 +948,22 @@ impl PrismApp {
             ti.set_masked(true, cx);
             ti.clear(cx);
         });
+        cx.notify();
+    }
+
+    pub fn persist_settings_live(&mut self, cx: &mut Context<Self>) {
+        if let Err(e) = self.storage.save_settings(&self.settings) {
+            self.show_toast(format!("Failed to save settings: {e}"), cx);
+            return;
+        }
+        let wrap_default = self.settings.default_word_wrap;
+        let blur_default = self.settings.editor_progressive_blur;
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.editor.update(cx, |ed, cx| {
+                ed.set_word_wrap(wrap_default, cx);
+                ed.set_progressive_blur_enabled(blur_default, cx);
+            });
+        }
         cx.notify();
     }
 
@@ -973,11 +1052,18 @@ impl PrismApp {
         self.ai_configured = !provider.requires_api_key() || store.has_api_key(provider);
 
         let wrap_default = self.settings.default_word_wrap;
+        let blur_default = self.settings.editor_progressive_blur;
         if let AppScreen::Workspace(w) = &mut self.screen {
-            w.editor.update(cx, |ed, cx| ed.set_word_wrap(wrap_default, cx));
+            w.editor.update(cx, |ed, cx| {
+                ed.set_word_wrap(wrap_default, cx);
+                ed.set_progressive_blur_enabled(blur_default, cx);
+            });
         }
 
         self.settings_open = false;
+        if let Some(old) = self.settings_backdrop_blur.take() {
+            self.pending_dropped_images.push(old);
+        }
         self.settings_show_api_key = false;
         self.settings_testing_ai = false;
         self.settings_test_result = None;
@@ -1188,16 +1274,25 @@ impl PrismApp {
         }
         self.refresh_projects();
         if was_open {
+            self.queue_workspace_blur_drops(cx);
             self.screen = AppScreen::Dashboard;
             self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
         }
         self.show_toast("Project deleted", cx);
     }
 
+    fn queue_workspace_blur_drops(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            let imgs = w.editor.update(cx, |ed, _| ed.drain_blur_images());
+            self.pending_dropped_images.extend(imgs);
+        }
+    }
+
     pub fn go_to_dashboard(&mut self, cx: &mut Context<Self>) {
         self.save_active_buffer(cx);
         self.open_menu = None;
         self.refresh_projects();
+        self.queue_workspace_blur_drops(cx);
         self.screen = AppScreen::Dashboard;
         self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
         cx.notify();
@@ -1241,8 +1336,12 @@ impl PrismApp {
             false,
         );
 
+        let blur_default = self.settings.editor_progressive_blur;
         let editor = cx.new(|cx| {
-            LatexCodeEditor::new(cx, &main_text).with_word_wrap(self.settings.default_word_wrap)
+            let mut ed = LatexCodeEditor::new(cx, &main_text)
+                .with_word_wrap(self.settings.default_word_wrap);
+            ed.set_progressive_blur_enabled(blur_default, cx);
+            ed
         });
         let file_search_input = cx.new(|cx| TextInput::new(cx, "Filter files...").with_font_size(12.5));
         let new_file_input =
@@ -1253,13 +1352,20 @@ impl PrismApp {
         let comment_draft_input = cx.new(|cx| {
             TextInput::new(cx, "Add a comment on current line (Enter)...").with_font_size(12.5)
         });
+        let ats_jd_input = cx.new(|cx| {
+            TextInput::new(cx, "Paste job description or keywords...").with_font_size(12.5)
+        });
         let pdf_search_input = cx.new(|cx| TextInput::new(cx, "Find in PDF...").with_font_size(12.5));
         let preview_edit_input = cx.new(|cx| TextInput::new(cx, "Edit text...").with_font_size(13.0));
 
-        let sub_ed = cx.subscribe(&editor, |this, _, ev: &CodeEditorEvent, cx| {
-            if matches!(ev, CodeEditorEvent::Changed) {
-                this.on_editor_text_changed(cx);
-            }
+        let sub_ed = cx.subscribe(&editor, |this, _, ev: &CodeEditorEvent, cx| match ev {
+            CodeEditorEvent::Changed => this.on_editor_text_changed(cx),
+            CodeEditorEvent::CursorMoved => {}
+            CodeEditorEvent::AcceptDiffHunk(id) => this.accept_diff_hunk(*id, cx),
+            CodeEditorEvent::RejectDiffHunk(id) => this.reject_diff_hunk(*id, cx),
+            CodeEditorEvent::AcceptAllDiffHunks => this.accept_pending_ai_diff(cx),
+            CodeEditorEvent::RejectAllDiffHunks => this.reject_pending_ai_diff(cx),
+            CodeEditorEvent::FocusDiffHunk(_) => cx.notify(),
         });
         let sub_fs = cx.subscribe(&file_search_input, |_, _, ev: &TextInputEvent, cx| {
             if matches!(ev, TextInputEvent::Change) {
@@ -1303,6 +1409,11 @@ impl PrismApp {
         let sub_cd = cx.subscribe(&comment_draft_input, |this, _, ev: &TextInputEvent, cx| {
             if let TextInputEvent::Submit(_) = ev {
                 this.add_workspace_comment(cx);
+            }
+        });
+        let sub_ats = cx.subscribe(&ats_jd_input, |_, _, ev: &TextInputEvent, cx| {
+            if matches!(ev, TextInputEvent::Change) {
+                cx.notify();
             }
         });
         let sub_ps = cx.subscribe(&pdf_search_input, |this, _, ev: &TextInputEvent, cx| {
@@ -1389,12 +1500,27 @@ impl PrismApp {
             ai_pending_chat_id: None,
             ai_dock_busy: false,
             ai_dock_status: None,
+            ai_streaming_chat_preview: String::new(),
+            ai_request_started_at: None,
+            ai_cancel_token: None,
+            ai_fast_mode: true,
+            ai_attach_file: true,
+            ai_attach_diagnostics: true,
+            ai_dock_popover: None,
+            ai_debug_traces: Vec::new(),
+            ai_debug_selected_id: None,
+            ai_debug_show_raw: false,
+            ai_debug_benchmarks: Vec::new(),
+            ai_debug_benchmark_busy: false,
+            ai_debug_test_busy: false,
+            _ai_debug_task: None,
             pending_ai_diff: None,
             dock_input,
             chat_tab_input,
             comment_filter: CommentFilter::All,
             comment_search_input,
             comment_draft_input,
+            ats_jd_input,
             preview_blur_config: blur_config,
             preview_blur_cache: Rc::new(RefCell::new(PreviewBlurCache::new())),
             preview_render_cache: PreviewRenderCache::new(),
@@ -1424,7 +1550,7 @@ impl PrismApp {
             _ai_chat_task: None,
             _ai_edit_task: None,
             _subscriptions: vec![
-                sub_ed, sub_fs, sub_nf, sub_dock, sub_chat, sub_cs, sub_cd, sub_ps, sub_pe,
+                sub_ed, sub_fs, sub_nf, sub_dock, sub_chat, sub_cs, sub_cd, sub_ats, sub_ps, sub_pe,
             ],
         };
 
@@ -1440,6 +1566,7 @@ impl PrismApp {
 
         let focus_ed = ws_state.editor.focus_handle(cx);
         self.open_menu = None;
+        self.queue_workspace_blur_drops(cx);
         self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
         self.screen = AppScreen::Workspace(Box::new(ws_state));
 
@@ -1448,7 +1575,7 @@ impl PrismApp {
     }
 
     fn on_editor_text_changed(&mut self, cx: &mut Context<Self>) {
-        let (project_id, active_file, new_text, rev, main_file, should_dispatch_live) = {
+        let (project_id, active_file, new_text, rev, main_file, should_dispatch_live, skip_disk_save) = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
             };
@@ -1459,7 +1586,15 @@ impl PrismApp {
             let new_text = w.editor.read(cx).text().to_string();
             w.file_buffers.insert(active_file.clone(), new_text.clone());
             w.edit_revision = w.edit_revision.wrapping_add(1);
-            w.dirty_file = Some(active_file.clone());
+            let has_pending_diff_on_active = w
+                .pending_ai_diff
+                .as_ref()
+                .is_some_and(|d| d.file_name == active_file && !d.hunks.is_empty());
+            w.dirty_file = if has_pending_diff_on_active {
+                None
+            } else {
+                Some(active_file.clone())
+            };
             if w.applying_preview_edit {
                 w.applying_preview_edit = false;
             } else {
@@ -1490,33 +1625,36 @@ impl PrismApp {
                 w.edit_revision,
                 w.project.summary.active_main_file.clone(),
                 dispatch,
+                has_pending_diff_on_active,
             )
         };
 
-        let storage = self.storage.clone();
-        let save_pid = project_id;
-        let save_file = active_file.clone();
-        let save_text = new_text;
-        let save_task = cx.spawn(async move |this, cx| {
-            cx.background_executor()
-                .timer(Duration::from_millis(450))
-                .await;
-            let _ = cx
-                .background_executor()
-                .spawn(async move {
-                    storage.save_file_content_only(&save_pid, &save_file, &save_text)
-                })
-                .await;
-            let _ = this.update(cx, |this, _| {
-                if let AppScreen::Workspace(w) = &mut this.screen
-                    && w.edit_revision == rev
-                {
-                    w.dirty_file = None;
-                }
+        if !skip_disk_save {
+            let storage = self.storage.clone();
+            let save_pid = project_id;
+            let save_file = active_file.clone();
+            let save_text = new_text;
+            let save_task = cx.spawn(async move |this, cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(450))
+                    .await;
+                let _ = cx
+                    .background_executor()
+                    .spawn(async move {
+                        storage.save_file_content_only(&save_pid, &save_file, &save_text)
+                    })
+                    .await;
+                let _ = this.update(cx, |this, _| {
+                    if let AppScreen::Workspace(w) = &mut this.screen
+                        && w.edit_revision == rev
+                    {
+                        w.dirty_file = None;
+                    }
+                });
             });
-        });
-        if let AppScreen::Workspace(w) = &mut self.screen {
-            w._save_task = Some(save_task);
+            if let AppScreen::Workspace(w) = &mut self.screen {
+                w._save_task = Some(save_task);
+            }
         }
 
         let _ = main_file;
@@ -1854,11 +1992,17 @@ impl PrismApp {
         if let Some(OpenTab::File(f)) = w.open_tabs.get(w.active_tab).cloned()
             && !is_image_file(&f)
         {
+            let has_pending_diff = w
+                .pending_ai_diff
+                .as_ref()
+                .is_some_and(|d| d.file_name == f && !d.hunks.is_empty());
             let text = w.editor.read(cx).text().to_string();
             w.file_buffers.insert(f.clone(), text.clone());
-            let _ = self
-                .storage
-                .save_file_text(&w.project.summary.id, &f, &text);
+            if !has_pending_diff {
+                let _ = self
+                    .storage
+                    .save_file_text(&w.project.summary.id, &f, &text);
+            }
         }
     }
 
@@ -1891,7 +2035,19 @@ impl PrismApp {
                 })
                 .unwrap_or_default();
             w.file_buffers.insert(file_name.to_string(), text.clone());
-            w.editor.update(cx, |ed, cx| ed.set_text(&text, cx));
+            let pending_hunks = w
+                .pending_ai_diff
+                .as_ref()
+                .filter(|d| d.file_name == file_name && !d.hunks.is_empty())
+                .map(|d| d.hunks.clone());
+            w.editor.update(cx, |ed, cx| {
+                ed.set_text(&text, cx);
+                if let Some(hunks) = pending_hunks {
+                    ed.set_inline_diff(hunks, cx);
+                } else {
+                    ed.clear_inline_diff(cx);
+                }
+            });
             w.outline = parse_outline(&text);
             w.stats = compute_stats(&text);
             window.focus(&w.editor.focus_handle(cx));
@@ -1913,7 +2069,19 @@ impl PrismApp {
             OpenTab::File(fname) => {
                 if !is_image_file(&fname) {
                     let text = w.file_buffers.get(&fname).cloned().unwrap_or_default();
-                    w.editor.update(cx, |ed, cx| ed.set_text(&text, cx));
+                    let pending_hunks = w
+                        .pending_ai_diff
+                        .as_ref()
+                        .filter(|d| d.file_name == fname && !d.hunks.is_empty())
+                        .map(|d| d.hunks.clone());
+                    w.editor.update(cx, |ed, cx| {
+                        ed.set_text(&text, cx);
+                        if let Some(hunks) = pending_hunks {
+                            ed.set_inline_diff(hunks, cx);
+                        } else {
+                            ed.clear_inline_diff(cx);
+                        }
+                    });
                     w.outline = parse_outline(&text);
                     w.stats = compute_stats(&text);
                     window.focus(&w.editor.focus_handle(cx));
@@ -1927,6 +2095,18 @@ impl PrismApp {
     }
 
     pub fn close_tab(&mut self, idx: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let closing_diff_file = match &self.screen {
+            AppScreen::Workspace(w) if w.open_tabs.len() > 1 && idx < w.open_tabs.len() => {
+                match (&w.open_tabs[idx], &w.pending_ai_diff) {
+                    (OpenTab::File(f), Some(d)) if f == &d.file_name => Some(f.clone()),
+                    _ => None,
+                }
+            }
+            _ => None,
+        };
+        if closing_diff_file.is_some() {
+            self.reject_pending_ai_diff(cx);
+        }
         let AppScreen::Workspace(w) = &mut self.screen else {
             return;
         };
@@ -2154,7 +2334,16 @@ impl PrismApp {
         };
 
         let settings = self.settings.clone();
-        let (project_id, target_file, original_text, request) = {
+        let (
+            project_id,
+            target_file,
+            original_text,
+            base_revision,
+            request,
+            started_at,
+            cancel_token,
+            trace,
+        ) = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
             };
@@ -2189,15 +2378,55 @@ impl PrismApp {
                 text
             };
 
-            let diags = w
-                .compile_result
-                .diagnostics
-                .iter()
-                .map(|d| format!("{}:{} — {}", d.file, d.line, d.message))
-                .collect();
-
+            let diags = if w.ai_attach_diagnostics {
+                w.compile_result
+                    .diagnostics
+                    .iter()
+                    .map(|d| format!("{}:{} — {}", d.file, d.line, d.message))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let selection_context = w.editor.read(cx).selected_line_context();
+            let doc_ctx = if w.ai_attach_file || selection_context.is_some() {
+                Some(AiDocumentContext {
+                    file_name: target_file.clone(),
+                    latex_source: if w.ai_attach_file {
+                        original_text.clone()
+                    } else {
+                        String::new()
+                    },
+                    diagnostics: diags,
+                    selection_context,
+                })
+            } else {
+                None
+            };
+            let fast_mode = w.ai_fast_mode;
+            let started_at = Instant::now();
+            let cancel_token = AiCancelToken::new();
+            let trace_id = next_ai_trace_id();
+            let trace = Arc::new(std::sync::Mutex::new(AiDebugTrace::new(
+                trace_id,
+                "Editor Dock",
+                provider,
+                model.clone(),
+                "",
+                "HTTP/2",
+                fast_mode,
+                true,
+                trimmed,
+                0,
+                "",
+            )));
+            w.ai_debug_traces.insert(0, trace.clone());
+            w.ai_debug_traces.truncate(12);
+            w.ai_debug_selected_id = Some(trace_id);
             w.ai_dock_busy = true;
-            w.ai_dock_status = Some("Generating LaTeX changes...".to_string());
+            w.ai_dock_popover = None;
+            w.ai_request_started_at = Some(started_at);
+            w.ai_cancel_token = Some(cancel_token.clone());
+            w.ai_dock_status = Some("Connecting... 0.0s".to_string());
 
             let req = AiChatRequest {
                 provider,
@@ -2207,24 +2436,79 @@ impl PrismApp {
                 temperature: settings.ai_temperature,
                 max_tokens: settings.ai_max_tokens,
                 system_prompt: settings.ai_system_prompt,
-                document_context: Some(AiDocumentContext {
-                    file_name: target_file.clone(),
-                    latex_source: original_text.clone(),
-                    diagnostics: diags,
-                }),
+                document_context: doc_ctx,
                 history: vec![(ChatRole::User, trimmed.to_string())],
+                fast_mode,
             };
-            (w.project.summary.id.clone(), target_file, original_text, req)
+            (
+                w.project.summary.id.clone(),
+                target_file,
+                original_text,
+                w.edit_revision,
+                req,
+                started_at,
+                cancel_token,
+                trace,
+            )
         };
 
         cx.notify();
         let prompt_owned = trimmed.to_string();
 
+        let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = done_flag.clone();
+        let cancel_bg = cancel_token.clone();
+        let trace_bg = trace.clone();
+        let req_bg = cx.background_executor().spawn(async move {
+            let res = send_ai_latex_edit_streaming_traced(
+                &request,
+                Some(&cancel_bg),
+                Some(&trace_bg),
+                false,
+                &mut |_, _| {},
+            );
+            done_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            res
+        });
+
+        // Wall-clock 100ms ticker so the timer NEVER freezes at 0.0s while waiting for headers/TTFT.
+        let poll_pid = project_id.clone();
+        let poll_done = done_flag.clone();
+        let poll_trace = trace.clone();
+        let _poll_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if poll_done.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                let status_line = poll_trace
+                    .lock()
+                    .ok()
+                    .map(|t| t.status_summary(elapsed_ms))
+                    .unwrap_or_else(|| format!("Waiting... {:.1}s", elapsed_ms as f32 / 1000.0));
+                let ok = this.update(cx, |this, cx| {
+                    let AppScreen::Workspace(w) = &mut this.screen else {
+                        return false;
+                    };
+                    if w.project.summary.id != poll_pid || !w.ai_dock_busy {
+                        return false;
+                    }
+                    w.ai_dock_status = Some(status_line);
+                    cx.notify();
+                    true
+                });
+                if !matches!(ok, Ok(true)) {
+                    break;
+                }
+            }
+        });
+
         let task = cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { send_ai_latex_edit(&request) })
-                .await;
+            let _keep_poll = _poll_task;
+            let res = req_bg.await;
 
             let _ = this.update(cx, |this, cx| {
                 let AppScreen::Workspace(w) = &mut this.screen else {
@@ -2233,33 +2517,51 @@ impl PrismApp {
                 if w.project.summary.id != project_id {
                     return;
                 }
+                let cancelled = cancel_token.is_cancelled();
                 w.ai_dock_busy = false;
+                w.ai_request_started_at = None;
+                w.ai_cancel_token = None;
                 w._ai_edit_task = None;
+
+                if cancelled {
+                    w.ai_dock_status = Some("Cancelled".to_string());
+                    cx.notify();
+                    return;
+                }
 
                 match res {
                     Ok(raw) => {
-                        let parsed = parse_ai_latex_edit_response(&original_text, &raw);
-                        if let Some(proposed) = parsed.updated_latex
-                            && proposed.replace("\r\n", "\n")
-                                != original_text.replace("\r\n", "\n")
-                        {
-                            let diff_lines = compute_line_diff(&original_text, &proposed);
-                            let (added_lines, removed_lines) = diff_stats(&diff_lines);
-                            this.smooth_scrolls.get("ai-diff-scroll").reset();
-                            w.pending_ai_diff = Some(PendingAiDiff {
-                                file_name: target_file,
-                                prompt: prompt_owned,
-                                summary: parsed.summary,
-                                proposed_text: proposed,
-                                diff_lines,
-                                added_lines,
-                                removed_lines,
-                                source_chat_id,
-                            });
-                            w.ai_dock_status = None;
+                        let applied = this.enter_inline_ai_diff(
+                            &target_file,
+                            &prompt_owned,
+                            &original_text,
+                            base_revision,
+                            &raw,
+                            source_chat_id.clone(),
+                            cx,
+                        );
+                        if applied {
+                            if let AppScreen::Workspace(w) = &mut this.screen {
+                                let count = w
+                                    .pending_ai_diff
+                                    .as_ref()
+                                    .map(|d| d.hunks.len())
+                                    .unwrap_or(0);
+                                if let Ok(mut t) = trace.lock() {
+                                    t.hunks_produced = Some(count);
+                                }
+                                let summary = trace
+                                    .lock()
+                                    .ok()
+                                    .map(|t| t.status_summary(started_at.elapsed().as_millis() as u64));
+                                w.ai_dock_status = summary;
+                            }
                         } else {
+                            let parsed = parse_ai_latex_edit_response(&original_text, &raw);
                             let reply = parsed.reply_only.unwrap_or(parsed.summary);
-                            w.ai_dock_status = Some(reply.clone());
+                            if let AppScreen::Workspace(w) = &mut this.screen {
+                                w.ai_dock_status = Some(reply.clone());
+                            }
                             this.record_change_log_entry(
                                 source_chat_id.as_deref(),
                                 &prompt_owned,
@@ -2282,43 +2584,875 @@ impl PrismApp {
         }
     }
 
+    pub fn cancel_ai_edit(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            if let Some(tok) = w.ai_cancel_token.take() {
+                tok.cancel();
+            }
+            w._ai_edit_task = None;
+            w._ai_chat_task = None;
+            w._ai_debug_task = None;
+            w.ai_dock_busy = false;
+            w.ai_pending_chat_id = None;
+            w.ai_debug_test_busy = false;
+            w.ai_request_started_at = None;
+            w.ai_streaming_chat_preview.clear();
+            w.ai_dock_status = None;
+        }
+        self.show_toast("Stopped AI request", cx);
+        cx.notify();
+    }
+
+    pub fn open_ai_debug_tab(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.tools_open = true;
+            w.tools_tab = ToolsTab::AiDebug;
+            w.preview_fullscreen = false;
+            w.ai_dock_popover = None;
+        }
+        cx.notify();
+    }
+
+    pub fn clear_ai_debug_traces(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.ai_debug_traces.clear();
+            w.ai_debug_selected_id = None;
+            w.ai_debug_benchmarks.clear();
+        }
+        cx.notify();
+    }
+
+    pub fn copy_ai_debug_report(&mut self, cx: &mut Context<Self>) {
+        let report = {
+            let AppScreen::Workspace(w) = &self.screen else {
+                return;
+            };
+            let selected = w
+                .ai_debug_selected_id
+                .and_then(|id| {
+                    w.ai_debug_traces
+                        .iter()
+                        .find(|t| t.lock().ok().is_some_and(|g| g.id == id))
+                })
+                .or_else(|| w.ai_debug_traces.first());
+            selected.and_then(|t| t.lock().ok().map(|g| g.format_report()))
+        };
+        if let Some(text) = report {
+            cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+            self.show_toast("Copied AI debug report (no API keys included)", cx);
+        }
+    }
+
+    pub fn quick_select_ai_model(&mut self, model_id: String, cx: &mut Context<Self>) {
+        let clean = model_id.trim().to_string();
+        if clean.is_empty() {
+            return;
+        }
+        self.settings.ai_model = clean.clone();
+        self.settings_custom_model_input
+            .update(cx, |ti, cx| ti.set_text(clean.clone(), cx));
+        self.persist_settings_live(cx);
+        self.show_toast(format!("Switched model to {clean}"), cx);
+        cx.notify();
+    }
+
+    pub fn refresh_composer_models(&mut self, cx: &mut Context<Self>) {
+        let provider = self.settings.ai_provider;
+        let base_url = self.settings.resolved_ai_base_url();
+        let api_key = match self.storage.secure_store().get_api_key(provider) {
+            Ok(k) => k,
+            Err(e) => {
+                self.show_toast(format!("Could not read API key: {e}"), cx);
+                return;
+            }
+        };
+        self.show_toast(format!("Refreshing {} models...", provider.short_label()), cx);
+        cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { fetch_available_models(provider, &base_url, api_key.as_deref()) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match res {
+                    Ok(models) => {
+                        let count = models.len();
+                        this.settings_discovered_models.insert(provider, models);
+                        this.show_toast(format!("Loaded {count} models"), cx);
+                    }
+                    Err(e) => {
+                        this.show_toast(format!("Model refresh failed: {e}"), cx);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn build_composer_model_options(&self) -> Vec<AiModelOption> {
+        let provider = self.settings.ai_provider;
+        let mut out: Vec<AiModelOption> = Vec::new();
+        fn push_unique_model(out: &mut Vec<AiModelOption>, id: String, hint: &str) {
+            if !id.is_empty() && !out.iter().any(|m| m.id == id) {
+                out.push(AiModelOption {
+                    id,
+                    hint: hint.to_string(),
+                });
+            }
+        }
+        let active = self.settings.resolved_ai_model();
+        push_unique_model(&mut out, active, "Current");
+        if let Some(list) = self.settings_discovered_models.get(&provider) {
+            // Surface fast flash / lite models first for quick switching.
+            for m in list.iter().filter(|m| {
+                let l = m.id.to_ascii_lowercase();
+                l.contains("flash-lite") || l.contains("mini") || l.contains("haiku")
+            }) {
+                push_unique_model(&mut out, m.id.clone(), "Fast");
+            }
+            for m in list {
+                let hint = if m.id.to_ascii_lowercase().contains("flash") {
+                    "Fast"
+                } else if m.id.to_ascii_lowercase().contains("pro")
+                    || m.id.to_ascii_lowercase().contains("sonnet")
+                {
+                    "Balanced"
+                } else {
+                    ""
+                };
+                push_unique_model(&mut out, m.id.clone(), hint);
+                if out.len() >= 10 {
+                    break;
+                }
+            }
+        } else {
+            let defaults: &[(&str, &str)] = match provider {
+                AiProvider::Gemini => &[
+                    ("gemini-3.5-flash-lite", "Fastest"),
+                    ("gemini-3.5-flash", "Fast"),
+                    ("gemini-flash-lite-latest", "Fast"),
+                    ("gemini-2.5-flash-lite", "Legacy"),
+                ],
+                AiProvider::OpenAiCompatible => &[
+                    ("gpt-4o-mini", "Fast"),
+                    ("gpt-4.1-mini", "Fast"),
+                    ("gpt-4o", "Balanced"),
+                ],
+                AiProvider::Anthropic => &[
+                    ("claude-3-5-haiku-latest", "Fast"),
+                    ("claude-sonnet-4-20250514", "Balanced"),
+                ],
+                AiProvider::Ollama => &[("llama3.2", "Local"), ("qwen2.5-coder", "Code")],
+            };
+            for (id, hint) in defaults {
+                push_unique_model(&mut out, (*id).to_string(), hint);
+            }
+        }
+        out
+    }
+
+    pub fn build_ai_composer_state(
+        &self,
+        ws: &WorkspaceState,
+        active_file: &str,
+        cx: &App,
+    ) -> AiComposerState {
+        let selection_lines = ws.editor.read(cx).selected_line_context().map(|(s, e, _)| (s, e));
+        let busy = ws.ai_dock_busy || ws.ai_pending_chat_id.is_some();
+        let elapsed_ms = ws
+            .ai_request_started_at
+            .map(|st| st.elapsed().as_millis() as u64)
+            .unwrap_or(0);
+        let slow_warning = busy && elapsed_ms >= 12_000 && {
+            ws.ai_debug_traces
+                .first()
+                .and_then(|t| t.lock().ok())
+                .is_some_and(|t| t.ttft_ms.is_none())
+        };
+        let (telemetry_pill, has_error) = if let Some(first) = ws.ai_debug_traces.first()
+            && let Ok(t) = first.lock()
+        {
+            if t.phase.is_active() {
+                (Some(format!("{:.1}s", elapsed_ms as f32 / 1000.0)), false)
+            } else if t.phase == AiRequestPhase::Failed {
+                (Some("Err · Debug".to_string()), true)
+            } else if let Some(ttft) = t.ttft_ms {
+                let total = t.total_ms.unwrap_or(ttft);
+                (
+                    Some(format!(
+                        "{:.1}s / {:.1}s",
+                        ttft as f32 / 1000.0,
+                        total as f32 / 1000.0
+                    )),
+                    false,
+                )
+            } else {
+                (None, false)
+            }
+        } else {
+            (None, false)
+        };
+        let live_status_text = if busy {
+            ws.ai_debug_traces
+                .first()
+                .and_then(|t| t.lock().ok())
+                .map(|t| t.status_summary(elapsed_ms))
+                .or_else(|| ws.ai_dock_status.clone())
+        } else {
+            ws.ai_dock_status.clone()
+        };
+
+        AiComposerState {
+            active_file: active_file.to_string(),
+            selection_lines,
+            diagnostics_count: ws.compile_result.diagnostics.len(),
+            attach_file: ws.ai_attach_file,
+            attach_diagnostics: ws.ai_attach_diagnostics,
+            fast_mode: ws.ai_fast_mode,
+            popover: ws.ai_dock_popover,
+            model_badge: self.settings.active_model_label(),
+            active_model_id: self.settings.resolved_ai_model(),
+            model_options: self.build_composer_model_options(),
+            has_api_key: self.ai_configured,
+            is_busy: busy,
+            live_status_text,
+            telemetry_pill,
+            slow_warning,
+            has_error,
+        }
+    }
+
+    pub fn run_ai_debug_test_stream(&mut self, cx: &mut Context<Self>) {
+        let provider = self.settings.ai_provider;
+        let model = self.settings.resolved_ai_model();
+        let base_url = self.settings.resolved_ai_base_url();
+        let api_key = match self.storage.secure_store().get_api_key(provider) {
+            Ok(k) => k,
+            Err(e) => {
+                self.show_toast(format!("Could not read API key: {e}"), cx);
+                return;
+            }
+        };
+        if provider.requires_api_key() && api_key.is_none() {
+            self.show_toast("Configure an API key in Settings -> Models first", cx);
+            return;
+        }
+        let (project_id, fast_mode, started_at, cancel_token, trace) = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            if w.ai_debug_test_busy {
+                return;
+            }
+            let started_at = Instant::now();
+            let cancel_token = AiCancelToken::new();
+            let trace_id = next_ai_trace_id();
+            let trace = Arc::new(std::sync::Mutex::new(AiDebugTrace::new(
+                trace_id,
+                "Debug Test",
+                provider,
+                model.clone(),
+                "",
+                "HTTP/2",
+                w.ai_fast_mode,
+                true,
+                "Reply with a single short sentence confirming streaming works.",
+                0,
+                "",
+            )));
+            w.ai_debug_traces.insert(0, trace.clone());
+            w.ai_debug_traces.truncate(12);
+            w.ai_debug_selected_id = Some(trace_id);
+            w.ai_debug_test_busy = true;
+            w.ai_request_started_at = Some(started_at);
+            w.ai_cancel_token = Some(cancel_token.clone());
+            (w.project.summary.id.clone(), w.ai_fast_mode, started_at, cancel_token, trace)
+        };
+        cx.notify();
+
+        let req = AiChatRequest {
+            provider,
+            base_url,
+            api_key,
+            model,
+            temperature: 0.2,
+            max_tokens: None,
+            system_prompt: String::new(),
+            document_context: None,
+            history: vec![(
+                ChatRole::User,
+                "Reply with a single short sentence confirming streaming works.".to_string(),
+            )],
+            fast_mode,
+        };
+        let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = done.clone();
+        let cancel_bg = cancel_token.clone();
+        let trace_bg = trace.clone();
+        let bg = cx.background_executor().spawn(async move {
+            let res = send_ai_chat_streaming_traced(
+                &req,
+                Some(&cancel_bg),
+                Some(&trace_bg),
+                false,
+                &mut |_, _| {},
+            );
+            done_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            res
+        });
+        let poll_pid = project_id.clone();
+        let poll_done = done.clone();
+        let _poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(100)).await;
+                if poll_done.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let ok = this.update(cx, |this, cx| {
+                    let AppScreen::Workspace(w) = &mut this.screen else {
+                        return false;
+                    };
+                    if w.project.summary.id != poll_pid || !w.ai_debug_test_busy {
+                        return false;
+                    }
+                    cx.notify();
+                    true
+                });
+                if !matches!(ok, Ok(true)) {
+                    break;
+                }
+            }
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let _keep_poll = _poll;
+            let res = bg.await;
+            let _ = this.update(cx, |this, cx| {
+                let AppScreen::Workspace(w) = &mut this.screen else {
+                    return;
+                };
+                if w.project.summary.id != project_id {
+                    return;
+                }
+                w.ai_debug_test_busy = false;
+                w.ai_request_started_at = None;
+                w.ai_cancel_token = None;
+                w._ai_debug_task = None;
+                let elapsed = started_at.elapsed().as_millis();
+                match res {
+                    Ok(txt) => this.show_toast(
+                        format!("Stream test OK in {}ms ({} chars)", elapsed, txt.len()),
+                        cx,
+                    ),
+                    Err(e) => {
+                        if !cancel_token.is_cancelled() {
+                            this.show_toast(format!("Stream test failed: {e}"), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w._ai_debug_task = Some(task);
+        }
+    }
+
+    pub fn run_ai_debug_benchmark_models(&mut self, cx: &mut Context<Self>) {
+        let provider = self.settings.ai_provider;
+        let base_url = self.settings.resolved_ai_base_url();
+        let api_key = match self.storage.secure_store().get_api_key(provider) {
+            Ok(k) => k,
+            Err(e) => {
+                self.show_toast(format!("Could not read API key: {e}"), cx);
+                return;
+            }
+        };
+        if provider.requires_api_key() && api_key.is_none() {
+            self.show_toast("Configure an API key in Settings -> Models first", cx);
+            return;
+        }
+        let candidates: Vec<String> = {
+            let mut list = vec![self.settings.resolved_ai_model()];
+            if let Some(disc) = self.settings_discovered_models.get(&provider) {
+                for m in disc {
+                    let l = m.id.to_ascii_lowercase();
+                    if (l.contains("flash") || l.contains("mini") || l.contains("haiku"))
+                        && !list.contains(&m.id)
+                    {
+                        list.push(m.id.clone());
+                    }
+                    if list.len() >= 5 {
+                        break;
+                    }
+                }
+            } else {
+                let fallback: &[&str] = match provider {
+                    AiProvider::Gemini => &[
+                        "gemini-3.5-flash-lite",
+                        "gemini-3.5-flash",
+                        "gemini-3.6-flash",
+                        "gemini-flash-lite-latest",
+                    ],
+                    AiProvider::OpenAiCompatible => &["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"],
+                    AiProvider::Anthropic => &["claude-3-5-haiku-latest", "claude-sonnet-4-20250514"],
+                    AiProvider::Ollama => &["llama3.2"],
+                };
+                for f in fallback {
+                    let s = (*f).to_string();
+                    if !list.contains(&s) {
+                        list.push(s);
+                    }
+                    if list.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+            list
+        };
+        let project_id = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            if w.ai_debug_benchmark_busy {
+                return;
+            }
+            w.ai_debug_benchmark_busy = true;
+            w.ai_debug_benchmarks.clear();
+            w.project.summary.id.clone()
+        };
+        cx.notify();
+
+        let (tx, rx) = std::sync::mpsc::channel::<AiModelBenchmarkRow>();
+        cx.background_executor()
+            .spawn(async move {
+                // Also try discovering live models if list was small.
+                let mut probe_list = candidates;
+                if probe_list.len() < 4
+                    && let Ok(found) =
+                        fetch_available_models(provider, &base_url, api_key.as_deref())
+                {
+                    for m in found {
+                        let l = m.id.to_ascii_lowercase();
+                        if (l.contains("flash") || l.contains("mini") || l.contains("haiku"))
+                            && !probe_list.contains(&m.id)
+                        {
+                            probe_list.push(m.id);
+                        }
+                        if probe_list.len() >= 5 {
+                            break;
+                        }
+                    }
+                }
+                for m in probe_list {
+                    let row = probe_model_stream_benchmark(
+                        provider,
+                        &base_url,
+                        api_key.as_deref(),
+                        &m,
+                        false,
+                    );
+                    if tx.send(row).is_err() {
+                        break;
+                    }
+                }
+            })
+            .detach();
+
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(Duration::from_millis(120)).await;
+                let mut batch = Vec::new();
+                let mut disconnected = false;
+                loop {
+                    match rx.try_recv() {
+                        Ok(row) => batch.push(row),
+                        Err(std::sync::mpsc::TryRecvError::Empty) => break,
+                        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                            disconnected = true;
+                            break;
+                        }
+                    }
+                }
+                let ok = this.update(cx, |this, cx| {
+                    let AppScreen::Workspace(w) = &mut this.screen else {
+                        return false;
+                    };
+                    if w.project.summary.id != project_id {
+                        return false;
+                    }
+                    let mut changed = !batch.is_empty();
+                    w.ai_debug_benchmarks.extend(batch);
+                    if disconnected {
+                        w.ai_debug_benchmark_busy = false;
+                        changed = true;
+                    }
+                    if changed {
+                        cx.notify();
+                    }
+                    !disconnected
+                });
+                if !matches!(ok, Ok(true)) {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn enter_inline_ai_diff(
+        &mut self,
+        target_file: &str,
+        prompt: &str,
+        original_snapshot: &str,
+        base_revision: u64,
+        raw_response: &str,
+        source_chat_id: Option<String>,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let (latest_text, active_is_target) = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return false;
+            };
+            let active_is_target = matches!(
+                w.open_tabs.get(w.active_tab),
+                Some(OpenTab::File(f)) if f == target_file
+            );
+            let latest = if w.edit_revision != base_revision {
+                if active_is_target {
+                    let t = w.editor.read(cx).text().to_string();
+                    w.file_buffers.insert(target_file.to_string(), t.clone());
+                    t
+                } else {
+                    w.file_buffers
+                        .get(target_file)
+                        .cloned()
+                        .unwrap_or_else(|| original_snapshot.to_string())
+                }
+            } else {
+                original_snapshot.to_string()
+            };
+            (latest, active_is_target)
+        };
+
+        let parsed = parse_ai_latex_edit_response(&latest_text, raw_response);
+        let Some(proposed) = parsed.updated_latex else {
+            return false;
+        };
+        let norm_latest = latest_text.replace("\r\n", "\n");
+        let norm_proposed = proposed.replace("\r\n", "\n");
+        if norm_proposed == norm_latest {
+            return false;
+        }
+        let hunks = compute_diff_hunks(&norm_latest, &norm_proposed);
+        if hunks.is_empty() {
+            return false;
+        }
+        let total_hunks = hunks.len();
+
+        let should_compile = if let AppScreen::Workspace(w) = &mut self.screen {
+            let tab_idx = if let Some(idx) = w
+                .open_tabs
+                .iter()
+                .position(|t| matches!(t, OpenTab::File(f) if f == target_file))
+            {
+                idx
+            } else {
+                w.open_tabs.push(OpenTab::File(target_file.to_string()));
+                w.open_tabs.len() - 1
+            };
+            let switching_tab = !active_is_target;
+            w.active_tab = tab_idx;
+            w.file_buffers
+                .insert(target_file.to_string(), norm_proposed.clone());
+            w.outline = parse_outline(&norm_proposed);
+            w.stats = compute_stats(&norm_proposed);
+            w.ai_dock_status = None;
+            w.pending_ai_diff = Some(PendingAiDiff {
+                file_name: target_file.to_string(),
+                prompt: prompt.to_string(),
+                summary: parsed.summary,
+                raw_response: raw_response.to_string(),
+                original_text: norm_latest.clone(),
+                hunks: hunks.clone(),
+                total_hunks,
+                accepted_added: 0,
+                accepted_removed: 0,
+                rejected_hunks: 0,
+                source_chat_id,
+            });
+            w.editor.update(cx, |ed, cx| {
+                if switching_tab {
+                    ed.set_text(&norm_proposed, cx);
+                } else {
+                    ed.replace_text_preserving_view(&norm_proposed, true, false, cx);
+                }
+                ed.set_inline_diff(hunks, cx);
+            });
+            target_file.ends_with(".tex") || target_file == w.project.summary.active_main_file
+        } else {
+            false
+        };
+
+        if should_compile {
+            self.trigger_workspace_live_compile(cx);
+        }
+        true
+    }
+
+    fn ensure_diff_file_active(&mut self, file_name: &str, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let active_is_target = matches!(
+            w.open_tabs.get(w.active_tab),
+            Some(OpenTab::File(f)) if f == file_name
+        );
+        if active_is_target {
+            return;
+        }
+        if let Some(OpenTab::File(cur_f)) = w.open_tabs.get(w.active_tab).cloned()
+            && !is_image_file(&cur_f)
+        {
+            let cur_text = w.editor.read(cx).text().to_string();
+            w.file_buffers.insert(cur_f.clone(), cur_text.clone());
+            let _ = self
+                .storage
+                .save_file_text(&w.project.summary.id, &cur_f, &cur_text);
+        }
+        if let Some(idx) = w
+            .open_tabs
+            .iter()
+            .position(|t| matches!(t, OpenTab::File(f) if f == file_name))
+        {
+            w.active_tab = idx;
+        } else {
+            w.open_tabs.push(OpenTab::File(file_name.to_string()));
+            w.active_tab = w.open_tabs.len() - 1;
+        }
+        let target_text = w.file_buffers.get(file_name).cloned().unwrap_or_default();
+        let pending_hunks = w
+            .pending_ai_diff
+            .as_ref()
+            .filter(|d| d.file_name == file_name && !d.hunks.is_empty())
+            .map(|d| d.hunks.clone());
+        w.editor.update(cx, |ed, cx| {
+            ed.set_text(&target_text, cx);
+            if let Some(hunks) = pending_hunks {
+                ed.set_inline_diff(hunks, cx);
+            } else {
+                ed.clear_inline_diff(cx);
+            }
+        });
+        w.outline = parse_outline(&target_text);
+        w.stats = compute_stats(&target_text);
+    }
+
+    fn trigger_workspace_live_compile(&mut self, cx: &mut Context<Self>) {
+        let should_dispatch = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            w._preview_idle_task = None;
+            w._preview_render_task = None;
+            w.preview_render_inflight = None;
+            if !w.live_compile_inflight {
+                w.live_compile_inflight = true;
+                w.live_compile_pending = false;
+                true
+            } else {
+                w.live_compile_pending = true;
+                false
+            }
+        };
+        if should_dispatch {
+            self.dispatch_live_compile_and_render(cx);
+        }
+    }
+
+    pub fn navigate_diff_hunk(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let target_file = match &self.screen {
+            AppScreen::Workspace(w) => w.pending_ai_diff.as_ref().map(|d| d.file_name.clone()),
+            _ => None,
+        };
+        let Some(file_name) = target_file else {
+            return;
+        };
+        self.ensure_diff_file_active(&file_name, cx);
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.editor.update(cx, |ed, cx| {
+                let _ = ed.navigate_hunk(delta, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub fn accept_diff_hunk(&mut self, hunk_id: usize, cx: &mut Context<Self>) {
+        let finished = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            let Some(diff) = w.pending_ai_diff.as_mut() else {
+                return;
+            };
+            if let Some(h) = diff.hunks.iter().find(|h| h.id == hunk_id) {
+                diff.accepted_added += h.added_lines.len();
+                diff.accepted_removed += h.removed_lines.len();
+            } else {
+                return;
+            }
+            let remaining = accept_hunk_in_hunks(&diff.hunks, hunk_id);
+            diff.hunks = remaining.clone();
+            w.editor.update(cx, |ed, cx| {
+                if remaining.is_empty() {
+                    ed.clear_inline_diff(cx);
+                } else {
+                    ed.set_inline_diff(remaining, cx);
+                }
+            });
+            if diff.hunks.is_empty() {
+                w.pending_ai_diff.take()
+            } else {
+                None
+            }
+        };
+
+        if let Some(diff) = finished {
+            self.save_active_buffer(cx);
+            let accepted_any = diff.accepted_added > 0 || diff.accepted_removed > 0 || diff.rejected_hunks == 0;
+            let log_entry = format_change_log_message(
+                &diff.file_name,
+                accepted_any,
+                diff.accepted_added,
+                diff.accepted_removed,
+                &diff.summary,
+            );
+            self.record_change_log_entry(
+                diff.source_chat_id.as_deref(),
+                &diff.prompt,
+                &log_entry,
+            );
+            self.show_toast(
+                format!(
+                    "Finished reviewing {} (+{} / -{})",
+                    diff.file_name, diff.accepted_added, diff.accepted_removed
+                ),
+                cx,
+            );
+        }
+        cx.notify();
+    }
+
+    pub fn reject_diff_hunk(&mut self, hunk_id: usize, cx: &mut Context<Self>) {
+        let target_file = match &self.screen {
+            AppScreen::Workspace(w) => w.pending_ai_diff.as_ref().map(|d| d.file_name.clone()),
+            _ => None,
+        };
+        let Some(file_name) = target_file else {
+            return;
+        };
+        self.ensure_diff_file_active(&file_name, cx);
+
+        let (finished, should_compile) = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            let Some(diff) = w.pending_ai_diff.as_mut() else {
+                return;
+            };
+            let cur_text = w.editor.read(cx).text().to_string();
+            let Some((reverted, remaining)) = reject_hunk_in_text(&cur_text, &diff.hunks, hunk_id)
+            else {
+                return;
+            };
+            diff.rejected_hunks += 1;
+            diff.hunks = remaining.clone();
+            w.file_buffers.insert(file_name.clone(), reverted.clone());
+            w.outline = parse_outline(&reverted);
+            w.stats = compute_stats(&reverted);
+            w.edit_revision = w.edit_revision.wrapping_add(1);
+            w.editor.update(cx, |ed, cx| {
+                ed.replace_text_preserving_view(&reverted, false, false, cx);
+                if remaining.is_empty() {
+                    ed.clear_inline_diff(cx);
+                } else {
+                    ed.set_inline_diff(remaining, cx);
+                }
+            });
+            let is_tex = file_name.ends_with(".tex") || file_name == w.project.summary.active_main_file;
+            let done = if diff.hunks.is_empty() {
+                w.pending_ai_diff.take()
+            } else {
+                None
+            };
+            (done, is_tex)
+        };
+
+        if should_compile {
+            self.trigger_workspace_live_compile(cx);
+        }
+
+        if let Some(diff) = finished {
+            self.save_active_buffer(cx);
+            let accepted_any = diff.accepted_added > 0 || diff.accepted_removed > 0;
+            let log_entry = format_change_log_message(
+                &diff.file_name,
+                accepted_any,
+                diff.accepted_added,
+                diff.accepted_removed,
+                &diff.summary,
+            );
+            self.record_change_log_entry(
+                diff.source_chat_id.as_deref(),
+                &diff.prompt,
+                &log_entry,
+            );
+            let msg = if accepted_any {
+                format!(
+                    "Finished reviewing {} (+{} / -{}, {} rejected)",
+                    diff.file_name, diff.accepted_added, diff.accepted_removed, diff.rejected_hunks
+                )
+            } else {
+                "Discarded proposed changes".to_string()
+            };
+            self.show_toast(msg, cx);
+        }
+        cx.notify();
+    }
+
     pub fn accept_pending_ai_diff(&mut self, cx: &mut Context<Self>) {
+        let target_file = match &self.screen {
+            AppScreen::Workspace(w) => w.pending_ai_diff.as_ref().map(|d| d.file_name.clone()),
+            _ => None,
+        };
+        let Some(file_name) = target_file else {
+            return;
+        };
+        self.ensure_diff_file_active(&file_name, cx);
+
         let diff = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
             };
-            match w.pending_ai_diff.take() {
-                Some(d) => d,
-                None => return,
-            }
-        };
-
-        if let AppScreen::Workspace(w) = &mut self.screen {
-            if let Some(idx) = w
-                .open_tabs
-                .iter()
-                .position(|t| matches!(t, OpenTab::File(f) if f == &diff.file_name))
-            {
-                w.active_tab = idx;
-            } else {
-                w.open_tabs.push(OpenTab::File(diff.file_name.clone()));
-                w.active_tab = w.open_tabs.len() - 1;
-            }
-
-            let cur_len = w.editor.read(cx).text().len();
-            let proposed = diff.proposed_text.clone();
+            let Some(mut d) = w.pending_ai_diff.take() else {
+                return;
+            };
+            d.accepted_added += d.pending_added_lines();
+            d.accepted_removed += d.pending_removed_lines();
+            d.hunks.clear();
             w.editor.update(cx, |ed, cx| {
-                ed.replace_byte_range(0..cur_len, &proposed, true, cx);
+                ed.clear_inline_diff(cx);
             });
             w.ai_dock_status = None;
-        }
+            d
+        };
 
         self.save_active_buffer(cx);
         let log_entry = format_change_log_message(
             &diff.file_name,
             true,
-            diff.added_lines,
-            diff.removed_lines,
+            diff.accepted_added,
+            diff.accepted_removed,
             &diff.summary,
         );
         self.record_change_log_entry(
@@ -2329,7 +3463,7 @@ impl PrismApp {
         self.show_toast(
             format!(
                 "Applied changes to {} (+{} / -{})",
-                diff.file_name, diff.added_lines, diff.removed_lines
+                diff.file_name, diff.accepted_added, diff.accepted_removed
             ),
             cx,
         );
@@ -2337,23 +3471,49 @@ impl PrismApp {
     }
 
     pub fn reject_pending_ai_diff(&mut self, cx: &mut Context<Self>) {
-        let diff = {
+        let target_file = match &self.screen {
+            AppScreen::Workspace(w) => w.pending_ai_diff.as_ref().map(|d| d.file_name.clone()),
+            _ => None,
+        };
+        let Some(file_name) = target_file else {
+            return;
+        };
+        self.ensure_diff_file_active(&file_name, cx);
+
+        let (diff, should_compile) = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
             };
-            match w.pending_ai_diff.take() {
-                Some(d) => d,
-                None => return,
-            }
-        };
-        if let AppScreen::Workspace(w) = &mut self.screen {
+            let Some(mut d) = w.pending_ai_diff.take() else {
+                return;
+            };
+            let cur_text = w.editor.read(cx).text().to_string();
+            let reverted = reject_all_remaining_hunks(&cur_text, &d.hunks);
+            d.rejected_hunks += d.hunks.len();
+            d.hunks.clear();
+            w.file_buffers.insert(file_name.clone(), reverted.clone());
+            w.outline = parse_outline(&reverted);
+            w.stats = compute_stats(&reverted);
+            w.edit_revision = w.edit_revision.wrapping_add(1);
+            w.editor.update(cx, |ed, cx| {
+                ed.replace_text_preserving_view(&reverted, false, false, cx);
+                ed.clear_inline_diff(cx);
+            });
             w.ai_dock_status = None;
+            let is_tex = file_name.ends_with(".tex") || file_name == w.project.summary.active_main_file;
+            (d, is_tex)
+        };
+
+        self.save_active_buffer(cx);
+        if should_compile {
+            self.trigger_workspace_live_compile(cx);
         }
+        let accepted_any = diff.accepted_added > 0 || diff.accepted_removed > 0;
         let log_entry = format_change_log_message(
             &diff.file_name,
-            false,
-            diff.added_lines,
-            diff.removed_lines,
+            accepted_any,
+            diff.accepted_added,
+            diff.accepted_removed,
             &diff.summary,
         );
         self.record_change_log_entry(
@@ -2361,7 +3521,15 @@ impl PrismApp {
             &diff.prompt,
             &log_entry,
         );
-        self.show_toast("Discarded proposed changes", cx);
+        let msg = if accepted_any {
+            format!(
+                "Kept accepted hunks in {} (+{} / -{}, rejected rest)",
+                diff.file_name, diff.accepted_added, diff.accepted_removed
+            )
+        } else {
+            "Discarded proposed changes".to_string()
+        };
+        self.show_toast(msg, cx);
         cx.notify();
     }
 
@@ -2489,7 +3657,17 @@ impl PrismApp {
         };
 
         let settings = self.settings.clone();
-        let (project_id, target_file, original_text, last_prompt, request) = {
+        let (
+            project_id,
+            target_file,
+            original_text,
+            base_revision,
+            last_prompt,
+            request,
+            started_at,
+            cancel_token,
+            trace,
+        ) = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
             };
@@ -2526,13 +3704,38 @@ impl PrismApp {
                     file_name: target_file.clone(),
                     latex_source: source.clone(),
                     diagnostics: diags,
+                    selection_context: None,
                 })
             } else {
                 None
             };
 
+            let started_at = Instant::now();
+            let cancel_token = AiCancelToken::new();
+            let trace_id = next_ai_trace_id();
+            let trace = Arc::new(std::sync::Mutex::new(AiDebugTrace::new(
+                trace_id,
+                "Chat Tab",
+                provider,
+                model.clone(),
+                "",
+                "HTTP/2",
+                w.ai_fast_mode,
+                true,
+                &last_prompt,
+                0,
+                "",
+            )));
+            w.ai_debug_traces.insert(0, trace.clone());
+            w.ai_debug_traces.truncate(12);
+            w.ai_debug_selected_id = Some(trace_id);
             w.ai_pending_chat_id = Some(chat_id.clone());
+            w.ai_request_started_at = Some(started_at);
+            w.ai_cancel_token = Some(cancel_token.clone());
+            w.ai_streaming_chat_preview.clear();
             let pid = w.project.summary.id.clone();
+            let base_revision = w.edit_revision;
+            let fast_mode = w.ai_fast_mode;
             let req = AiChatRequest {
                 provider,
                 base_url,
@@ -2543,17 +3746,81 @@ impl PrismApp {
                 system_prompt: settings.ai_system_prompt,
                 document_context,
                 history,
+                fast_mode,
             };
-            (pid, target_file, source, last_prompt, req)
+            (
+                pid,
+                target_file,
+                source,
+                base_revision,
+                last_prompt,
+                req,
+                started_at,
+                cancel_token,
+                trace,
+            )
         };
 
         cx.notify();
 
+        let done_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let done_bg = done_flag.clone();
+        let cancel_bg = cancel_token.clone();
+        let trace_bg = trace.clone();
+        let stream_buf = Arc::new(std::sync::Mutex::new(String::new()));
+        let stream_bg = stream_buf.clone();
+        let bg_req = cx.background_executor().spawn(async move {
+            let res = send_ai_chat_streaming_traced(
+                &request,
+                Some(&cancel_bg),
+                Some(&trace_bg),
+                false,
+                &mut |_, text| {
+                    if let Ok(mut b) = stream_bg.lock() {
+                        b.clear();
+                        b.push_str(text);
+                    }
+                },
+            );
+            done_bg.store(true, std::sync::atomic::Ordering::SeqCst);
+            res
+        });
+
+        let poll_pid = project_id.clone();
+        let poll_cid = chat_id.clone();
+        let poll_done = done_flag.clone();
+        let poll_stream = stream_buf.clone();
+        let _poll = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
+                if poll_done.load(std::sync::atomic::Ordering::SeqCst) {
+                    break;
+                }
+                let snap = poll_stream.lock().ok().map(|b| b.clone()).unwrap_or_default();
+                let ok = this.update(cx, |this, cx| {
+                    let AppScreen::Workspace(w) = &mut this.screen else {
+                        return false;
+                    };
+                    if w.project.summary.id != poll_pid
+                        || w.ai_pending_chat_id.as_deref() != Some(poll_cid.as_str())
+                    {
+                        return false;
+                    }
+                    w.ai_streaming_chat_preview = snap;
+                    cx.notify();
+                    true
+                });
+                if !matches!(ok, Ok(true)) {
+                    break;
+                }
+            }
+        });
+
         let task = cx.spawn(async move |this, cx| {
-            let res = cx
-                .background_executor()
-                .spawn(async move { send_ai_latex_edit(&request) })
-                .await;
+            let _keep_poll = _poll;
+            let res = bg_req.await;
 
             let _ = this.update(cx, |this, cx| {
                 let AppScreen::Workspace(w) = &mut this.screen else {
@@ -2562,47 +3829,35 @@ impl PrismApp {
                 if w.project.summary.id != project_id {
                     return;
                 }
+                let cancelled = cancel_token.is_cancelled();
                 if w.ai_pending_chat_id.as_deref() == Some(chat_id.as_str()) {
                     w.ai_pending_chat_id = None;
                 }
+                w.ai_request_started_at = None;
+                w.ai_cancel_token = None;
+                w.ai_streaming_chat_preview.clear();
+                let _ = (started_at, &trace);
+                if cancelled {
+                    cx.notify();
+                    return;
+                }
                 match res {
                     Ok(raw) => {
-                        let parsed = parse_ai_latex_edit_response(&original_text, &raw);
-                        if let Some(proposed) = parsed.updated_latex
-                            && proposed.replace("\r\n", "\n")
-                                != original_text.replace("\r\n", "\n")
-                        {
-                            let diff_lines = compute_line_diff(&original_text, &proposed);
-                            let (added_lines, removed_lines) = diff_stats(&diff_lines);
-                            if let Some(idx) = w
-                                .open_tabs
-                                .iter()
-                                .position(|t| matches!(t, OpenTab::File(f) if f == &target_file))
-                            {
-                                w.active_tab = idx;
-                            } else {
-                                w.open_tabs.push(OpenTab::File(target_file.clone()));
-                                w.active_tab = w.open_tabs.len() - 1;
-                            }
-                            w.editor.update(cx, |ed, cx| ed.set_text(&original_text, cx));
-                            w.outline = parse_outline(&original_text);
-                            w.stats = compute_stats(&original_text);
-                            this.smooth_scrolls.get("ai-diff-scroll").reset();
-                            w.pending_ai_diff = Some(PendingAiDiff {
-                                file_name: target_file,
-                                prompt: last_prompt,
-                                summary: parsed.summary,
-                                proposed_text: proposed,
-                                diff_lines,
-                                added_lines,
-                                removed_lines,
-                                source_chat_id: Some(chat_id.clone()),
-                            });
-                            w.ai_dock_status = None;
-                        } else {
+                        let applied = this.enter_inline_ai_diff(
+                            &target_file,
+                            &last_prompt,
+                            &original_text,
+                            base_revision,
+                            &raw,
+                            Some(chat_id.clone()),
+                            cx,
+                        );
+                        if !applied {
+                            let parsed = parse_ai_latex_edit_response(&original_text, &raw);
                             let reply_text = parsed.reply_only.unwrap_or(parsed.summary);
-                            if let Some(thread) =
-                                w.project.meta.chats.iter_mut().find(|c| c.id == chat_id)
+                            if let AppScreen::Workspace(w) = &mut this.screen
+                                && let Some(thread) =
+                                    w.project.meta.chats.iter_mut().find(|c| c.id == chat_id)
                             {
                                 thread.messages.push(ChatMessage {
                                     role: ChatRole::Assistant,
@@ -2797,6 +4052,56 @@ impl PrismApp {
         self.show_toast("Restored version snapshot", cx);
     }
 
+    pub fn improve_resume_ats_with_ai(&mut self, cx: &mut Context<Self>) {
+        let prompt = {
+            let AppScreen::Workspace(w) = &self.screen else {
+                return;
+            };
+            let target_file = match w.open_tabs.get(w.active_tab) {
+                Some(OpenTab::File(f)) if !is_image_file(f) => f.clone(),
+                _ => w.project.summary.active_main_file.clone(),
+            };
+            let source = w
+                .file_buffers
+                .get(&target_file)
+                .cloned()
+                .unwrap_or_else(|| w.editor.read(cx).text().to_string());
+            let jd = w.ats_jd_input.read(cx).text().to_string();
+            let pages = w.cached_pages.len().max(1);
+            let report = crate::latex::ats::compute_ats_report(&source, &jd, pages);
+
+            let mut lines = vec![
+                format!(
+                    "Improve this LaTeX resume to maximize its ATS score (currently {}/100 - {}).",
+                    report.overall_score, report.grade_label
+                ),
+                "Rewrite weak or passive bullets using Google's XYZ formula (Accomplished X as measured by Y by doing Z) without inventing fake metrics—use concise placeholders like [X%] only where metrics are completely missing.".to_string(),
+                "Ensure clean single-column ATS-safe formatting, standard headings, and strong action verbs.".to_string(),
+            ];
+            if !report.top_suggestions.is_empty() {
+                lines.push("Prioritized fixes:".to_string());
+                for s in &report.top_suggestions {
+                    lines.push(format!("- {s}"));
+                }
+            }
+            if !report.missing_keywords.is_empty() {
+                let miss: Vec<&str> = report
+                    .missing_keywords
+                    .iter()
+                    .take(10)
+                    .map(String::as_str)
+                    .collect();
+                lines.push(format!(
+                    "Naturally integrate relevant missing job description keywords where truthful: {}.",
+                    miss.join(", ")
+                ));
+            }
+            lines.join("\n")
+        };
+
+        self.submit_inline_latex_edit(&prompt, None, cx);
+    }
+
     pub fn add_workspace_comment(&mut self, cx: &mut Context<Self>) {
         let AppScreen::Workspace(w) = &mut self.screen else {
             return;
@@ -2904,7 +4209,9 @@ impl PrismApp {
             return;
         }
         if let AppScreen::Workspace(w) = &mut self.screen {
-            if w.pdf_search_open {
+            if w.ai_dock_popover.is_some() {
+                w.ai_dock_popover = None;
+            } else if w.pdf_search_open {
                 w.pdf_search_open = false;
             } else {
                 w.preview_fullscreen = false;
@@ -2923,6 +4230,48 @@ impl PrismApp {
     fn on_focus_ai_dock(&mut self, _: &AppFocusAiDock, window: &mut Window, cx: &mut Context<Self>) {
         if let AppScreen::Workspace(w) = &self.screen {
             window.focus(&w.dock_input.focus_handle(cx));
+        }
+    }
+
+    fn on_open_settings(&mut self, _: &AppOpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.settings_open {
+            self.close_settings(cx);
+        } else {
+            self.open_settings(SettingsTab::General, window, cx);
+        }
+    }
+
+    fn on_ai_next_hunk(&mut self, _: &AppAiNextHunk, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            self.navigate_diff_hunk(1, cx);
+        }
+    }
+
+    fn on_ai_prev_hunk(&mut self, _: &AppAiPrevHunk, _: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_open {
+            self.navigate_diff_hunk(-1, cx);
+        }
+    }
+
+    fn on_ai_accept_all_diff(
+        &mut self,
+        _: &AppAiAcceptAllDiff,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_open {
+            self.accept_pending_ai_diff(cx);
+        }
+    }
+
+    fn on_ai_reject_all_diff(
+        &mut self,
+        _: &AppAiRejectAllDiff,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.settings_open {
+            self.reject_pending_ai_diff(cx);
         }
     }
 
@@ -3838,6 +5187,11 @@ impl PrismApp {
 
 impl Render for PrismApp {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if !self.pending_dropped_images.is_empty() {
+            for img in self.pending_dropped_images.drain(..) {
+                cx.drop_image(img, Some(window));
+            }
+        }
         if let AppScreen::Workspace(ws) = &mut self.screen {
             ws.ensure_preview_caches(cx);
             let (max_x, max_y) = ws.preview_scroll_bounds(window, cx);
@@ -3849,7 +5203,7 @@ impl Render for PrismApp {
         let window_height = f32::from(window.bounds().size.height);
         let main_view = match &self.screen {
             AppScreen::Dashboard => render_dashboard(self, cx),
-            AppScreen::Workspace(ws) => render_workspace(self, ws, window_width, cx),
+            AppScreen::Workspace(ws) => render_workspace(self, ws, window, window_width, cx),
         };
 
         let overlay = match &self.screen {
@@ -3860,11 +5214,15 @@ impl Render for PrismApp {
         let modal_el = render_modal(self, cx);
         let settings_el = render_settings_modal(self, window_width, window_height, cx);
         let toast_text = self.toast.clone();
-        let (light_top_right, controls_top, controls_right) = match &self.screen {
-            AppScreen::Dashboard => (false, 26.0, 20.0),
-            AppScreen::Workspace(ws) => {
-                let is_pdf_top_right = !ws.tools_open || ws.preview_fullscreen;
-                (is_pdf_top_right, 20.0, 16.0)
+        let (light_top_right, controls_top, controls_right) = if self.settings_open {
+            (false, 18.0, 16.0)
+        } else {
+            match &self.screen {
+                AppScreen::Dashboard => (false, 26.0, 20.0),
+                AppScreen::Workspace(ws) => {
+                    let is_pdf_top_right = !ws.tools_open || ws.preview_fullscreen;
+                    (is_pdf_top_right, 20.0, 16.0)
+                }
             }
         };
 
@@ -3876,6 +5234,11 @@ impl Render for PrismApp {
             .on_action(cx.listener(Self::on_close_overlay))
             .on_action(cx.listener(Self::on_save_shortcut))
             .on_action(cx.listener(Self::on_focus_ai_dock))
+            .on_action(cx.listener(Self::on_open_settings))
+            .on_action(cx.listener(Self::on_ai_next_hunk))
+            .on_action(cx.listener(Self::on_ai_prev_hunk))
+            .on_action(cx.listener(Self::on_ai_accept_all_diff))
+            .on_action(cx.listener(Self::on_ai_reject_all_diff))
             .on_action(cx.listener(Self::on_zoom_fit))
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))

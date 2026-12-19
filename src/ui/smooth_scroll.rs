@@ -42,6 +42,7 @@ impl SmoothScrollHandle {
         self.inner.borrow().handle.clone()
     }
 
+    #[allow(dead_code)]
     pub fn reset(&self) {
         let mut inner = self.inner.borrow_mut();
         inner.target_y = None;

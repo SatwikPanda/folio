@@ -5,22 +5,32 @@ use std::sync::Arc;
 use gpui::{App, Bounds, Pixels, RenderImage, Window};
 use image::{Frame, RgbaImage};
 
-/// User-configurable settings for the bottom progressive Gaussian blur in the PDF preview.
+/// Which viewport edge carries maximum blur strength for a progressive blur strip.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum BlurEdge {
+    /// Sharp/feathered at the top (`y = 0`), maximum blur at the bottom (`y = out_h - 1`).
+    #[default]
+    Bottom,
+    /// Maximum blur at the top (`y = 0`), sharp/feathered at the bottom (`y = out_h - 1`).
+    Top,
+}
+
+/// User-configurable settings for progressive Gaussian blur overlays.
 ///
 /// Adjust these fields (or start from [`Self::pure_optical`], [`Self::subtle`], or
 /// [`Self::strong`]) to tune the blur height, radius ramp, quality, performance, and frost tint.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ProgressiveBlurConfig {
-    /// Master toggle for the bottom progressive blur overlay.
+    /// Master toggle for the progressive blur overlay.
     pub enabled: bool,
-    /// Height of the blur region anchored to the bottom of the preview pane (logical px).
+    /// Height of the blur region anchored to the viewport edge (logical px).
     pub height_px: f32,
-    /// Minimum Gaussian blur sigma (px) at the top edge of the blur region.
+    /// Minimum Gaussian blur sigma (px) at the feathered/sharp edge of the blur region.
     pub min_sigma: f32,
-    /// Maximum Gaussian blur sigma (px) at the bottom edge of the blur region.
+    /// Maximum Gaussian blur sigma (px) at the anchored maximum-blur edge.
     pub max_sigma: f32,
-    /// Nonlinear ramp exponent for sigma growth from top (`t=0`) to bottom (`t=1`).
-    /// `1.0` is linear; `> 1.0` keeps the top gentle and accelerates blur toward the bottom.
+    /// Nonlinear ramp exponent for sigma growth from sharp edge (`t=0`) to blur edge (`t=1`).
+    /// `1.0` is linear; `> 1.0` keeps the sharp side gentle and accelerates blur toward the edge.
     pub curve_exponent: f32,
     /// Number of separable box-blur passes per Gaussian approximation (3 gives <1% Gaussian error).
     pub box_passes: usize,
@@ -28,12 +38,14 @@ pub struct ProgressiveBlurConfig {
     pub pyramid_levels: usize,
     /// Integer downsampling factor for the blur pyramid (`1` = full 1x logical res, `2` = half res).
     pub downsample: u32,
-    /// Soft alpha feather height (logical px) at the very top edge of the blur region.
+    /// Soft alpha feather height (logical px) along the sharp edge of the blur region.
     pub edge_feather_px: f32,
-    /// Optional subtle frost tint color (`0xRRGGBB`) blended progressively toward the bottom.
+    /// Optional subtle frost tint color (`0xRRGGBB`) blended progressively toward the blur edge.
     pub tint_rgb: u32,
-    /// Maximum opacity of `tint_rgb` at the bottom edge (`0.0` = pure optical blur, no tint).
+    /// Maximum opacity of `tint_rgb` at the blur edge (`0.0` = pure optical blur, no tint).
     pub tint_opacity: f32,
+    /// Anchored edge orientation (`Bottom` for bottom overlays, `Top` for top overlays).
+    pub edge: BlurEdge,
 }
 
 impl Default for ProgressiveBlurConfig {
@@ -50,6 +62,7 @@ impl Default for ProgressiveBlurConfig {
             edge_feather_px: 26.0,
             tint_rgb: 0xf5f5f7,
             tint_opacity: 0.14,
+            edge: BlurEdge::Bottom,
         }
     }
 }
@@ -98,6 +111,7 @@ impl ProgressiveBlurConfig {
         self.edge_feather_px.to_bits().hash(hasher);
         self.tint_rgb.hash(hasher);
         self.tint_opacity.to_bits().hash(hasher);
+        self.edge.hash(hasher);
     }
 
     /// Returns a 64-bit hash representing this configuration.
@@ -377,6 +391,14 @@ pub fn fast_gaussian_blur_bgra(
         return src[..expected_len].to_vec();
     }
 
+    if w.saturating_mul(h) >= 4096
+        && sigma >= 0.25
+        && let Some(gpu_out) =
+            crate::render::gpu_blur::gpu_gaussian_blur_bgra(&src[..expected_len], w, h, sigma, 1.0)
+    {
+        return gpu_out;
+    }
+
     let boxes = boxes_for_gauss(sigma, passes);
     let mut buf_a = src[..expected_len].to_vec();
     let mut buf_b = vec![0u8; expected_len];
@@ -643,20 +665,8 @@ fn composite_progressive_blur_strip_opt(
     let row_bytes = out_w * 4;
 
     for oy in 0..out_h {
-        let t = if out_h <= 1 {
-            1.0
-        } else {
-            (oy as f32) / ((out_h - 1) as f32)
-        };
+        let (t, alpha_u8) = progressive_ramp_and_alpha(oy, out_h, feather_rows, config.edge);
         let target_sigma = min_sigma + (max_sigma - min_sigma) * t.powf(curve);
-
-        let alpha_norm = if feather_rows <= 0.5 {
-            1.0
-        } else {
-            let u = ((oy as f32) / feather_rows).clamp(0.0, 1.0);
-            u * u * (3.0 - 2.0 * u)
-        };
-        let alpha_u8 = (alpha_norm * 255.0).round().clamp(0.0, 255.0) as u8;
         let tint_a = tint_max_a * t.powf(curve);
         let inv_tint_a = 1.0 - tint_a;
 
@@ -831,6 +841,38 @@ pub fn composite_progressive_blur_strip_from_bases(
     (out_w, out_h, blurred)
 }
 
+#[inline]
+fn progressive_ramp_and_alpha(
+    oy: usize,
+    out_h: usize,
+    feather_rows: f32,
+    edge: BlurEdge,
+) -> (f32, u8) {
+    let denom = (out_h.saturating_sub(1)).max(1) as f32;
+    let (t, dist_from_sharp_edge) = match edge {
+        BlurEdge::Bottom => {
+            let t = if out_h <= 1 { 1.0 } else { oy as f32 / denom };
+            (t, oy as f32)
+        }
+        BlurEdge::Top => {
+            let t = if out_h <= 1 {
+                1.0
+            } else {
+                1.0 - (oy as f32 / denom)
+            };
+            (t, (out_h - 1 - oy) as f32)
+        }
+    };
+    let alpha_norm = if feather_rows <= 0.5 {
+        1.0
+    } else {
+        let u = (dist_from_sharp_edge / feather_rows).clamp(0.0, 1.0);
+        u * u * (3.0 - 2.0 * u)
+    };
+    let alpha_u8 = (alpha_norm * 255.0).round().clamp(0.0, 255.0) as u8;
+    (t, alpha_u8)
+}
+
 /// Builds a Gaussian scale-space pyramid and interpolates per-row to produce a continuous
 /// progressive Gaussian blur over `out_h` output rows (cropping `pad_rows` from top/bottom).
 pub fn apply_progressive_gaussian_blur(
@@ -843,6 +885,14 @@ pub fn apply_progressive_gaussian_blur(
 ) -> Vec<u8> {
     if w == 0 || out_h == 0 || full_h < pad_rows + out_h {
         return Vec::new();
+    }
+
+    if w.saturating_mul(out_h) >= 4096
+        && let Some(gpu_out) = crate::render::gpu_blur::gpu_progressive_blur_strip(
+            src_bgra, w, full_h, pad_rows, out_h, config,
+        )
+    {
+        return gpu_out;
     }
 
     let ds = config.downsample.max(1) as f32;
@@ -893,11 +943,7 @@ pub fn apply_progressive_gaussian_blur(
 
     for oy in 0..out_h {
         let sy = oy + pad_rows;
-        let t = if out_h <= 1 {
-            1.0
-        } else {
-            (oy as f32) / ((out_h - 1) as f32)
-        };
+        let (t, alpha_u8) = progressive_ramp_and_alpha(oy, out_h, feather_rows, config.edge);
         let target_sigma = min_sigma + (max_sigma - min_sigma) * t.powf(curve);
 
         let mut lo = 0usize;
@@ -912,13 +958,6 @@ pub fn apply_progressive_gaussian_blur(
             0.0
         };
 
-        let alpha_norm = if feather_rows <= 0.5 {
-            1.0
-        } else {
-            let u = ((oy as f32) / feather_rows).clamp(0.0, 1.0);
-            u * u * (3.0 - 2.0 * u)
-        };
-        let alpha_u8 = (alpha_norm * 255.0).round().clamp(0.0, 255.0) as u8;
         let tint_a = tint_max_a * t.powf(curve);
         let inv_tint_a = 1.0 - tint_a;
 
@@ -947,6 +986,218 @@ pub fn apply_progressive_gaussian_blur(
     }
 
     out
+}
+
+/// Captures the active window's client area, downsamples it 3x, applies a smooth Gaussian
+/// blur, and darkens it toward black so modal overlays float over a real frosted backdrop.
+///
+/// Returns `None` on non-Windows platforms or if the window capture fails/is blank.
+pub fn capture_blurred_window_backdrop(sigma: f32, darken_alpha: f32) -> Option<Arc<RenderImage>> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::ffi::c_void;
+        use std::ptr::null_mut;
+
+        type Hwnd = *mut c_void;
+        type Hdc = *mut c_void;
+        type Hbitmap = *mut c_void;
+        type Hgdiobj = *mut c_void;
+
+        #[repr(C)]
+        struct Rect {
+            left: i32,
+            top: i32,
+            right: i32,
+            bottom: i32,
+        }
+
+        #[repr(C)]
+        struct BitmapInfoHeader {
+            bi_size: u32,
+            bi_width: i32,
+            bi_height: i32,
+            bi_planes: u16,
+            bi_bit_count: u16,
+            bi_compression: u32,
+            bi_size_image: u32,
+            bi_x_pels_per_meter: i32,
+            bi_y_pels_per_meter: i32,
+            bi_clr_used: u32,
+            bi_clr_important: u32,
+        }
+
+        #[repr(C)]
+        struct BitmapInfo {
+            bmi_header: BitmapInfoHeader,
+            bmi_colors: [u32; 1],
+        }
+
+        const BI_RGB: u32 = 0;
+        const DIB_RGB_COLORS: u32 = 0;
+        const PW_CLIENTONLY: u32 = 0x1;
+        const PW_RENDERFULLCONTENT: u32 = 0x2;
+
+        #[link(name = "user32")]
+        unsafe extern "system" {
+            fn GetActiveWindow() -> Hwnd;
+            fn GetClientRect(hwnd: Hwnd, lp_rect: *mut Rect) -> i32;
+            fn PrintWindow(hwnd: Hwnd, hdc_blt: Hdc, n_flags: u32) -> i32;
+        }
+
+        #[link(name = "gdi32")]
+        unsafe extern "system" {
+            fn CreateCompatibleDC(hdc: Hdc) -> Hdc;
+            fn DeleteDC(hdc: Hdc) -> i32;
+            fn CreateDIBSection(
+                hdc: Hdc,
+                pbmi: *const BitmapInfo,
+                usage: u32,
+                ppv_bits: *mut *mut c_void,
+                h_section: *mut c_void,
+                offset: u32,
+            ) -> Hbitmap;
+            fn SelectObject(hdc: Hdc, h: Hgdiobj) -> Hgdiobj;
+            fn DeleteObject(ho: Hgdiobj) -> i32;
+            fn GdiFlush() -> i32;
+        }
+
+        unsafe {
+            let hwnd = GetActiveWindow();
+            if hwnd.is_null() {
+                return None;
+            }
+            let mut rc = Rect {
+                left: 0,
+                top: 0,
+                right: 0,
+                bottom: 0,
+            };
+            if GetClientRect(hwnd, &mut rc) == 0 {
+                return None;
+            }
+            let w = (rc.right - rc.left).max(0) as usize;
+            let h = (rc.bottom - rc.top).max(0) as usize;
+            if w < 16 || h < 16 {
+                return None;
+            }
+
+            let hdc = CreateCompatibleDC(null_mut());
+            if hdc.is_null() {
+                return None;
+            }
+
+            let bmi = BitmapInfo {
+                bmi_header: BitmapInfoHeader {
+                    bi_size: std::mem::size_of::<BitmapInfoHeader>() as u32,
+                    bi_width: w as i32,
+                    bi_height: -(h as i32), // top-down DIB
+                    bi_planes: 1,
+                    bi_bit_count: 32,
+                    bi_compression: BI_RGB,
+                    bi_size_image: 0,
+                    bi_x_pels_per_meter: 0,
+                    bi_y_pels_per_meter: 0,
+                    bi_clr_used: 0,
+                    bi_clr_important: 0,
+                },
+                bmi_colors: [0],
+            };
+
+            let mut bits_void: *mut c_void = null_mut();
+            let hbmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits_void, null_mut(), 0);
+            if hbmp.is_null() || bits_void.is_null() {
+                DeleteDC(hdc);
+                return None;
+            }
+
+            let old_bmp = SelectObject(hdc, hbmp);
+            let printed = PrintWindow(hwnd, hdc, PW_CLIENTONLY | PW_RENDERFULLCONTENT);
+            GdiFlush();
+
+            let captured = if printed != 0 {
+                let byte_len = w * h * 4;
+                let src = std::slice::from_raw_parts(bits_void as *const u8, byte_len);
+                // Reject blank captures (e.g. minimized or restricted GPU surface).
+                let has_content = src
+                    .chunks_exact(4)
+                    .step_by(97)
+                    .any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0);
+                if has_content {
+                    let ds = 2usize;
+                    let dw = (w / ds).max(1);
+                    let dh = (h / ds).max(1);
+                    let mut down = vec![0u8; dw * dh * 4];
+                    for dy in 0..dh {
+                        let sy0 = dy * ds;
+                        let sy1 = (sy0 + ds).min(h);
+                        for dx in 0..dw {
+                            let sx0 = dx * ds;
+                            let sx1 = (sx0 + ds).min(w);
+                            let mut sb = 0u32;
+                            let mut sg = 0u32;
+                            let mut sr = 0u32;
+                            let mut cnt = 0u32;
+                            for sy in sy0..sy1 {
+                                let row_off = sy * w * 4;
+                                for sx in sx0..sx1 {
+                                    let idx = row_off + sx * 4;
+                                    sb += src[idx] as u32;
+                                    sg += src[idx + 1] as u32;
+                                    sr += src[idx + 2] as u32;
+                                    cnt += 1;
+                                }
+                            }
+                            let cnt = cnt.max(1);
+                            let di = (dy * dw + dx) * 4;
+                            down[di] = (sb / cnt) as u8;
+                            down[di + 1] = (sg / cnt) as u8;
+                            down[di + 2] = (sr / cnt) as u8;
+                            down[di + 3] = 255;
+                        }
+                    }
+
+                    let keep = (1.0 - darken_alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+                    let blurred = if let Some(gpu_out) =
+                        crate::render::gpu_blur::gpu_gaussian_blur_bgra(
+                            &down,
+                            dw,
+                            dh,
+                            sigma.max(0.5),
+                            keep,
+                        ) {
+                        gpu_out
+                    } else {
+                        let mut cpu_out =
+                            fast_gaussian_blur_bgra(&down, dw, dh, sigma.max(0.5), 3);
+                        for px in cpu_out.chunks_exact_mut(4) {
+                            px[0] = (px[0] as f32 * keep).round().clamp(0.0, 255.0) as u8;
+                            px[1] = (px[1] as f32 * keep).round().clamp(0.0, 255.0) as u8;
+                            px[2] = (px[2] as f32 * keep).round().clamp(0.0, 255.0) as u8;
+                            px[3] = 255;
+                        }
+                        cpu_out
+                    };
+                    RgbaImage::from_raw(dw as u32, dh as u32, blurred)
+                        .map(|buf| Arc::new(RenderImage::new(vec![Frame::new(buf)])))
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            SelectObject(hdc, old_bmp);
+            DeleteObject(hbmp);
+            DeleteDC(hdc);
+            captured
+        }
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (sigma, darken_alpha);
+        None
+    }
 }
 
 #[cfg(test)]
@@ -1038,6 +1289,53 @@ mod tests {
         assert!(
             bottom_center > top_center + 40,
             "expected stronger diffusion at bottom: top={top_center}, bottom={bottom_center}"
+        );
+    }
+
+    #[test]
+    fn blur_edge_top_and_bottom_feather_and_ramp_correctly() {
+        let w = 48usize;
+        let pad_rows = 12usize;
+        let out_h = 60usize;
+        let full_h = out_h + pad_rows * 2;
+        let mut src = vec![255u8; w * full_h * 4];
+        for y in 0..full_h {
+            for x in 22..26 {
+                let i = (y * w + x) * 4;
+                src[i] = 0;
+                src[i + 1] = 0;
+                src[i + 2] = 0;
+            }
+        }
+
+        let bottom_cfg = ProgressiveBlurConfig {
+            downsample: 1,
+            edge_feather_px: 12.0,
+            tint_opacity: 0.0,
+            min_sigma: 0.5,
+            max_sigma: 8.0,
+            edge: BlurEdge::Bottom,
+            ..ProgressiveBlurConfig::default()
+        };
+        let bottom_out =
+            apply_progressive_gaussian_blur(&src, w, full_h, pad_rows, out_h, &bottom_cfg);
+        assert_eq!(bottom_out[3], 0);
+        assert_eq!(bottom_out[((out_h - 1) * w + 24) * 4 + 3], 255);
+
+        let top_cfg = ProgressiveBlurConfig {
+            edge: BlurEdge::Top,
+            ..bottom_cfg
+        };
+        assert_ne!(bottom_cfg.config_hash(), top_cfg.config_hash());
+        let top_out = apply_progressive_gaussian_blur(&src, w, full_h, pad_rows, out_h, &top_cfg);
+        assert_eq!(top_out[3], 255);
+        assert_eq!(top_out[((out_h - 1) * w + 24) * 4 + 3], 0);
+
+        let top_center = top_out[(2 * w + 24) * 4];
+        let bottom_center = top_out[((out_h - 3) * w + 24) * 4];
+        assert!(
+            top_center > bottom_center + 40,
+            "expected stronger diffusion at top: top={top_center}, bottom={bottom_center}"
         );
     }
 

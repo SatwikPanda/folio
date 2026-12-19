@@ -50,9 +50,11 @@ pub enum SidebarTab {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolsTab {
     ProjectInfo,
+    AtsScore,
     Versions,
     Comments,
     Logs,
+    AiDebug,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -366,6 +368,10 @@ impl AiProvider {
     }
 }
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -374,6 +380,8 @@ pub struct AppSettings {
     pub default_page_size: PageSize,
     pub default_preview_layout: PreviewLayout,
     pub default_word_wrap: bool,
+    #[serde(default = "default_true")]
+    pub editor_progressive_blur: bool,
 
     // AI settings (API keys are NEVER stored in AppSettings / settings.json)
     pub ai_provider: AiProvider,
@@ -397,6 +405,7 @@ impl Default for AppSettings {
             default_page_size: PageSize::Letter,
             default_preview_layout: PreviewLayout::Segmented,
             default_word_wrap: false,
+            editor_progressive_blur: true,
             ai_provider: AiProvider::Gemini,
             ai_model: String::new(),
             ai_base_url: String::new(),

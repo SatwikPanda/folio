@@ -1,9 +1,14 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
 use crate::models::{AiProvider, ChatRole};
 
 const MAX_DOC_CONTEXT_BYTES: usize = 48_000;
+const MAX_CHUNK_LOG_ENTRIES: usize = 64;
+const MAX_RAW_EXCERPT_BYTES: usize = 4096;
+const MAX_STREAM_PREVIEW_BYTES: usize = 2048;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HttpTimeouts {
@@ -69,6 +74,8 @@ pub struct AiDocumentContext {
     pub file_name: String,
     pub latex_source: String,
     pub diagnostics: Vec<String>,
+    /// Optional 1-based `(start_line, end_line, selected_text)` attached from editor selection.
+    pub selection_context: Option<(usize, usize, String)>,
 }
 
 #[derive(Debug, Clone)]
@@ -82,6 +89,410 @@ pub struct AiChatRequest {
     pub system_prompt: String,
     pub document_context: Option<AiDocumentContext>,
     pub history: Vec<(ChatRole, String)>,
+    /// When `true` ("Fast" mode), minimizes provider reasoning/thinking overhead for low TTFT.
+    pub fast_mode: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AiRequestPhase {
+    Connecting,
+    Sending,
+    WaitingHeaders,
+    Thinking,
+    Streaming,
+    Completed,
+    Cancelled,
+    Failed,
+}
+
+impl AiRequestPhase {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Connecting => "Connecting",
+            Self::Sending => "Sending",
+            Self::WaitingHeaders => "Waiting for model",
+            Self::Thinking => "Thinking",
+            Self::Streaming => "Streaming",
+            Self::Completed => "Completed",
+            Self::Cancelled => "Cancelled",
+            Self::Failed => "Failed",
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        matches!(
+            self,
+            Self::Connecting
+                | Self::Sending
+                | Self::WaitingHeaders
+                | Self::Thinking
+                | Self::Streaming
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AiChunkLogEntry {
+    pub at_ms: u64,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct AiDebugTrace {
+    pub id: u64,
+    pub timestamp: String,
+    pub source: String,
+    pub provider: AiProvider,
+    pub model: String,
+    /// Full endpoint URL WITHOUT any API key or secret query params.
+    pub endpoint_url: String,
+    pub http_protocol: String,
+    pub fast_mode: bool,
+    pub streaming: bool,
+    pub request_bytes: usize,
+    pub prompt_preview: String,
+    /// Sanitized JSON request body (never contains API keys).
+    pub request_payload_sanitized: String,
+    pub phase: AiRequestPhase,
+    pub http_status: Option<u32>,
+    pub connect_ms: Option<u64>,
+    pub send_ms: Option<u64>,
+    pub headers_ms: Option<u64>,
+    pub first_chunk_ms: Option<u64>,
+    pub first_thought_ms: Option<u64>,
+    pub ttft_ms: Option<u64>,
+    pub total_ms: Option<u64>,
+    pub raw_bytes_received: usize,
+    pub sse_events_received: usize,
+    pub thought_chars: usize,
+    pub output_chars: usize,
+    pub chars_per_sec: f32,
+    pub stream_preview: String,
+    pub chunk_log: Vec<AiChunkLogEntry>,
+    pub raw_response_excerpt: String,
+    pub error: Option<String>,
+    pub hunks_produced: Option<usize>,
+}
+
+impl AiDebugTrace {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        id: u64,
+        source: impl Into<String>,
+        provider: AiProvider,
+        model: impl Into<String>,
+        endpoint_url: impl Into<String>,
+        http_protocol: impl Into<String>,
+        fast_mode: bool,
+        streaming: bool,
+        prompt_preview: impl Into<String>,
+        request_bytes: usize,
+        request_payload_sanitized: impl Into<String>,
+    ) -> Self {
+        let prompt_raw = prompt_preview.into();
+        let prompt_short = truncate_utf8_prefix(prompt_raw.trim(), 160).to_string();
+        let ts = chrono::Local::now().format("%H:%M:%S").to_string();
+        Self {
+            id,
+            timestamp: ts,
+            source: source.into(),
+            provider,
+            model: model.into(),
+            endpoint_url: endpoint_url.into(),
+            http_protocol: http_protocol.into(),
+            fast_mode,
+            streaming,
+            request_bytes,
+            prompt_preview: prompt_short,
+            request_payload_sanitized: request_payload_sanitized.into(),
+            phase: AiRequestPhase::Connecting,
+            http_status: None,
+            connect_ms: None,
+            send_ms: None,
+            headers_ms: None,
+            first_chunk_ms: None,
+            first_thought_ms: None,
+            ttft_ms: None,
+            total_ms: None,
+            raw_bytes_received: 0,
+            sse_events_received: 0,
+            thought_chars: 0,
+            output_chars: 0,
+            chars_per_sec: 0.0,
+            stream_preview: String::new(),
+            chunk_log: Vec::new(),
+            raw_response_excerpt: String::new(),
+            error: None,
+            hunks_produced: None,
+        }
+    }
+
+    pub fn push_chunk_log(&mut self, at_ms: u64, summary: impl Into<String>) {
+        if self.chunk_log.len() >= MAX_CHUNK_LOG_ENTRIES {
+            // Keep first 16 + most recent entries for compact timeline.
+            self.chunk_log.remove(16);
+        }
+        self.chunk_log.push(AiChunkLogEntry {
+            at_ms,
+            summary: summary.into(),
+        });
+    }
+
+    pub fn append_raw_excerpt(&mut self, text: &str) {
+        if self.raw_response_excerpt.len() >= MAX_RAW_EXCERPT_BYTES {
+            return;
+        }
+        let remain = MAX_RAW_EXCERPT_BYTES - self.raw_response_excerpt.len();
+        self.raw_response_excerpt
+            .push_str(truncate_utf8_prefix(text, remain));
+    }
+
+    pub fn update_stream_preview(&mut self, full_output: &str) {
+        if full_output.len() <= MAX_STREAM_PREVIEW_BYTES {
+            self.stream_preview = full_output.to_string();
+        } else {
+            let mut start = full_output.len() - MAX_STREAM_PREVIEW_BYTES;
+            while start < full_output.len() && !full_output.is_char_boundary(start) {
+                start += 1;
+            }
+            self.stream_preview = format!("...{}", &full_output[start..]);
+        }
+    }
+
+    pub fn recompute_speed(&mut self, elapsed_ms: u64) {
+        let base_ms = self.ttft_ms.unwrap_or(0);
+        let raw_stream_ms = elapsed_ms.saturating_sub(base_ms);
+        // When all SSE events arrive in one burst (<50ms after TTFT), use total elapsed time
+        // so we show realistic end-to-end throughput instead of dividing by 1ms.
+        let denom_ms = if raw_stream_ms >= 50 {
+            raw_stream_ms
+        } else {
+            elapsed_ms.max(1)
+        };
+        if self.output_chars > 0 {
+            self.chars_per_sec = (self.output_chars as f32 * 1000.0) / denom_ms as f32;
+        }
+    }
+
+    pub fn status_summary(&self, elapsed_ms: u64) -> String {
+        let secs = elapsed_ms as f32 / 1000.0;
+        match self.phase {
+            AiRequestPhase::Connecting => format!("Connecting... {secs:.1}s"),
+            AiRequestPhase::Sending => format!("Sending prompt... {secs:.1}s"),
+            AiRequestPhase::WaitingHeaders => {
+                if elapsed_ms >= 12_000 {
+                    format!("Slow response from {} · {secs:.1}s", self.model)
+                } else {
+                    format!("Waiting for {}... {secs:.1}s", self.model)
+                }
+            }
+            AiRequestPhase::Thinking => {
+                if self.thought_chars > 0 {
+                    format!("Thinking... {secs:.1}s · {} thought chars", self.thought_chars)
+                } else if let Some(st) = self.http_status {
+                    format!("Thinking... {secs:.1}s (HTTP {st})")
+                } else {
+                    format!("Thinking... {secs:.1}s")
+                }
+            }
+            AiRequestPhase::Streaming => {
+                let ttft_part = self
+                    .ttft_ms
+                    .map(|t| format!(" · TTFT {:.1}s", t as f32 / 1000.0))
+                    .unwrap_or_default();
+                let cps = if self.chars_per_sec >= 1.0 {
+                    format!(" ({:.0} c/s)", self.chars_per_sec)
+                } else {
+                    String::new()
+                };
+                format!("Streaming... {secs:.1}s · {} chars{cps}{ttft_part}", self.output_chars)
+            }
+            AiRequestPhase::Completed => {
+                let total = self.total_ms.unwrap_or(elapsed_ms) as f32 / 1000.0;
+                let ttft = self
+                    .ttft_ms
+                    .map(|t| format!("TTFT {:.2}s · ", t as f32 / 1000.0))
+                    .unwrap_or_default();
+                format!("Done · {ttft}{total:.2}s · {} chars", self.output_chars)
+            }
+            AiRequestPhase::Cancelled => format!("Cancelled after {secs:.1}s"),
+            AiRequestPhase::Failed => format!(
+                "Failed ({secs:.1}s): {}",
+                self.error.as_deref().unwrap_or("unknown error")
+            ),
+        }
+    }
+
+    pub fn format_report(&self) -> String {
+        let mut out = String::new();
+        out.push_str(&format!(
+            "=== Prism Local AI Debug Trace #{} ({}) ===\n",
+            self.id, self.timestamp
+        ));
+        out.push_str(&format!("Source: {}\n", self.source));
+        out.push_str(&format!(
+            "Provider: {} | Model: {} | Mode: {}\n",
+            self.provider.label(),
+            self.model,
+            if self.fast_mode { "Fast" } else { "Reason" }
+        ));
+        out.push_str(&format!(
+            "Endpoint: {} ({}, streaming={})\n",
+            self.endpoint_url, self.http_protocol, self.streaming
+        ));
+        out.push_str(&format!(
+            "Phase: {} | HTTP Status: {}\n",
+            self.phase.label(),
+            self.http_status
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| "-".to_string())
+        ));
+        out.push_str(&format!(
+            "Timings: connect={}ms send={}ms headers={}ms first_chunk={}ms first_thought={}ms ttft={}ms total={}ms\n",
+            opt_ms(self.connect_ms),
+            opt_ms(self.send_ms),
+            opt_ms(self.headers_ms),
+            opt_ms(self.first_chunk_ms),
+            opt_ms(self.first_thought_ms),
+            opt_ms(self.ttft_ms),
+            opt_ms(self.total_ms),
+        ));
+        out.push_str(&format!(
+            "Volume: req_bytes={} raw_rx={} sse_events={} thought_chars={} output_chars={} speed={:.1} c/s hunks={}\n",
+            self.request_bytes,
+            self.raw_bytes_received,
+            self.sse_events_received,
+            self.thought_chars,
+            self.output_chars,
+            self.chars_per_sec,
+            self.hunks_produced
+                .map(|h| h.to_string())
+                .unwrap_or_else(|| "-".to_string()),
+        ));
+        if let Some(err) = &self.error {
+            out.push_str(&format!("Error: {err}\n"));
+        }
+        if !self.prompt_preview.is_empty() {
+            out.push_str(&format!("Prompt: {}\n", self.prompt_preview));
+        }
+        if !self.chunk_log.is_empty() {
+            out.push_str("\n--- Timeline ---\n");
+            for ev in &self.chunk_log {
+                out.push_str(&format!("  +{:>5}ms  {}\n", ev.at_ms, ev.summary));
+            }
+        }
+        if !self.request_payload_sanitized.is_empty() {
+            out.push_str("\n--- Request Payload (sanitized) ---\n");
+            out.push_str(truncate_utf8_prefix(&self.request_payload_sanitized, 2000));
+            out.push('\n');
+        }
+        if !self.raw_response_excerpt.is_empty() {
+            out.push_str("\n--- Raw Response Excerpt ---\n");
+            out.push_str(&self.raw_response_excerpt);
+            out.push('\n');
+        }
+        out
+    }
+}
+
+fn opt_ms(v: Option<u64>) -> String {
+    v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string())
+}
+
+#[derive(Debug, Clone)]
+pub struct AiModelBenchmarkRow {
+    pub model: String,
+    pub ok: bool,
+    pub http_status: Option<u32>,
+    pub headers_ms: Option<u64>,
+    pub ttft_ms: Option<u64>,
+    pub total_ms: u64,
+    pub chars: usize,
+    pub error: Option<String>,
+}
+
+/// Thread-safe cancellation token that immediately closes an active WinHTTP request handle
+/// (safe against double-close) so blocked `WinHttpReceiveResponse`/`WinHttpReadData` abort at once.
+#[derive(Clone, Default)]
+pub struct AiCancelToken {
+    cancelled: Arc<AtomicBool>,
+    active_handle: Arc<Mutex<Option<usize>>>,
+}
+
+impl AiCancelToken {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    #[cfg(target_os = "windows")]
+    fn set_handle(&self, handle: *mut std::ffi::c_void) -> bool {
+        let mut guard = match self.active_handle.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        if self.cancelled.load(Ordering::SeqCst) {
+            return false;
+        }
+        *guard = Some(handle as usize);
+        true
+    }
+
+    #[cfg(target_os = "windows")]
+    fn take_handle(&self) -> Option<*mut std::ffi::c_void> {
+        let mut guard = match self.active_handle.lock() {
+            Ok(g) => g,
+            Err(e) => e.into_inner(),
+        };
+        guard.take().map(|v| v as *mut std::ffi::c_void)
+    }
+
+    pub fn cancel(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        #[cfg(target_os = "windows")]
+        if let Some(h) = self.take_handle() {
+            unsafe {
+                winhttp_close_raw(h);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+#[link(name = "winhttp")]
+unsafe extern "system" {
+    #[link_name = "WinHttpCloseHandle"]
+    fn winhttp_close_raw(h_internet: *mut std::ffi::c_void) -> i32;
+}
+
+static NEXT_TRACE_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+pub fn next_ai_trace_id() -> u64 {
+    NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn sanitize_payload_for_debug(payload: &Value) -> String {
+    let pretty = serde_json::to_string_pretty(payload).unwrap_or_default();
+    truncate_utf8_prefix(&pretty, 3000).to_string()
+}
+
+fn format_endpoint_url(parsed: &ParsedUrl, path: &str) -> String {
+    let scheme = if parsed.is_https { "https" } else { "http" };
+    let default_port = if parsed.is_https { 443 } else { 80 };
+    let port_part = if parsed.port == default_port {
+        String::new()
+    } else {
+        format!(":{}", parsed.port)
+    };
+    let clean_path = if path.starts_with('/') {
+        path.to_string()
+    } else {
+        format!("/{path}")
+    };
+    format!("{scheme}://{}{port_part}{clean_path}", parsed.host)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -202,6 +613,14 @@ fn build_system_instruction(req: &AiChatRequest) -> String {
                 ctx.push('\n');
             }
         }
+        if let Some((s_line, e_line, sel_text)) = &doc.selection_context
+            && !sel_text.trim().is_empty()
+        {
+            let clipped_sel = truncate_utf8_prefix(sel_text, 8_000);
+            ctx.push_str(&format!(
+                "User-selected lines (L{s_line}–L{e_line}) — prioritize editing/answering about this selection:\n```latex\n{clipped_sel}\n```\n"
+            ));
+        }
         let clipped = truncate_utf8_prefix(&doc.latex_source, MAX_DOC_CONTEXT_BYTES);
         ctx.push_str("```latex\n");
         ctx.push_str(clipped);
@@ -215,7 +634,24 @@ fn build_system_instruction(req: &AiChatRequest) -> String {
     sections.join("\n\n")
 }
 
-pub fn build_gemini_request_body(req: &AiChatRequest) -> Value {
+fn apply_fast_gemini_thinking_config(model: &str, fast_mode: bool, gen_cfg: &mut Value) {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.starts_with("gemini-2.5-") {
+        let budget = if fast_mode {
+            if lower.contains("pro") { 128 } else { 0 }
+        } else {
+            1024
+        };
+        gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": budget });
+    } else if lower.starts_with("gemini-3") && !fast_mode {
+        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "medium" });
+    }
+    // Note: Do NOT send `thinkingConfig: { "thinkingLevel": "low" }` on Gemini 4 / Fast mode;
+    // live wire diagnostics showed Google's v1beta backend stalls/times out (WinHTTP 12002)
+    // when `thinkingLevel: "low"` is forced, whereas omitting it streams HTTP 200 in 0.5-2.5s.
+}
+
+pub fn build_gemini_request_body_ex(req: &AiChatRequest, json_mode: bool) -> Value {
     let contents: Vec<Value> = req
         .history
         .iter()
@@ -239,6 +675,10 @@ pub fn build_gemini_request_body(req: &AiChatRequest) -> Value {
     if let Some(max_tok) = req.max_tokens {
         gen_cfg["maxOutputTokens"] = json!(max_tok);
     }
+    apply_fast_gemini_thinking_config(&req.model, req.fast_mode, &mut gen_cfg);
+    if json_mode {
+        gen_cfg["responseMimeType"] = json!("application/json");
+    }
 
     json!({
         "systemInstruction": {
@@ -247,6 +687,10 @@ pub fn build_gemini_request_body(req: &AiChatRequest) -> Value {
         "contents": contents,
         "generationConfig": gen_cfg
     })
+}
+
+pub fn build_gemini_request_body(req: &AiChatRequest) -> Value {
+    build_gemini_request_body_ex(req, false)
 }
 
 fn is_openai_reasoning_model(model: &str) -> bool {
@@ -267,7 +711,7 @@ fn anthropic_supports_temperature(model: &str) -> bool {
         || lower.contains("5-2"))
 }
 
-pub fn build_openai_request_body(req: &AiChatRequest, model: &str) -> Value {
+pub fn build_openai_request_body_ex(req: &AiChatRequest, model: &str, json_mode: bool) -> Value {
     let sys_text = build_system_instruction(req);
     let mut messages = vec![json!({
         "role": "system",
@@ -292,6 +736,11 @@ pub fn build_openai_request_body(req: &AiChatRequest, model: &str) -> Value {
         "messages": messages,
     });
     if is_openai_reasoning_model(model) {
+        if req.fast_mode {
+            body["reasoning_effort"] = json!("low");
+        } else {
+            body["reasoning_effort"] = json!("medium");
+        }
         if let Some(max_tok) = req.max_tokens {
             body["max_completion_tokens"] = json!(max_tok);
         }
@@ -301,7 +750,14 @@ pub fn build_openai_request_body(req: &AiChatRequest, model: &str) -> Value {
             body["max_tokens"] = json!(max_tok);
         }
     }
+    if json_mode && req.provider == AiProvider::OpenAiCompatible {
+        body["response_format"] = json!({ "type": "json_object" });
+    }
     body
+}
+
+pub fn build_openai_request_body(req: &AiChatRequest, model: &str) -> Value {
+    build_openai_request_body_ex(req, model, false)
 }
 
 pub fn build_anthropic_request_body(req: &AiChatRequest, model: &str) -> Value {
@@ -505,6 +961,7 @@ fn resolve_endpoint_and_headers(
             if let Some(k) = key {
                 headers.push(("x-goog-api-key".to_string(), k.to_string()));
             }
+            headers.push(("Accept-Encoding".to_string(), "identity".to_string()));
             if prefix.ends_with(":generateContent") {
                 prefix
             } else {
@@ -603,22 +1060,523 @@ pub fn send_ai_chat(req: &AiChatRequest) -> Result<String> {
     dispatch_ai_chat_with_timeouts(req, TIMEOUTS_CHAT)
 }
 
-pub fn send_ai_latex_edit(req: &AiChatRequest) -> Result<String> {
+const EDIT_GUIDANCE: &str = concat!(
+    "You are editing the active LaTeX file directly inside Prism. ",
+    "Respond FAST with ONLY a single JSON object (no markdown outside JSON):\n",
+    "- STRONGLY prefer compact targeted patches: {\"summary\": \"1 short sentence\", \"edits\": [{\"search\": \"exact minimal verbatim snippet\", \"replace\": \"replacement LaTeX\"}]}\n",
+    "- Include ONLY changed lines in `edits` (with minimal unique context) — do NOT repeat unchanged sections.\n",
+    "- Use {\"summary\": \"1 short sentence\", \"updated_latex\": \"...\"} ONLY when rewriting >60% of the entire file.\n",
+    "- If the user only asked a question without edits: {\"summary\": \"concise answer\", \"no_changes\": true}\n",
+    "Ensure LaTeX compiles cleanly and keep `search` snippets exact and unambiguous."
+);
+
+fn prepare_edit_request(req: &AiChatRequest) -> AiChatRequest {
     let mut edit_req = req.clone();
-    let edit_guidance = concat!(
-        "You are editing the active LaTeX file directly inside Prism. ",
-        "Respond ONLY with a single JSON object (no markdown outside JSON):\n",
-        "- For targeted changes: {\"summary\": \"1-3 concise sentences describing what changed\", \"edits\": [{\"search\": \"exact verbatim snippet from the active file\", \"replace\": \"replacement LaTeX\"}]}\n",
-        "- For broad rewrites across the file: {\"summary\": \"1-3 concise sentences describing what changed\", \"updated_latex\": \"complete updated .tex file contents\"}\n",
-        "- If the user only asked a question without requesting file edits: {\"summary\": \"concise direct answer\", \"no_changes\": true}\n",
-        "Make sure all LaTeX compiles cleanly and keep `search` snippets exact and unambiguous."
-    );
     if edit_req.system_prompt.trim().is_empty() {
-        edit_req.system_prompt = edit_guidance.to_string();
+        edit_req.system_prompt = EDIT_GUIDANCE.to_string();
     } else {
-        edit_req.system_prompt = format!("{edit_guidance}\n\n{}", edit_req.system_prompt.trim());
+        edit_req.system_prompt = format!("{EDIT_GUIDANCE}\n\n{}", edit_req.system_prompt.trim());
     }
-    dispatch_ai_chat_with_timeouts(&edit_req, TIMEOUTS_CHAT)
+    edit_req
+}
+
+#[allow(dead_code)]
+pub fn send_ai_latex_edit(req: &AiChatRequest) -> Result<String> {
+    let edit_req = prepare_edit_request(req);
+    send_ai_latex_edit_streaming(&edit_req, &mut |_, _| {})
+}
+
+fn extract_sse_chunk_text(provider: AiProvider, data_json: &str) -> (String, bool) {
+    let Ok(val) = serde_json::from_str::<Value>(data_json) else {
+        return (String::new(), false);
+    };
+    let mut out = String::new();
+    let mut is_thought = false;
+    match provider {
+        AiProvider::Gemini => {
+            if let Some(parts) = val
+                .pointer("/candidates/0/content/parts")
+                .and_then(|v| v.as_array())
+            {
+                for part in parts {
+                    let thought = part.get("thought").and_then(|v| v.as_bool()) == Some(true);
+                    if let Some(t) = part.get("text").and_then(|v| v.as_str()) {
+                        if thought {
+                            is_thought = true;
+                        } else {
+                            out.push_str(t);
+                        }
+                    }
+                }
+            }
+        }
+        AiProvider::OpenAiCompatible | AiProvider::Ollama => {
+            if let Some(t) = val
+                .pointer("/choices/0/delta/content")
+                .and_then(|v| v.as_str())
+            {
+                out.push_str(t);
+            } else if let Some(t) = val
+                .pointer("/choices/0/message/content")
+                .and_then(|v| v.as_str())
+            {
+                out.push_str(t);
+            }
+        }
+        AiProvider::Anthropic => {
+            if val.get("type").and_then(|v| v.as_str()) == Some("content_block_delta")
+                && let Some(t) = val.pointer("/delta/text").and_then(|v| v.as_str())
+            {
+                out.push_str(t);
+            }
+        }
+    }
+    (out, is_thought)
+}
+
+fn push_streaming_headers(headers: &mut Vec<(String, String)>) {
+    headers.retain(|(k, _)| {
+        !k.eq_ignore_ascii_case("Accept")
+            && !k.eq_ignore_ascii_case("Cache-Control")
+            && !k.eq_ignore_ascii_case("Accept-Encoding")
+    });
+    headers.push(("Accept".to_string(), "text/event-stream".to_string()));
+    headers.push(("Cache-Control".to_string(), "no-cache".to_string()));
+    headers.push(("Accept-Encoding".to_string(), "identity".to_string()));
+}
+
+/// Fast streaming AI LaTeX edit call using persistent WinHTTP,
+/// fast thinking config, JSON mode, and incremental SSE parsing.
+///
+/// `on_progress` receives `(elapsed_ms, chars_received)` as chunks arrive.
+pub fn send_ai_latex_edit_streaming(
+    req: &AiChatRequest,
+    on_progress: &mut dyn FnMut(u64, usize),
+) -> Result<String> {
+    send_ai_latex_edit_streaming_traced(req, None, None, false, on_progress)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn execute_streaming_ai_request(
+    req: &AiChatRequest,
+    json_mode: bool,
+    source_label: &str,
+    timeouts: HttpTimeouts,
+    cancel: Option<&AiCancelToken>,
+    trace: Option<&Arc<Mutex<AiDebugTrace>>>,
+    prefer_http1: bool,
+    on_progress: &mut dyn FnMut(u64, usize, &str),
+) -> Result<String> {
+    if req.history.is_empty() {
+        bail!("Chat history is empty");
+    }
+    if cancel.is_some_and(AiCancelToken::is_cancelled) {
+        if let Some(tr) = trace
+            && let Ok(mut t) = tr.lock()
+        {
+            t.phase = AiRequestPhase::Cancelled;
+            t.error = Some("Cancelled before sending".to_string());
+        }
+        bail!("Cancelled");
+    }
+
+    let model = validate_model_name(req.provider, &req.model)?;
+    let (parsed, base_path, mut headers) = resolve_endpoint_and_headers(
+        req.provider,
+        &req.base_url,
+        &model,
+        req.api_key.as_deref(),
+    )?;
+    push_streaming_headers(&mut headers);
+
+    let (stream_path, payload) = match req.provider {
+        AiProvider::Gemini => {
+            let sp = if let Some(stripped) = base_path.strip_suffix(":generateContent") {
+                format!("{stripped}:streamGenerateContent?alt=sse")
+            } else {
+                format!("{base_path}:streamGenerateContent?alt=sse")
+            };
+            (sp, build_gemini_request_body_ex(req, json_mode))
+        }
+        AiProvider::OpenAiCompatible | AiProvider::Ollama => {
+            let mut body = build_openai_request_body_ex(req, &model, json_mode);
+            body["stream"] = json!(true);
+            (base_path.clone(), body)
+        }
+        AiProvider::Anthropic => {
+            let mut body = build_anthropic_request_body(req, &model);
+            body["stream"] = json!(true);
+            (base_path.clone(), body)
+        }
+    };
+
+    let body_bytes = serde_json::to_vec(&payload)?;
+    let endpoint_url = format_endpoint_url(&parsed, &stream_path);
+    let sanitized_payload = sanitize_payload_for_debug(&payload);
+    if let Some(tr) = trace
+        && let Ok(mut t) = tr.lock()
+    {
+        t.source = source_label.to_string();
+        t.provider = req.provider;
+        t.model = model.clone();
+        t.endpoint_url = endpoint_url.clone();
+        t.http_protocol = if prefer_http1 {
+            "HTTP/1.1".to_string()
+        } else {
+            "HTTP/2".to_string()
+        };
+        t.fast_mode = req.fast_mode;
+        t.streaming = true;
+        t.request_bytes = body_bytes.len();
+        t.request_payload_sanitized = sanitized_payload;
+        t.phase = AiRequestPhase::Connecting;
+        t.push_chunk_log(0, format!("POST {} ({} bytes)", stream_path, body_bytes.len()));
+    }
+
+    let start = std::time::Instant::now();
+    let mut accumulated = String::new();
+    let mut thought_chars = 0usize;
+    let mut raw_fallback = String::new();
+    let mut saw_sse_data = false;
+    let mut line_buf = String::new();
+    let mut notified_first_chunk = false;
+    let mut notified_first_thought = false;
+    let mut notified_first_token = false;
+    let mut last_cb = std::time::Instant::now();
+
+    let res = http_request_streaming_ex(
+        "POST",
+        &parsed,
+        &stream_path,
+        &headers,
+        Some(&body_bytes),
+        timeouts,
+        cancel,
+        trace,
+        prefer_http1,
+        &mut |chunk| {
+            let now_ms = start.elapsed().as_millis() as u64;
+            let chunk_str = String::from_utf8_lossy(chunk);
+            raw_fallback.push_str(&chunk_str);
+            line_buf.push_str(&chunk_str);
+
+            let mut got_new_output = false;
+            let mut got_new_thought = false;
+            let mut chunk_events = 0usize;
+            while let Some(nl) = line_buf.find('\n') {
+                let line = line_buf[..nl].trim().to_string();
+                line_buf.drain(..=nl);
+                if let Some(data) = line.strip_prefix("data:") {
+                    let data = data.trim();
+                    if data.is_empty() || data == "[DONE]" {
+                        continue;
+                    }
+                    saw_sse_data = true;
+                    chunk_events += 1;
+                    let (delta, is_thought) = extract_sse_chunk_text(req.provider, data);
+                    if is_thought {
+                        thought_chars = thought_chars.saturating_add(data.len().min(128));
+                        got_new_thought = true;
+                    }
+                    if !delta.is_empty() {
+                        accumulated.push_str(&delta);
+                        got_new_output = true;
+                    }
+                }
+            }
+
+            if let Some(tr) = trace
+                && let Ok(mut t) = tr.lock()
+            {
+                t.raw_bytes_received = t.raw_bytes_received.saturating_add(chunk.len());
+                t.sse_events_received = t.sse_events_received.saturating_add(chunk_events);
+                t.append_raw_excerpt(&chunk_str);
+                if t.first_chunk_ms.is_none() {
+                    t.first_chunk_ms = Some(now_ms);
+                    t.push_chunk_log(now_ms, format!("first wire chunk ({} B)", chunk.len()));
+                }
+                if got_new_thought {
+                    t.thought_chars = thought_chars;
+                    if t.first_thought_ms.is_none() {
+                        t.first_thought_ms = Some(now_ms);
+                        t.push_chunk_log(now_ms, "first thought chunk received");
+                    }
+                    if t.ttft_ms.is_none() {
+                        t.phase = AiRequestPhase::Thinking;
+                    }
+                }
+                if got_new_output {
+                    t.output_chars = accumulated.len();
+                    if t.ttft_ms.is_none() {
+                        t.ttft_ms = Some(now_ms);
+                        t.push_chunk_log(now_ms, format!("TTFT ({} chars)", accumulated.len()));
+                    } else if t.chunk_log.len() < 48 && chunk_events > 0 {
+                        t.push_chunk_log(
+                            now_ms,
+                            format!("SSE +{} ev (total {} chars)", chunk_events, accumulated.len()),
+                        );
+                    }
+                    t.phase = AiRequestPhase::Streaming;
+                    t.recompute_speed(now_ms);
+                    t.update_stream_preview(&accumulated);
+                }
+            }
+
+            let urgent = (!notified_first_chunk)
+                || (got_new_thought && !notified_first_thought)
+                || (got_new_output && !notified_first_token);
+            if urgent || last_cb.elapsed() >= std::time::Duration::from_millis(60) {
+                notified_first_chunk = true;
+                if got_new_thought {
+                    notified_first_thought = true;
+                }
+                if got_new_output {
+                    notified_first_token = true;
+                }
+                last_cb = std::time::Instant::now();
+                on_progress(now_ms, accumulated.len(), &accumulated);
+            }
+        },
+    );
+
+    let (status, _) = match res {
+        Ok(ok) => ok,
+        Err(err) => {
+            let total_ms = start.elapsed().as_millis() as u64;
+            let is_cancel = cancel.is_some_and(AiCancelToken::is_cancelled);
+            if let Some(tr) = trace
+                && let Ok(mut t) = tr.lock()
+            {
+                t.total_ms = Some(total_ms);
+                if is_cancel {
+                    t.phase = AiRequestPhase::Cancelled;
+                    t.error = Some("Cancelled by user".to_string());
+                    t.push_chunk_log(total_ms, "cancelled");
+                } else {
+                    t.phase = AiRequestPhase::Failed;
+                    t.error = Some(err.to_string());
+                    t.push_chunk_log(total_ms, format!("error: {err}"));
+                }
+            }
+            if is_cancel {
+                bail!("Cancelled");
+            }
+            return Err(err);
+        }
+    };
+
+    // Flush trailing buffered line
+    let trailing = line_buf.trim();
+    if let Some(data) = trailing.strip_prefix("data:") {
+        let data = data.trim();
+        if !data.is_empty() && data != "[DONE]" {
+            saw_sse_data = true;
+            let (delta, _) = extract_sse_chunk_text(req.provider, data);
+            if !delta.is_empty() {
+                accumulated.push_str(&delta);
+            }
+        }
+    }
+
+    if !(200..=299).contains(&status) {
+        let err_detail = extract_error_detail(
+            status,
+            &raw_fallback,
+            match req.provider {
+                AiProvider::Gemini => "Gemini",
+                AiProvider::OpenAiCompatible | AiProvider::Ollama => "OpenAI-compatible",
+                AiProvider::Anthropic => "Anthropic",
+            },
+        );
+        if matches!(status, 400 | 404) && json_mode {
+            if let Some(tr) = trace
+                && let Ok(mut t) = tr.lock()
+            {
+                t.push_chunk_log(
+                    start.elapsed().as_millis() as u64,
+                    format!("HTTP {status}, retrying non-JSON fallback"),
+                );
+            }
+            let fallback_res = dispatch_ai_chat_with_timeouts(req, timeouts);
+            let total_ms = start.elapsed().as_millis() as u64;
+            if let Some(tr) = trace
+                && let Ok(mut t) = tr.lock()
+            {
+                t.total_ms = Some(total_ms);
+                match &fallback_res {
+                    Ok(txt) => {
+                        t.phase = AiRequestPhase::Completed;
+                        t.output_chars = txt.len();
+                        t.update_stream_preview(txt);
+                        t.recompute_speed(total_ms);
+                        t.push_chunk_log(total_ms, format!("fallback completed ({} chars)", txt.len()));
+                    }
+                    Err(e) => {
+                        t.phase = AiRequestPhase::Failed;
+                        t.error = Some(e.to_string());
+                        t.push_chunk_log(total_ms, format!("fallback failed: {e}"));
+                    }
+                }
+            }
+            return fallback_res;
+        }
+        let total_ms = start.elapsed().as_millis() as u64;
+        if let Some(tr) = trace
+            && let Ok(mut t) = tr.lock()
+        {
+            t.total_ms = Some(total_ms);
+            t.phase = AiRequestPhase::Failed;
+            t.error = Some(err_detail.to_string());
+            t.push_chunk_log(total_ms, format!("HTTP {status} error"));
+        }
+        return Err(err_detail);
+    }
+
+    let final_result = if saw_sse_data && !accumulated.trim().is_empty() {
+        Ok(accumulated.trim().to_string())
+    } else {
+        // Endpoint responded with standard non-SSE JSON body
+        match req.provider {
+            AiProvider::Gemini => parse_gemini_response(status, &raw_fallback),
+            AiProvider::OpenAiCompatible | AiProvider::Ollama => {
+                parse_openai_response(status, &raw_fallback)
+            }
+            AiProvider::Anthropic => parse_anthropic_response(status, &raw_fallback),
+        }
+    };
+
+    let total_ms = start.elapsed().as_millis() as u64;
+    if let Some(tr) = trace
+        && let Ok(mut t) = tr.lock()
+    {
+        t.total_ms = Some(total_ms);
+        match &final_result {
+            Ok(txt) => {
+                t.phase = AiRequestPhase::Completed;
+                t.output_chars = txt.len();
+                if t.ttft_ms.is_none() {
+                    t.ttft_ms = Some(total_ms);
+                }
+                t.recompute_speed(total_ms);
+                t.update_stream_preview(txt);
+                t.push_chunk_log(total_ms, format!("completed ({} chars)", txt.len()));
+            }
+            Err(e) => {
+                t.phase = AiRequestPhase::Failed;
+                t.error = Some(e.to_string());
+                t.push_chunk_log(total_ms, format!("parse error: {e}"));
+            }
+        }
+    }
+    if let Ok(txt) = &final_result {
+        on_progress(total_ms, txt.len(), txt);
+    }
+    final_result
+}
+
+/// Fast traced streaming LaTeX edit request supporting instant WinHTTP cancellation and wire telemetry.
+pub fn send_ai_latex_edit_streaming_traced(
+    req: &AiChatRequest,
+    cancel: Option<&AiCancelToken>,
+    trace: Option<&Arc<Mutex<AiDebugTrace>>>,
+    prefer_http1: bool,
+    on_progress: &mut dyn FnMut(u64, usize),
+) -> Result<String> {
+    let edit_req = prepare_edit_request(req);
+    execute_streaming_ai_request(
+        &edit_req,
+        true,
+        "Editor Dock",
+        TIMEOUTS_CHAT,
+        cancel,
+        trace,
+        prefer_http1,
+        &mut |elapsed_ms, chars, _| on_progress(elapsed_ms, chars),
+    )
+}
+
+/// Fast traced streaming Chat Tab request emitting live accumulated assistant text.
+pub fn send_ai_chat_streaming_traced(
+    req: &AiChatRequest,
+    cancel: Option<&AiCancelToken>,
+    trace: Option<&Arc<Mutex<AiDebugTrace>>>,
+    prefer_http1: bool,
+    on_progress: &mut dyn FnMut(u64, &str),
+) -> Result<String> {
+    execute_streaming_ai_request(
+        req,
+        false,
+        "Chat Tab",
+        TIMEOUTS_CHAT,
+        cancel,
+        trace,
+        prefer_http1,
+        &mut |elapsed_ms, _, text| on_progress(elapsed_ms, text),
+    )
+}
+
+/// Runs a short (8s) streaming latency probe against `model` for the AI Debug Benchmark table.
+pub fn probe_model_stream_benchmark(
+    provider: AiProvider,
+    base_url: &str,
+    api_key: Option<&str>,
+    model: &str,
+    prefer_http1: bool,
+) -> AiModelBenchmarkRow {
+    let req = AiChatRequest {
+        provider,
+        base_url: base_url.to_string(),
+        api_key: api_key.map(str::to_string),
+        model: model.to_string(),
+        temperature: 0.0,
+        max_tokens: None,
+        system_prompt: String::new(),
+        document_context: None,
+        history: vec![(ChatRole::User, "Reply with OK in one word.".to_string())],
+        fast_mode: true,
+    };
+    let trace = Arc::new(Mutex::new(AiDebugTrace::new(
+        next_ai_trace_id(),
+        "Benchmark",
+        provider,
+        model,
+        "",
+        if prefer_http1 { "HTTP/1.1" } else { "HTTP/2" },
+        true,
+        true,
+        "Reply with OK in one word.",
+        0,
+        "",
+    )));
+    let timeouts = HttpTimeouts {
+        resolve_ms: 5_000,
+        connect_ms: 5_000,
+        send_ms: 6_000,
+        receive_ms: 8_000,
+    };
+    let start = std::time::Instant::now();
+    let res = execute_streaming_ai_request(
+        &req,
+        false,
+        "Benchmark",
+        timeouts,
+        None,
+        Some(&trace),
+        prefer_http1,
+        &mut |_, _, _| {},
+    );
+    let total_ms = start.elapsed().as_millis() as u64;
+    let snap = trace.lock().ok();
+    AiModelBenchmarkRow {
+        model: model.to_string(),
+        ok: res.is_ok(),
+        http_status: snap.as_ref().and_then(|t| t.http_status),
+        headers_ms: snap.as_ref().and_then(|t| t.headers_ms),
+        ttft_ms: snap.as_ref().and_then(|t| t.ttft_ms),
+        total_ms,
+        chars: res.as_ref().map(String::len).unwrap_or(0),
+        error: res.err().map(|e| e.to_string()),
+    }
 }
 
 fn gemini_model_is_text_chat(id: &str) -> bool {
@@ -908,8 +1866,6 @@ pub fn build_gemini_probe_body(model: &str) -> Value {
     if lower.starts_with("gemini-2.5-") {
         let budget = if lower.contains("pro") { 128 } else { 0 };
         gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": budget });
-    } else if lower.starts_with("gemini-3") {
-        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "low" });
     }
 
     json!({
@@ -1000,6 +1956,7 @@ pub fn test_ai_connection(
         system_prompt: String::new(),
         document_context: None,
         history: vec![(ChatRole::User, "Reply with OK.".to_string())],
+        fast_mode: true,
     };
     let (parsed, full_path, headers) =
         resolve_endpoint_and_headers(provider, base_url, &clean_model, api_key)?;
@@ -1044,8 +2001,64 @@ fn http_request(
     body: Option<&[u8]>,
     timeouts: HttpTimeouts,
 ) -> Result<(u32, String)> {
+    let mut bytes = Vec::new();
+    let (status, _) = http_request_streaming_ex(
+        method,
+        parsed,
+        path,
+        headers,
+        body,
+        timeouts,
+        None,
+        None,
+        false,
+        &mut |chunk| bytes.extend_from_slice(chunk),
+    )?;
+    Ok((status, String::from_utf8_lossy(&bytes).into_owned()))
+}
+
+#[cfg(target_os = "windows")]
+#[allow(dead_code)]
+fn http_request_streaming(
+    method: &str,
+    parsed: &ParsedUrl,
+    path: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeouts: HttpTimeouts,
+    on_chunk: &mut dyn FnMut(&[u8]),
+) -> Result<(u32, ())> {
+    http_request_streaming_ex(
+        method,
+        parsed,
+        path,
+        headers,
+        body,
+        timeouts,
+        None,
+        None,
+        false,
+        on_chunk,
+    )
+}
+
+#[cfg(target_os = "windows")]
+#[allow(clippy::too_many_arguments)]
+fn http_request_streaming_ex(
+    method: &str,
+    parsed: &ParsedUrl,
+    path: &str,
+    headers: &[(String, String)],
+    body: Option<&[u8]>,
+    timeouts: HttpTimeouts,
+    cancel: Option<&AiCancelToken>,
+    trace: Option<&Arc<Mutex<AiDebugTrace>>>,
+    prefer_http1: bool,
+    on_chunk: &mut dyn FnMut(&[u8]),
+) -> Result<(u32, ())> {
     use std::ffi::c_void;
     use std::ptr;
+    use std::sync::OnceLock;
 
     type HInternet = *mut c_void;
 
@@ -1054,6 +2067,8 @@ fn http_request(
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    const WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL: u32 = 133;
+    const WINHTTP_PROTOCOL_FLAG_HTTP2: u32 = 0x1;
 
     #[link(name = "winhttp")]
     unsafe extern "system" {
@@ -1064,6 +2079,12 @@ fn http_request(
             psz_proxy_bypass_w: *const u16,
             dw_flags: u32,
         ) -> HInternet;
+        fn WinHttpSetOption(
+            h_internet: HInternet,
+            dw_option: u32,
+            lp_buffer: *mut c_void,
+            dw_buffer_length: u32,
+        ) -> i32;
         fn WinHttpSetTimeouts(
             h_internet: HInternet,
             n_resolve_timeout: i32,
@@ -1104,7 +2125,6 @@ fn http_request(
             lpdw_buffer_length: *mut u32,
             lpdw_index: *mut u32,
         ) -> i32;
-        fn WinHttpQueryDataAvailable(h_request: HInternet, lpdw_number_of_bytes_available: *mut u32) -> i32;
         fn WinHttpReadData(
             h_request: HInternet,
             lp_buffer: *mut c_void,
@@ -1125,48 +2145,90 @@ fn http_request(
         }
     }
 
-    let agent_w = to_wide_null("PrismLocal/1.0");
-    // Prefer system default proxy over WPAD auto-proxy, which can hang on Windows networks.
-    let mut session_raw = unsafe {
-        WinHttpOpen(
-            agent_w.as_ptr(),
-            WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-            ptr::null(),
-            ptr::null(),
-            0,
-        )
-    };
-    if session_raw.is_null() {
-        session_raw = unsafe {
+    struct CancellableWinHttpHandle<'a> {
+        raw: HInternet,
+        cancel: Option<&'a AiCancelToken>,
+    }
+    impl Drop for CancellableWinHttpHandle<'_> {
+        fn drop(&mut self) {
+            if let Some(tok) = self.cancel {
+                if let Some(h) = tok.take_handle() {
+                    unsafe {
+                        WinHttpCloseHandle(h);
+                    }
+                }
+            } else if !self.raw.is_null() {
+                unsafe {
+                    WinHttpCloseHandle(self.raw);
+                }
+            }
+        }
+    }
+
+    struct SharedWinHttpSession(HInternet);
+    // WinHTTP session handles are explicitly thread-safe for concurrent WinHttpConnect calls.
+    unsafe impl Send for SharedWinHttpSession {}
+    unsafe impl Sync for SharedWinHttpSession {}
+
+    fn open_session(enable_http2: bool) -> Result<SharedWinHttpSession, i32> {
+        let agent_w = to_wide_null("PrismLocal/1.0");
+        let mut session_raw = unsafe {
             WinHttpOpen(
                 agent_w.as_ptr(),
-                WINHTTP_ACCESS_TYPE_NO_PROXY,
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
                 ptr::null(),
                 ptr::null(),
                 0,
             )
         };
+        if session_raw.is_null() {
+            session_raw = unsafe {
+                WinHttpOpen(
+                    agent_w.as_ptr(),
+                    WINHTTP_ACCESS_TYPE_NO_PROXY,
+                    ptr::null(),
+                    ptr::null(),
+                    0,
+                )
+            };
+        }
+        if session_raw.is_null() {
+            return Err(std::io::Error::last_os_error().raw_os_error().unwrap_or(-1));
+        }
+        if enable_http2 {
+            unsafe {
+                let mut http2: u32 = WINHTTP_PROTOCOL_FLAG_HTTP2;
+                let _ = WinHttpSetOption(
+                    session_raw,
+                    WINHTTP_OPTION_ENABLE_HTTP_PROTOCOL,
+                    (&mut http2 as *mut u32).cast::<c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+        Ok(SharedWinHttpSession(session_raw))
     }
-    if session_raw.is_null() {
-        return Err(format_winhttp_error(
-            "WinHTTP session initialization failed",
-            std::io::Error::last_os_error(),
-        ));
-    }
-    let session = WinHttpHandle(session_raw);
 
-    unsafe {
-        WinHttpSetTimeouts(
-            session.0,
-            timeouts.resolve_ms,
-            timeouts.connect_ms,
-            timeouts.send_ms,
-            timeouts.receive_ms,
-        );
-    }
+    static SHARED_SESSION_H2: OnceLock<Result<SharedWinHttpSession, i32>> = OnceLock::new();
+    static SHARED_SESSION_H1: OnceLock<Result<SharedWinHttpSession, i32>> = OnceLock::new();
+    let session_res = if prefer_http1 {
+        SHARED_SESSION_H1.get_or_init(|| open_session(false))
+    } else {
+        SHARED_SESSION_H2.get_or_init(|| open_session(true))
+    };
+    let session_handle = match session_res {
+        Ok(s) => s.0,
+        Err(code) => {
+            return Err(format_winhttp_error(
+                "WinHTTP session initialization failed",
+                std::io::Error::from_raw_os_error(*code),
+            ));
+        }
+    };
 
+    let t_start = std::time::Instant::now();
     let host_w = to_wide_null(&parsed.host);
-    let conn_raw = unsafe { WinHttpConnect(session.0, host_w.as_ptr(), parsed.port, 0) };
+    let conn_raw = unsafe { WinHttpConnect(session_handle, host_w.as_ptr(), parsed.port, 0) };
     if conn_raw.is_null() {
         return Err(format_winhttp_error(
             &format!("Connection to {} failed", parsed.host),
@@ -1200,11 +2262,30 @@ fn http_request(
             std::io::Error::last_os_error(),
         ));
     }
-    let request = WinHttpHandle(req_raw);
+    if let Some(tok) = cancel
+        && !tok.set_handle(req_raw)
+    {
+        unsafe {
+            WinHttpCloseHandle(req_raw);
+        }
+        bail!("Cancelled");
+    }
+    let request = CancellableWinHttpHandle {
+        raw: req_raw,
+        cancel,
+    };
+
+    let connect_ms = t_start.elapsed().as_millis() as u64;
+    if let Some(tr) = trace
+        && let Ok(mut t) = tr.lock()
+    {
+        t.connect_ms = Some(connect_ms);
+        t.phase = AiRequestPhase::Sending;
+    }
 
     unsafe {
         WinHttpSetTimeouts(
-            request.0,
+            request.raw,
             timeouts.resolve_ms,
             timeouts.connect_ms,
             timeouts.send_ms,
@@ -1227,7 +2308,7 @@ fn http_request(
 
     let sent = unsafe {
         WinHttpSendRequest(
-            request.0,
+            request.raw,
             headers_w.as_ptr(),
             headers_len,
             if body_slice.is_empty() {
@@ -1241,25 +2322,41 @@ fn http_request(
         )
     };
     if sent == 0 {
+        if cancel.is_some_and(AiCancelToken::is_cancelled) {
+            bail!("Cancelled");
+        }
         return Err(format_winhttp_error(
             "Network request failed",
             std::io::Error::last_os_error(),
         ));
     }
 
-    let recv = unsafe { WinHttpReceiveResponse(request.0, ptr::null_mut()) };
+    let send_ms = t_start.elapsed().as_millis() as u64;
+    if let Some(tr) = trace
+        && let Ok(mut t) = tr.lock()
+    {
+        t.send_ms = Some(send_ms);
+        t.phase = AiRequestPhase::WaitingHeaders;
+        t.push_chunk_log(send_ms, "request sent, awaiting response headers");
+    }
+
+    let recv = unsafe { WinHttpReceiveResponse(request.raw, ptr::null_mut()) };
     if recv == 0 {
+        if cancel.is_some_and(AiCancelToken::is_cancelled) {
+            bail!("Cancelled");
+        }
         return Err(format_winhttp_error(
             "Failed receiving response",
             std::io::Error::last_os_error(),
         ));
     }
 
+    let headers_ms = t_start.elapsed().as_millis() as u64;
     let mut status_code: u32 = 0;
     let mut status_size: u32 = std::mem::size_of::<u32>() as u32;
     let hdr_ok = unsafe {
         WinHttpQueryHeaders(
-            request.0,
+            request.raw,
             WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
             ptr::null(),
             (&mut status_code as *mut u32).cast::<c_void>(),
@@ -1268,36 +2365,48 @@ fn http_request(
         )
     };
     if hdr_ok == 0 {
+        if cancel.is_some_and(AiCancelToken::is_cancelled) {
+            bail!("Cancelled");
+        }
         return Err(format_winhttp_error(
             "Failed reading HTTP status code",
             std::io::Error::last_os_error(),
         ));
     }
 
-    let mut response_bytes = Vec::new();
+    if let Some(tr) = trace
+        && let Ok(mut t) = tr.lock()
+    {
+        t.headers_ms = Some(headers_ms);
+        t.http_status = Some(status_code);
+        t.phase = if (200..=299).contains(&status_code) {
+            AiRequestPhase::Thinking
+        } else {
+            AiRequestPhase::Failed
+        };
+        t.push_chunk_log(headers_ms, format!("HTTP {status_code} headers received"));
+    }
+
+    // Tight fixed-buffer WinHttpReadData loop avoids an extra WinHttpQueryDataAvailable
+    // wait and delivers SSE frames immediately upon TCP packet arrival.
+    let mut buf = [0u8; 4096];
     loop {
-        let mut avail: u32 = 0;
-        let avail_ok = unsafe { WinHttpQueryDataAvailable(request.0, &mut avail) };
-        if avail_ok == 0 {
-            return Err(format_winhttp_error(
-                "Failed checking response stream",
-                std::io::Error::last_os_error(),
-            ));
+        if cancel.is_some_and(AiCancelToken::is_cancelled) {
+            bail!("Cancelled");
         }
-        if avail == 0 {
-            break;
-        }
-        let mut chunk = vec![0u8; avail as usize];
         let mut read: u32 = 0;
         let read_ok = unsafe {
             WinHttpReadData(
-                request.0,
-                chunk.as_mut_ptr().cast::<c_void>(),
-                avail,
+                request.raw,
+                buf.as_mut_ptr().cast::<c_void>(),
+                buf.len() as u32,
                 &mut read,
             )
         };
         if read_ok == 0 {
+            if cancel.is_some_and(AiCancelToken::is_cancelled) {
+                bail!("Cancelled");
+            }
             return Err(format_winhttp_error(
                 "Failed reading response stream",
                 std::io::Error::last_os_error(),
@@ -1306,13 +2415,27 @@ fn http_request(
         if read == 0 {
             break;
         }
-        response_bytes.extend_from_slice(&chunk[..read as usize]);
+        on_chunk(&buf[..read as usize]);
     }
 
-    Ok((
-        status_code,
-        String::from_utf8_lossy(&response_bytes).into_owned(),
-    ))
+    Ok((status_code, ()))
+}
+
+#[cfg(not(target_os = "windows"))]
+#[allow(clippy::too_many_arguments)]
+fn http_request_streaming_ex(
+    _method: &str,
+    _parsed: &ParsedUrl,
+    _path: &str,
+    _headers: &[(String, String)],
+    _body: Option<&[u8]>,
+    _timeouts: HttpTimeouts,
+    _cancel: Option<&AiCancelToken>,
+    _trace: Option<&Arc<Mutex<AiDebugTrace>>>,
+    _prefer_http1: bool,
+    _on_chunk: &mut dyn FnMut(&[u8]),
+) -> Result<(u32, ())> {
+    bail!("Built-in WinHTTP AI client is currently supported on Windows")
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -1386,12 +2509,14 @@ mod tests {
                 file_name: "main.tex".to_string(),
                 latex_source: "\\section{Intro}\nHello $x^2$.".to_string(),
                 diagnostics: vec!["main.tex:12 — Overfull \\hbox".to_string()],
+                selection_context: None,
             }),
             history: vec![
                 (ChatRole::User, "Check my intro".to_string()),
                 (ChatRole::Assistant, "Looks clear.".to_string()),
                 (ChatRole::User, "Improve flow".to_string()),
             ],
+            fast_mode: true,
         };
 
         let body = build_gemini_request_body(&req);
@@ -1422,6 +2547,7 @@ mod tests {
             system_prompt: "".to_string(),
             document_context: None,
             history: vec![(ChatRole::User, "Hi".to_string())],
+            fast_mode: true,
         };
         let oa = build_openai_request_body(&req, "deepseek/deepseek-chat");
         assert_eq!(oa["model"], "deepseek/deepseek-chat");
@@ -1588,6 +2714,7 @@ mod tests {
                 (ChatRole::User, "Part 1".to_string()),
                 (ChatRole::User, "Part 2".to_string()),
             ],
+            fast_mode: true,
         };
         let o3 = build_openai_request_body(&req, "o3-mini");
         assert!(o3.get("temperature").is_none());
@@ -1646,12 +2773,437 @@ mod tests {
         assert_eq!(pro_probe["generationConfig"]["thinkingConfig"]["thinkingBudget"], 128);
 
         let g3_probe = build_gemini_probe_body("gemini-3-flash-preview");
-        assert_eq!(
-            g3_probe["generationConfig"]["thinkingConfig"]["thinkingLevel"],
-            "low"
-        );
+        assert!(g3_probe["generationConfig"].get("thinkingConfig").is_none());
 
         let g2_probe = build_gemini_probe_body("gemini-2.0-flash");
         assert!(g2_probe["generationConfig"].get("thinkingConfig").is_none());
+    }
+
+    #[test]
+    fn fast_gemini_edit_body_sets_thinking_and_json_mode() {
+        let req = AiChatRequest {
+            provider: AiProvider::Gemini,
+            base_url: AiProvider::Gemini.default_base_url().to_string(),
+            api_key: None,
+            model: "gemini-4-hydrogen".to_string(),
+            temperature: 0.4,
+            max_tokens: None,
+            system_prompt: String::new(),
+            document_context: None,
+            history: vec![(ChatRole::User, "Fix typo".to_string())],
+            fast_mode: true,
+        };
+        let body = build_gemini_request_body_ex(&req, true);
+        assert_eq!(body["generationConfig"]["responseMimeType"], "application/json");
+        assert!(body["generationConfig"].get("thinkingConfig").is_none());
+    }
+
+    #[test]
+    fn debug_trace_never_leaks_api_key_and_cancel_token_works() {
+        let secret = "AIzaSy-SUPER-SECRET-KEY-987654";
+        let req = AiChatRequest {
+            provider: AiProvider::Gemini,
+            base_url: AiProvider::Gemini.default_base_url().to_string(),
+            api_key: Some(secret.to_string()),
+            model: "gemini-3.5-flash-lite".to_string(),
+            temperature: 0.3,
+            max_tokens: None,
+            system_prompt: String::new(),
+            document_context: Some(AiDocumentContext {
+                file_name: "resume.tex".to_string(),
+                latex_source: r"\item Helped with API.".to_string(),
+                diagnostics: Vec::new(),
+                selection_context: Some((3, 3, r"\item Helped with API.".to_string())),
+            }),
+            history: vec![(ChatRole::User, "Polish selection".to_string())],
+            fast_mode: true,
+        };
+        let payload = build_gemini_request_body_ex(&req, true);
+        let sanitized = sanitize_payload_for_debug(&payload);
+        assert!(!sanitized.contains(secret));
+        assert!(sanitized.contains("User-selected lines"));
+
+        let mut trace = AiDebugTrace::new(
+            1,
+            "Editor Dock",
+            AiProvider::Gemini,
+            "gemini-3.5-flash-lite",
+            "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse",
+            "HTTP/2",
+            true,
+            true,
+            "Polish selection",
+            128,
+            sanitized,
+        );
+        trace.connect_ms = Some(15);
+        trace.send_ms = Some(40);
+        trace.headers_ms = Some(280);
+        trace.http_status = Some(200);
+        trace.ttft_ms = Some(420);
+        trace.output_chars = 140;
+        trace.recompute_speed(920);
+        trace.phase = AiRequestPhase::Streaming;
+        trace.push_chunk_log(420, "TTFT (12 chars)");
+        let report = trace.format_report();
+        assert!(!report.contains(secret));
+        assert!(report.contains("TTFT"));
+        assert!(trace.status_summary(920).contains("0.9s"));
+
+        // Reason mode uses higher thinking budget / medium level.
+        let mut reason_req = req.clone();
+        reason_req.fast_mode = false;
+        reason_req.model = "gemini-2.5-flash".to_string();
+        let reason_body = build_gemini_request_body_ex(&reason_req, false);
+        assert_eq!(reason_body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 1024);
+
+        let token = AiCancelToken::new();
+        assert!(!token.is_cancelled());
+        token.cancel();
+        assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn sse_extract_chunk_text_tracks_thoughts_and_tokens() {
+        let thought_ev = r#"{"candidates":[{"content":{"parts":[{"thought":true,"text":"planning"}]}}]}"#;
+        let (txt, is_thought) = extract_sse_chunk_text(AiProvider::Gemini, thought_ev);
+        assert!(txt.is_empty());
+        assert!(is_thought);
+
+        let text_ev = r#"{"candidates":[{"content":{"parts":[{"text":"Hello "}]}}]}"#;
+        let (txt, is_thought) = extract_sse_chunk_text(AiProvider::Gemini, text_ev);
+        assert_eq!(txt, "Hello ");
+        assert!(!is_thought);
+
+        let oa_ev = r#"{"choices":[{"delta":{"content":"world"}}]}"#;
+        let (txt, is_thought) = extract_sse_chunk_text(AiProvider::OpenAiCompatible, oa_ev);
+        assert_eq!(txt, "world");
+        assert!(!is_thought);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_wire_diagnose_gemini_protocols_and_config() {
+        let storage = crate::services::storage::LocalStorage::open_default()
+            .expect("open local storage");
+        let settings = storage.load_settings();
+        if settings.ai_provider != AiProvider::Gemini {
+            return;
+        }
+        let base_url = settings.resolved_ai_base_url();
+        let api_key = storage
+            .secure_store()
+            .get_api_key(AiProvider::Gemini)
+            .expect("read api key");
+        let (parsed, _, headers) =
+            resolve_endpoint_and_headers(AiProvider::Gemini, &base_url, "x", api_key.as_deref())
+                .expect("resolve");
+        let mut stream_headers = headers.clone();
+        push_streaming_headers(&mut stream_headers);
+        let timeouts = HttpTimeouts {
+            resolve_ms: 5_000,
+            connect_ms: 5_000,
+            send_ms: 6_000,
+            receive_ms: 8_000,
+        };
+
+        let cases: &[(&str, bool, Value)] = &[
+            (
+                "g4h_h2_low",
+                false,
+                json!({"contents":[{"role":"user","parts":[{"text":"Say OK"}]}],"generationConfig":{"temperature":0.0,"thinkingConfig":{"thinkingLevel":"low"}}}),
+            ),
+            (
+                "g4h_h1_low",
+                true,
+                json!({"contents":[{"role":"user","parts":[{"text":"Say OK"}]}],"generationConfig":{"temperature":0.0,"thinkingConfig":{"thinkingLevel":"low"}}}),
+            ),
+            (
+                "g4h_h1_no_thinking",
+                true,
+                json!({"contents":[{"role":"user","parts":[{"text":"Say OK"}]}],"generationConfig":{"temperature":0.0}}),
+            ),
+            (
+                "g35lite_h2_json",
+                false,
+                json!({"contents":[{"role":"user","parts":[{"text":"Return {\"ok\":true}"}]}],"generationConfig":{"temperature":0.0,"responseMimeType":"application/json","thinkingConfig":{"thinkingLevel":"low"}}}),
+            ),
+            (
+                "g35lite_h1_json",
+                true,
+                json!({"contents":[{"role":"user","parts":[{"text":"Return {\"ok\":true}"}]}],"generationConfig":{"temperature":0.0,"responseMimeType":"application/json","thinkingConfig":{"thinkingLevel":"low"}}}),
+            ),
+            (
+                "g25flash_h1_b0",
+                true,
+                json!({"contents":[{"role":"user","parts":[{"text":"Say OK"}]}],"generationConfig":{"temperature":0.0,"thinkingConfig":{"thinkingBudget":0}}}),
+            ),
+            (
+                "g25flash_h2_b0",
+                false,
+                json!({"contents":[{"role":"user","parts":[{"text":"Say OK"}]}],"generationConfig":{"temperature":0.0,"thinkingConfig":{"thinkingBudget":0}}}),
+            ),
+        ];
+
+        for (label, prefer_h1, body) in cases {
+            let model = if label.starts_with("g4h") {
+                "gemini-4-hydrogen"
+            } else if label.starts_with("g35lite") {
+                "gemini-3.5-flash-lite"
+            } else {
+                "gemini-2.5-flash"
+            };
+            let path = format!("{}/models/{model}:streamGenerateContent?alt=sse", parsed.path_prefix);
+            let bytes = serde_json::to_vec(body).unwrap();
+            let t0 = std::time::Instant::now();
+            let mut rx = 0usize;
+            let mut first_ms: Option<u128> = None;
+            let r = http_request_streaming_ex(
+                "POST",
+                &parsed,
+                &path,
+                &stream_headers,
+                Some(&bytes),
+                timeouts,
+                None,
+                None,
+                *prefer_h1,
+                &mut |chunk| {
+                    if first_ms.is_none() {
+                        first_ms = Some(t0.elapsed().as_millis());
+                    }
+                    rx += chunk.len();
+                },
+            );
+            let total = t0.elapsed().as_millis();
+            match r {
+                Ok((st, _)) => println!("[wire] {label:20} model={model:22} h1={prefer_h1:<5} HTTP {st} first={first_ms:?}ms total={total}ms rx={rx}B"),
+                Err(e) => println!("[wire] {label:20} model={model:22} h1={prefer_h1:<5} ERR after {total}ms: {e}"),
+            }
+        }
+    }
+
+    #[test]
+    #[ignore]
+    fn live_test_ai_latex_edit_latency() {
+        let storage = crate::services::storage::LocalStorage::open_default()
+            .expect("open local storage");
+        let settings = storage.load_settings();
+        let provider = settings.ai_provider;
+        let model = settings.resolved_ai_model();
+        let base_url = settings.resolved_ai_base_url();
+        let api_key = storage
+            .secure_store()
+            .get_api_key(provider)
+            .expect("read api key");
+        assert!(
+            !provider.requires_api_key() || api_key.is_some(),
+            "no API key configured for {}",
+            provider.label()
+        );
+
+        let sample = r#"\documentclass{article}
+\begin{document}
+\section{Experience}
+\begin{itemize}
+  \item Responsible for working on backend API services and improving performance.
+\end{itemize}
+\end{document}"#;
+
+        let req = AiChatRequest {
+            provider,
+            base_url: base_url.clone(),
+            api_key: api_key.clone(),
+            model: model.clone(),
+            temperature: settings.ai_temperature,
+            max_tokens: settings.ai_max_tokens,
+            system_prompt: String::new(),
+            document_context: Some(AiDocumentContext {
+                file_name: "main.tex".to_string(),
+                latex_source: sample.to_string(),
+                diagnostics: Vec::new(),
+                selection_context: None,
+            }),
+            history: vec![(
+                ChatRole::User,
+                "Rewrite the single bullet point to start with a strong action verb like Engineered.".to_string(),
+            )],
+            fast_mode: true,
+        };
+
+        let mut ttft_ms: Option<u64> = None;
+        let start = std::time::Instant::now();
+        eprintln!(
+            "[live] starting request: provider={} model={} base_url={}",
+            provider.label(),
+            model,
+            base_url
+        );
+        // Phase 1: WinHTTP metadata baseline
+        if provider == AiProvider::Gemini {
+            let t_meta = std::time::Instant::now();
+            let meta_res = verify_gemini_model_metadata(&base_url, api_key.as_deref(), &model);
+            eprintln!(
+                "[live] phase 1 GET /models/{} -> {}ms ok={} err={:?}",
+                model,
+                t_meta.elapsed().as_millis(),
+                meta_res.is_ok(),
+                meta_res.err().map(|e| e.to_string())
+            );
+            // Phase 2: Check non-SSE generateContent on configured model (short 15s timeout)
+            if let Ok((parsed, gen_path, headers)) =
+                resolve_endpoint_and_headers(provider, &base_url, &model, api_key.as_deref())
+            {
+                let short_t = HttpTimeouts {
+                    resolve_ms: 8_000,
+                    connect_ms: 8_000,
+                    send_ms: 10_000,
+                    receive_ms: 15_000,
+                };
+                let body = json!({
+                    "contents": [{ "role": "user", "parts": [{ "text": "Reply OK" }] }],
+                    "generationConfig": { "temperature": 0.0, "thinkingConfig": { "thinkingLevel": "low" } }
+                });
+                let body_bytes = serde_json::to_vec(&body).unwrap();
+                let tp = std::time::Instant::now();
+                let r = http_request("POST", &parsed, &gen_path, &headers, Some(&body_bytes), short_t);
+                match r {
+                    Ok((st, b)) => eprintln!(
+                        "[live] non-SSE {model}: status={st} total={}ms bytes={}",
+                        tp.elapsed().as_millis(),
+                        b.len()
+                    ),
+                    Err(e) => eprintln!(
+                        "[live] non-SSE {model}: ERR after {}ms: {e}",
+                        tp.elapsed().as_millis()
+                    ),
+                }
+            }
+            // Phase 3: Probe fast discovered Gemini Flash/Lite/2.x/3.x models (8s timeout each)
+            if let Ok(models) = fetch_available_models(provider, &base_url, api_key.as_deref()) {
+                let candidates: Vec<String> = models
+                    .iter()
+                    .map(|m| m.id.clone())
+                    .filter(|id| {
+                        let l = id.to_ascii_lowercase();
+                        (l.contains("flash") || l.contains("2.5-") || l.contains("2.0-"))
+                            && !l.contains("omni")
+                            && !l.contains("pro")
+                            && !l.contains("3.8")
+                    })
+                    .take(8)
+                    .collect();
+                eprintln!("[live] fast candidates ({} total models): {:?}", models.len(), candidates);
+                let fast_t = HttpTimeouts {
+                    resolve_ms: 5_000,
+                    connect_ms: 5_000,
+                    send_ms: 8_000,
+                    receive_ms: 10_000,
+                };
+                if let Ok((parsed, _, headers)) =
+                    resolve_endpoint_and_headers(provider, &base_url, "x", api_key.as_deref())
+                {
+                    let edit_req = prepare_edit_request(&req);
+                    for cand in candidates {
+                        let mut creq = edit_req.clone();
+                        creq.model = cand.clone();
+                        let sse_path = format!(
+                            "{}/models/{cand}:streamGenerateContent?alt=sse",
+                            parsed.path_prefix
+                        );
+                        let body_bytes =
+                            serde_json::to_vec(&build_gemini_request_body_ex(&creq, true)).unwrap();
+                        let mut acc = String::new();
+                        let mut raw_all = String::new();
+                        let mut line_buf = String::new();
+                        let mut ttft: Option<u128> = None;
+                        let tc = std::time::Instant::now();
+                        let cr = http_request_streaming(
+                            "POST",
+                            &parsed,
+                            &sse_path,
+                            &headers,
+                            Some(&body_bytes),
+                            fast_t,
+                            &mut |chunk| {
+                                let s = String::from_utf8_lossy(chunk);
+                                raw_all.push_str(&s);
+                                line_buf.push_str(&s);
+                                while let Some(nl) = line_buf.find('\n') {
+                                    let l = line_buf[..nl].trim().to_string();
+                                    line_buf.drain(..=nl);
+                                    if let Some(d) = l.strip_prefix("data:") {
+                                        let (delta, _) =
+                                            extract_sse_chunk_text(provider, d.trim());
+                                        if !delta.is_empty() {
+                                            if ttft.is_none() {
+                                                ttft = Some(tc.elapsed().as_millis());
+                                            }
+                                            acc.push_str(&delta);
+                                        }
+                                    }
+                                }
+                            },
+                        );
+                        let total = tc.elapsed().as_millis();
+                        match cr {
+                            Ok((st, _)) if (200..=299).contains(&st) => {
+                                let parsed_edit =
+                                    crate::latex::diff::parse_ai_latex_edit_response(sample, &acc);
+                                let hunks = parsed_edit
+                                    .updated_latex
+                                    .as_deref()
+                                    .map(|p| {
+                                        crate::latex::diff::compute_diff_hunks(sample, p).len()
+                                    })
+                                    .unwrap_or(0);
+                                eprintln!(
+                                    "[live] STREAM {cand}: HTTP {st} TTFT={:?}ms total={total}ms chars={} hunks={hunks}",
+                                    ttft,
+                                    acc.len()
+                                );
+                                if hunks > 0 {
+                                    println!(
+                                        "LIVE AI OK | provider={} | model={cand} | TTFT={:?}ms | total={total}ms | chars={} | hunks={hunks}",
+                                        provider.label(),
+                                        ttft,
+                                        acc.len()
+                                    );
+                                    return;
+                                }
+                            }
+                            Ok((st, _)) => eprintln!(
+                                "[live] STREAM {cand}: HTTP {st} after {total}ms: {}",
+                                truncate_utf8_prefix(&raw_all.replace('\n', " "), 140)
+                            ),
+                            Err(e) => eprintln!("[live] STREAM {cand}: ERR after {total}ms: {e}"),
+                        }
+                    }
+                }
+            }
+            return;
+        }
+        let res = send_ai_latex_edit_streaming(&req, &mut |elapsed_ms, chars| {
+            eprintln!("[live] progress: elapsed={}ms chars={}", elapsed_ms, chars);
+            if ttft_ms.is_none() && chars > 0 {
+                ttft_ms = Some(elapsed_ms);
+            }
+        });
+        let total_ms = start.elapsed().as_millis();
+        eprintln!("[live] finished in {}ms, ok={}", total_ms, res.is_ok());
+        let raw = res.expect("live AI request failed");
+        let parsed = crate::latex::diff::parse_ai_latex_edit_response(sample, &raw);
+        let proposed = parsed.updated_latex.expect("expected updated_latex");
+        let hunks = crate::latex::diff::compute_diff_hunks(sample, &proposed);
+        assert!(!hunks.is_empty(), "expected non-empty diff hunks");
+        println!(
+            "LIVE AI OK | provider={} | model={} | TTFT={}ms | total={}ms | bytes={} | hunks={}",
+            provider.label(),
+            model,
+            ttft_ms.unwrap_or(total_ms as u64),
+            total_ms,
+            raw.len(),
+            hunks.len()
+        );
     }
 }

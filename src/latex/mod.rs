@@ -1,3 +1,4 @@
+pub mod ats;
 pub mod compiler;
 pub mod diff;
 pub mod highlight;
