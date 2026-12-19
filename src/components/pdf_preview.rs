@@ -301,15 +301,17 @@ pub fn render_pdf_preview(
         }
         ZoomLevel::Percent(_) => {
             let s = state.zoom.scale_factor();
-            let w = (base_paper_w * s).clamp(220.0, 1800.0);
+            let w = (base_paper_w * s).clamp(220.0, 2200.0);
             (w, s)
         }
     };
     let paper_min_h = paper_w * aspect;
 
     let doc_style = &compile.doc.style;
-    let pad_x = ((doc_style.margin_left / pt_w) * paper_w).clamp(10.0, 72.0);
-    let pad_y = ((doc_style.margin_top / pt_h) * paper_h_or_min(paper_min_h)).clamp(10.0, 72.0);
+    let pad_x = ((doc_style.margin_left / pt_w) * base_paper_w).clamp(10.0, 72.0) * scale;
+    let pad_y = ((doc_style.margin_top / pt_h) * (base_paper_w * aspect).max(200.0))
+        .clamp(10.0, 72.0)
+        * scale;
 
     let continuous_slice: [&[DocBlock]; 1];
     let fallback_pages: Vec<Vec<DocBlock>>;
@@ -562,10 +564,11 @@ pub fn render_pdf_preview(
         + (state.preview_layout as usize) * 8
         + ((state.rotation_deg.rem_euclid(360) / 90) as usize);
     let cards_wrap = div()
+        .w_full()
         .flex()
         .flex_col()
+        .items_center()
         .gap(px(20.0))
-        .when(paper_w <= avail_w, |d| d.w_full().items_center())
         .children(page_cards);
 
     let toolbar = render_preview_toolbar(page_style_label, state.preview_fullscreen, &actions);
@@ -1314,10 +1317,6 @@ fn render_preview_bottom_progressive_blur(
     .bottom_0()
     .h(px(config.height_px))
     .into_any_element()
-}
-
-fn paper_h_or_min(h: f32) -> f32 {
-    h.max(200.0)
 }
 
 pub fn paginate_blocks(

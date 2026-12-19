@@ -823,13 +823,14 @@ pub fn render_document_snapshot_incremental(
     };
     let base_paper_w = (pt_w * 0.85).clamp(360.0, 820.0);
     let aspect = pt_h / pt_w;
+    let canon_w = base_paper_w;
+    let canon_min_h = canon_w * aspect;
     let paper_w = (key.paper_w_bucket as f32).max(240.0);
-    let scale = (paper_w / base_paper_w).clamp(0.42, 2.2);
-    let paper_min_h = paper_w * aspect;
+    let zoom_ratio = paper_w / canon_w;
 
     let doc_style = &compile.doc.style;
-    let pad_x = ((doc_style.margin_left / pt_w) * paper_w).clamp(10.0, 72.0);
-    let pad_y = ((doc_style.margin_top / pt_h) * paper_min_h.max(200.0)).clamp(10.0, 72.0);
+    let canon_pad_x = ((doc_style.margin_left / pt_w) * canon_w).clamp(10.0, 72.0);
+    let canon_pad_y = ((doc_style.margin_top / pt_h) * canon_min_h.max(200.0)).clamp(10.0, 72.0);
 
     let total_pages = pages.len().max(1);
     let show_page_footer = key.preview_layout == PreviewLayout::Segmented && total_pages > 1;
@@ -907,7 +908,7 @@ pub fn render_document_snapshot_incremental(
 
         let font_measurer = measurer.get_or_insert_with(FontMeasurer::new);
         let mut cmds: Vec<PageDrawCmd> = Vec::with_capacity(128);
-        let content_w = (paper_w - pad_x * 2.0).max(40.0);
+        let canon_content_w = (canon_w - canon_pad_x * 2.0).max(40.0);
 
         let mut ctx = PageLayoutCtx {
             project_dir,
@@ -919,11 +920,14 @@ pub fn render_document_snapshot_incremental(
             image_cache: &mut image_cache,
         };
 
-        let mut cur_y = pad_y;
+        // Lay out strictly at canonical 1.0x scale so line breaks, margins,
+        // font proportions, and aspect ratio stay invariant across all zoom levels.
+        let layout_scale = 1.0f32;
+        let mut cur_y = canon_pad_y;
         let default_block_gap = match doc_style.parskip_pt {
-            Some(p) if p <= 0.05 => 1.5 * scale,
-            Some(p) => p * scale,
-            None => 5.0 * scale,
+            Some(p) if p <= 0.05 => 1.5 * layout_scale,
+            Some(p) => p * layout_scale,
+            None => 5.0 * layout_scale,
         };
         let mut prev_was_split = false;
         let mut prev_was_heading = false;
@@ -932,10 +936,10 @@ pub fn render_document_snapshot_incremental(
                 let gap = if prev_was_heading {
                     doc_style
                         .section_after_pt
-                        .map(|p| p * scale)
-                        .unwrap_or(2.0 * scale)
+                        .map(|p| p * layout_scale)
+                        .unwrap_or(2.0 * layout_scale)
                 } else if prev_was_split && matches!(block, DocBlock::SplitRow { .. }) {
-                    0.5 * scale
+                    0.5 * layout_scale
                 } else {
                     default_block_gap
                 };
@@ -944,10 +948,10 @@ pub fn render_document_snapshot_incremental(
             cur_y = layout_doc_block(
                 &mut ctx,
                 block,
-                pad_x,
+                canon_pad_x,
                 cur_y,
-                content_w,
-                scale,
+                canon_content_w,
+                layout_scale,
                 false,
                 false,
                 0,
@@ -958,23 +962,27 @@ pub fn render_document_snapshot_incremental(
         }
         let search_seen_delta = search_state.seen.saturating_sub(search_seen_before);
 
-        let paper_h = (cur_y + pad_y).max(paper_min_h);
-        let footer_h = if show_page_footer { 24.0 } else { 0.0 };
-        let logical_h = paper_h + footer_h;
+        let canon_paper_h = (cur_y + canon_pad_y).max(canon_min_h);
+        let canon_footer_h = if show_page_footer { 24.0 } else { 0.0 };
+        let canon_logical_h = canon_paper_h + canon_footer_h;
+        let logical_h = canon_logical_h * zoom_ratio;
 
-        let sharp_w = (paper_w * RENDER_SUPERSAMPLE as f32).round().max(2.0) as usize;
-        let sharp_h = (logical_h * RENDER_SUPERSAMPLE as f32).round().max(2.0) as usize;
+        let supersample = RENDER_SUPERSAMPLE as f32;
+        let sharp_w = (paper_w * supersample).round().max(2.0) as usize;
+        let sharp_h = (logical_h * supersample).round().max(2.0) as usize;
         let (sharp_bgra, painted_text_lines) = paint_page_bgra(
             sharp_w,
             sharp_h,
-            paper_w,
-            paper_h,
+            canon_w,
+            canon_paper_h,
             footer_label.as_deref(),
             &cmds,
-            RENDER_SUPERSAMPLE as f32,
+            zoom_ratio,
+            supersample,
         );
         let text_lines = Arc::new(
-            painted_text_lines.unwrap_or_else(|| build_rendered_text_lines(&cmds, font_measurer)),
+            painted_text_lines
+                .unwrap_or_else(|| build_rendered_text_lines(&cmds, font_measurer, zoom_ratio)),
         );
 
         let base_bitmap = Arc::new(downsample_page_base_bgra(
@@ -2848,12 +2856,14 @@ fn blit_rgba_image_into_bgra(
 fn paint_page_bgra(
     sharp_w: usize,
     sharp_h: usize,
-    paper_w: f32,
-    paper_h: f32,
+    canon_w: f32,
+    canon_paper_h: f32,
     footer_label: Option<&str>,
     cmds: &[PageDrawCmd],
-    ss: f32,
+    zoom_ratio: f32,
+    supersample: f32,
 ) -> (Vec<u8>, Option<Vec<RenderedTextLine>>) {
+    let paint_ss = zoom_ratio * supersample;
     let mut buf = vec![0u8; sharp_w * sharp_h * 4];
     fill_bgra_rect(
         &mut buf,
@@ -2866,8 +2876,8 @@ fn paint_page_bgra(
         BG_PREVIEW_SURROUND,
     );
 
-    let sheet_w_px = (paper_w * ss).round() as i32;
-    let sheet_h_px = (paper_h * ss).round() as i32;
+    let sheet_w_px = (canon_w * paint_ss).round() as i32;
+    let sheet_h_px = (canon_paper_h * paint_ss).round() as i32;
     fill_bgra_rect(&mut buf, sharp_w, sharp_h, 0, 0, sheet_w_px, sheet_h_px, N50);
 
     for cmd in cmds {
@@ -2877,10 +2887,10 @@ fn paint_page_bgra(
                     &mut buf,
                     sharp_w,
                     sharp_h,
-                    (*x * ss).round() as i32,
-                    (*y * ss).round() as i32,
-                    ((*x + *w) * ss).round() as i32,
-                    ((*y + *h) * ss).round() as i32,
+                    (*x * paint_ss).round() as i32,
+                    (*y * paint_ss).round() as i32,
+                    ((*x + *w) * paint_ss).round() as i32,
+                    ((*y + *h) * paint_ss).round() as i32,
                     *rgb,
                 );
             }
@@ -2896,12 +2906,12 @@ fn paint_page_bgra(
                     &mut buf,
                     sharp_w,
                     sharp_h,
-                    (*x * ss).round() as i32,
-                    (*y * ss).round() as i32,
-                    ((*x + *w) * ss).round() as i32,
-                    ((*y + *h) * ss).round() as i32,
+                    (*x * paint_ss).round() as i32,
+                    (*y * paint_ss).round() as i32,
+                    ((*x + *w) * paint_ss).round() as i32,
+                    ((*y + *h) * paint_ss).round() as i32,
                     *rgb,
-                    (*thickness * ss).round() as i32,
+                    (*thickness * paint_ss).round() as i32,
                 );
             }
             PageDrawCmd::HLine {
@@ -2911,15 +2921,15 @@ fn paint_page_bgra(
                 thickness,
                 rgb,
             } => {
-                let py = (*y * ss).round() as i32;
-                let th = (*thickness * ss).round().max(1.0) as i32;
+                let py = (*y * paint_ss).round() as i32;
+                let th = (*thickness * paint_ss).round().max(1.0) as i32;
                 fill_bgra_rect(
                     &mut buf,
                     sharp_w,
                     sharp_h,
-                    (*x0 * ss).round() as i32,
+                    (*x0 * paint_ss).round() as i32,
                     py,
-                    (*x1 * ss).round() as i32,
+                    (*x1 * paint_ss).round() as i32,
                     py + th,
                     *rgb,
                 );
@@ -2931,16 +2941,16 @@ fn paint_page_bgra(
                 thickness,
                 rgb,
             } => {
-                let px = (*x * ss).round() as i32;
-                let th = (*thickness * ss).round().max(1.0) as i32;
+                let px = (*x * paint_ss).round() as i32;
+                let th = (*thickness * paint_ss).round().max(1.0) as i32;
                 fill_bgra_rect(
                     &mut buf,
                     sharp_w,
                     sharp_h,
                     px,
-                    (*y0 * ss).round() as i32,
+                    (*y0 * paint_ss).round() as i32,
                     px + th,
-                    (*y1 * ss).round() as i32,
+                    (*y1 * paint_ss).round() as i32,
                     *rgb,
                 );
             }
@@ -2949,10 +2959,10 @@ fn paint_page_bgra(
                     &mut buf,
                     sharp_w,
                     sharp_h,
-                    (*x * ss).round() as i32,
-                    (*y * ss).round() as i32,
-                    (*w * ss).round().max(1.0) as u32,
-                    (*h * ss).round().max(1.0) as u32,
+                    (*x * paint_ss).round() as i32,
+                    (*y * paint_ss).round() as i32,
+                    (*w * paint_ss).round().max(1.0) as u32,
+                    (*h * paint_ss).round().max(1.0) as u32,
                     rgba,
                 );
             }
@@ -2965,14 +2975,18 @@ fn paint_page_bgra(
         &mut buf,
         sharp_w,
         sharp_h,
-        paper_w,
-        paper_h,
+        canon_w,
+        canon_paper_h,
         footer_label,
         cmds,
-        ss,
+        zoom_ratio,
+        supersample,
     );
     #[cfg(not(target_os = "windows"))]
-    let painted_text_lines: Option<Vec<RenderedTextLine>> = None;
+    let painted_text_lines: Option<Vec<RenderedTextLine>> = {
+        let _ = (canon_w, canon_paper_h, footer_label, zoom_ratio, supersample);
+        None
+    };
 
     // Ensure opaque alpha across the entire rendered page tile
     for px in buf.chunks_exact_mut(4) {
@@ -2985,6 +2999,7 @@ fn paint_page_bgra(
 fn build_rendered_text_lines(
     cmds: &[PageDrawCmd],
     measurer: &mut FontMeasurer,
+    zoom_ratio: f32,
 ) -> Vec<RenderedTextLine> {
     let mut out = Vec::new();
     for cmd in cmds {
@@ -2992,7 +3007,7 @@ fn build_rendered_text_lines(
             continue;
         };
         let mut text = String::new();
-        let mut char_x = vec![*x];
+        let mut char_x = vec![*x * zoom_ratio];
         let mut char_bytes = vec![0usize];
         let mut cur_x = *x;
         let mut max_fs = 0.0f32;
@@ -3031,7 +3046,7 @@ fn build_rendered_text_lines(
             for (ch, cw) in raw_chars {
                 text.push(ch);
                 cur_x += cw * scale_w;
-                char_x.push(cur_x);
+                char_x.push(cur_x * zoom_ratio);
                 char_bytes.push(text.len());
             }
         }
@@ -3039,14 +3054,14 @@ fn build_rendered_text_lines(
         if text.is_empty() || max_fs <= 0.0 {
             continue;
         }
-        let h = max_fs * 1.28;
-        let w = (cur_x - *x).max(0.0);
+        let h = max_fs * zoom_ratio * 1.28;
+        let w = ((cur_x - *x) * zoom_ratio).max(0.0);
         out.push(RenderedTextLine {
-            x: *x,
-            y: *y,
+            x: *x * zoom_ratio,
+            y: *y * zoom_ratio,
             w,
             h,
-            font_size: max_fs,
+            font_size: max_fs * zoom_ratio,
             text,
             char_x,
             char_bytes,
@@ -3424,12 +3439,14 @@ mod win32_raster {
         buf: &mut [u8],
         w: usize,
         h: usize,
-        paper_w: f32,
-        paper_h: f32,
+        canon_w: f32,
+        canon_paper_h: f32,
         footer_label: Option<&str>,
         cmds: &[PageDrawCmd],
-        ss: f32,
+        zoom_ratio: f32,
+        supersample: f32,
     ) -> Option<Vec<RenderedTextLine>> {
+        let paint_ss = zoom_ratio * supersample;
         let has_text = footer_label.is_some()
             || cmds
                 .iter()
@@ -3480,9 +3497,9 @@ mod win32_raster {
                 let PageDrawCmd::TextLine { x, y, runs } = cmd else {
                     continue;
                 };
-                let mut cur_x = (*x * ss).round() as i32;
-                let line_start_logical = (cur_x as f32) / ss;
-                let line_y = (*y * ss).round() as i32;
+                let mut cur_x = (*x * paint_ss).round() as i32;
+                let line_start_logical = (cur_x as f32) / supersample;
+                let line_y = (*y * paint_ss).round() as i32;
                 let mut line_text = String::new();
                 let mut char_x = vec![line_start_logical];
                 let mut char_bytes = vec![0usize];
@@ -3493,7 +3510,7 @@ mod win32_raster {
                         continue;
                     }
                     max_fs = max_fs.max(run.font_size);
-                    let px_h = (run.font_size * ss).round().max(6.0) as i32;
+                    let px_h = (run.font_size * paint_ss).round().max(6.0) as i32;
                     let hf = font_cache.get_or_create(
                         run.font_family,
                         px_h,
@@ -3540,7 +3557,7 @@ mod win32_raster {
                             cur_x - 2,
                             line_y,
                             cur_x + sz.cx + 2,
-                            line_y + (run.font_size * ss * 1.2).round() as i32,
+                            line_y + (run.font_size * paint_ss * 1.2).round() as i32,
                             bg,
                         );
                     }
@@ -3549,7 +3566,7 @@ mod win32_raster {
                     TextOutW(hdc, cur_x, line_y, utf16.as_ptr(), utf16.len() as i32);
 
                     if run.underline {
-                        let uy = line_y + (run.font_size * ss * 1.05).round() as i32;
+                        let uy = line_y + (run.font_size * paint_ss * 1.05).round() as i32;
                         super::fill_bgra_rect(
                             dib_slice,
                             w,
@@ -3557,12 +3574,12 @@ mod win32_raster {
                             cur_x,
                             uy,
                             cur_x + sz.cx,
-                            uy + ss.round().max(1.0) as i32,
+                            uy + paint_ss.round().max(1.0) as i32,
                             run.rgb,
                         );
                     }
                     if run.strike {
-                        let sy = line_y + (run.font_size * ss * 0.58).round() as i32;
+                        let sy = line_y + (run.font_size * paint_ss * 0.58).round() as i32;
                         super::fill_bgra_rect(
                             dib_slice,
                             w,
@@ -3570,7 +3587,7 @@ mod win32_raster {
                             cur_x,
                             sy,
                             cur_x + sz.cx,
-                            sy + ss.round().max(1.0) as i32,
+                            sy + paint_ss.round().max(1.0) as i32,
                             run.rgb,
                         );
                     }
@@ -3587,7 +3604,7 @@ mod win32_raster {
                             ((sz.cx as f32) * (utf16_end as f32 / total_u16 as f32)).round() as i32
                         };
                         line_text.push(ch);
-                        char_x.push((cur_x + dx_px) as f32 / ss);
+                        char_x.push((cur_x + dx_px) as f32 / supersample);
                         char_bytes.push(line_text.len());
                     }
 
@@ -3595,13 +3612,13 @@ mod win32_raster {
                 }
 
                 if !line_text.is_empty() && max_fs > 0.0 {
-                    let logical_w = ((cur_x as f32) / ss - line_start_logical).max(0.0);
+                    let logical_w = ((cur_x as f32) / supersample - line_start_logical).max(0.0);
                     rendered_lines.push(RenderedTextLine {
                         x: line_start_logical,
-                        y: *y,
+                        y: *y * zoom_ratio,
                         w: logical_w,
-                        h: max_fs * 1.28,
-                        font_size: max_fs,
+                        h: max_fs * zoom_ratio * 1.28,
+                        font_size: max_fs * zoom_ratio,
                         text: line_text,
                         char_x,
                         char_bytes,
@@ -3610,7 +3627,7 @@ mod win32_raster {
             }
 
             if let Some(label) = footer_label {
-                let px_h = (11.0 * ss).round() as i32;
+                let px_h = (11.0 * paint_ss).round().max(6.0) as i32;
                 let hf = font_cache.get_or_create(
                     RasterFontFamily::Sans,
                     px_h,
@@ -3623,9 +3640,9 @@ mod win32_raster {
                     SetTextColor(hdc, rgb_to_colorref(N450));
                     let mut rect = Rect {
                         left: 0,
-                        top: ((paper_h + 6.0) * ss).round() as i32,
-                        right: (paper_w * ss).round() as i32,
-                        bottom: ((paper_h + 24.0) * ss).round() as i32,
+                        top: ((canon_paper_h + 6.0) * paint_ss).round() as i32,
+                        right: (canon_w * paint_ss).round() as i32,
+                        bottom: ((canon_paper_h + 24.0) * paint_ss).round() as i32,
                     };
                     let utf16: Vec<u16> = label.encode_utf16().collect();
                     DrawTextW(
@@ -4198,5 +4215,90 @@ Second line of text here.
         assert_eq!(hit_b, (line_idx, end_c));
         let sel = page.extract_selection(hit_a, hit_b).unwrap();
         assert_eq!(sel.selected_text, "Prism");
+    }
+
+    #[test]
+    fn layout_is_invariant_across_zoom_levels() {
+        let tex = r"\documentclass[10pt,a4paper]{article}
+\usepackage[margin=0.6in]{geometry}
+\begin{document}
+\begin{center}
+  {\fontsize{23}{25}\selectfont\bfseries Satwik Kumar Panda}\\[4pt]
+  {\small Bhubaneswar, India \; $|$ \; +91 80184 36916}
+\end{center}
+\section{Professional Summary}
+Tech generalist and computer science student with hands-on experience across frontend and backend engineering, mobile and desktop applications, cloud deployment, and CI/CD pipelines across production environments.
+\section{Experience}
+\textbf{Pangaea (Freelance)}\hfill{\small May 2026 -- Present}
+\begin{itemize}
+  \item Architected responsive UI/UX design systems and full-stack features across 3 commercial platforms.
+  \item Engineered dynamic web interfaces and micro-interactions reducing average page load latency.
+\end{itemize}
+\end{document}";
+        let compile = compile_project(
+            Path::new("."),
+            "resume.tex",
+            tex,
+            &["resume.tex".to_string()],
+            TexEngine::PdfLaTeX,
+            false,
+        );
+        let cfg = ProgressiveBlurConfig::default();
+        let buckets = [256u32, 512, 768, 1024, 1536];
+        let mut baseline_texts: Option<Vec<String>> = None;
+        let mut baseline_aspect: Option<f32> = None;
+        let mut baseline_norm: Option<Vec<(f32, f32, f32)>> = None;
+
+        for bucket in buckets {
+            let key = PreviewZoomKey {
+                compile_revision: 1,
+                page_size: PageSize::A4,
+                rotation_deg: 0,
+                preview_layout: PreviewLayout::Segmented,
+                paper_w_bucket: bucket,
+                search_query: String::new(),
+                search_match_idx: 0,
+                highlighted_heading: None,
+                blur_config_hash: cfg.config_hash(),
+            };
+            let snap = render_document_snapshot_incremental(
+                Path::new("."),
+                &compile,
+                &[compile.doc.blocks.clone()],
+                key,
+                &cfg,
+                None,
+                false,
+            );
+            let p = &snap.pages[0];
+            let texts: Vec<String> = p.text_lines.iter().map(|l| l.text.clone()).collect();
+            let aspect = p.logical_h / p.logical_w;
+            let norm: Vec<(f32, f32, f32)> = p
+                .text_lines
+                .iter()
+                .map(|l| (l.x / p.logical_w, l.y / p.logical_h, l.font_size / p.logical_w))
+                .collect();
+
+            if let Some(ref b_texts) = baseline_texts {
+                assert_eq!(&texts, b_texts, "line breaks shifted at bucket {bucket}");
+                assert!(
+                    (aspect - baseline_aspect.unwrap()).abs() < 0.002,
+                    "aspect ratio shifted at bucket {bucket}: {aspect} vs {}",
+                    baseline_aspect.unwrap()
+                );
+                for (i, (&(nx, ny, nfs), &(bx, by, bfs))) in
+                    norm.iter().zip(baseline_norm.as_ref().unwrap()).enumerate()
+                {
+                    assert!(
+                        (nx - bx).abs() < 0.01 && (ny - by).abs() < 0.01 && (nfs - bfs).abs() < 0.01,
+                        "line {i} geometry shifted at bucket {bucket}: ({nx}, {ny}, {nfs}) vs ({bx}, {by}, {bfs})"
+                    );
+                }
+            } else {
+                baseline_texts = Some(texts);
+                baseline_aspect = Some(aspect);
+                baseline_norm = Some(norm);
+            }
+        }
     }
 }

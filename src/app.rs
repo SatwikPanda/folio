@@ -402,7 +402,7 @@ impl WorkspaceState {
                 };
                 avail_w.min(max_fit)
             }
-            ZoomLevel::Percent(_) => (base_paper_w * self.zoom.scale_factor()).clamp(220.0, 1800.0),
+            ZoomLevel::Percent(_) => (base_paper_w * self.zoom.scale_factor()).clamp(220.0, 2200.0),
         };
         let search_query = if self.pdf_search_open {
             self.pdf_search_input
