@@ -45,8 +45,9 @@ pub enum VoiceInputState {
     Recording {
         elapsed_secs: f32,
         level: f32,
+        gpu_ready: bool,
+        live_transcribing: bool,
     },
-    LoadingGpu,
     Transcribing,
 }
 
@@ -669,6 +670,8 @@ fn render_composer_card(
                 .child(
                     div()
                         .w_full()
+                        .min_w_0()
+                        .overflow_hidden()
                         .px(px(6.0))
                         .min_h(px(24.0))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
@@ -884,24 +887,35 @@ fn render_composer_card(
                                     let vs = state.voice_state;
                                     let active_here = state.voice_active_here;
                                     let is_recording = matches!(vs, VoiceInputState::Recording { .. });
-                                    let is_loading_gpu = matches!(vs, VoiceInputState::LoadingGpu);
                                     let is_transcribing = matches!(vs, VoiceInputState::Transcribing);
-                                    let show_expanded = active_here
-                                        && (is_recording || is_loading_gpu || is_transcribing);
+                                    let show_expanded = active_here && (is_recording || is_transcribing);
                                     if is_recording && (active_here || !is_busy) {
-                                        let elapsed_secs = match vs {
-                                            VoiceInputState::Recording { elapsed_secs, .. } => elapsed_secs,
-                                            _ => 0.0,
-                                        };
-                                        let level = match vs {
-                                            VoiceInputState::Recording { level, .. } => level,
-                                            _ => 0.0,
+                                        let (elapsed_secs, level, gpu_ready, live_transcribing) = match vs {
+                                            VoiceInputState::Recording {
+                                                elapsed_secs,
+                                                level,
+                                                gpu_ready,
+                                                live_transcribing,
+                                            } => (elapsed_secs, level, gpu_ready, live_transcribing),
+                                            _ => (0.0, 0.0, false, false),
                                         };
                                         let total_s = elapsed_secs.max(0.0) as u32;
                                         let mins = total_s / 60;
                                         let secs = total_s % 60;
-                                        let timer_txt = format!("{mins}:{secs:02}");
+                                        let prefix = if !gpu_ready {
+                                            "GPU"
+                                        } else if live_transcribing {
+                                            "Live"
+                                        } else {
+                                            "Rec"
+                                        };
+                                        let timer_txt = format!("{prefix} · {mins}:{secs:02}");
                                         let bar_w = (4.0 + level.clamp(0.0, 1.0) * 14.0).round();
+                                        let dot_col = if !gpu_ready {
+                                            ACCENT_WARNING
+                                        } else {
+                                            ACCENT_ERROR
+                                        };
                                         div()
                                             .id((id_prefix, 4u64))
                                             .h(px(30.0))
@@ -929,7 +943,7 @@ fn render_composer_card(
                                                 div()
                                                     .size(px(7.0))
                                                     .rounded(radius_pill())
-                                                    .bg(color(ACCENT_ERROR)),
+                                                    .bg(color(dot_col)),
                                             ))
                                             .child(
                                                 div()
@@ -943,24 +957,21 @@ fn render_composer_card(
                                                             .h_full()
                                                             .w(px(bar_w))
                                                             .rounded(radius_pill())
-                                                            .bg(color(ACCENT_ERROR)),
+                                                            .bg(color(dot_col)),
                                                     ),
                                             )
                                             .child(
                                                 div()
                                                     .text_size(px(11.5))
                                                     .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(color(ACCENT_ERROR))
+                                                    .text_color(color(dot_col))
                                                     .whitespace_nowrap()
                                                     .child(timer_txt),
                                             )
                                             .into_any_element()
-                                    } else if show_expanded && (is_loading_gpu || is_transcribing) {
-                                        let (dot_col, label) = if is_loading_gpu {
-                                            (ACCENT_WARNING, "GPU...")
-                                        } else {
-                                            (AI_ACCENT_BLUE, "Transcribing...")
-                                        };
+                                    } else if show_expanded && is_transcribing {
+                                        let dot_col = AI_ACCENT_BLUE;
+                                        let label = "Finishing...";
                                         div()
                                             .id((id_prefix, 4u64))
                                             .h(px(30.0))

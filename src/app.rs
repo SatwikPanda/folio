@@ -381,11 +381,24 @@ pub struct WorkspaceState {
     pub _ai_edit_task: Option<Task<()>>,
     pub voice_state: crate::components::ai_dock::VoiceInputState,
     pub voice_target_is_chat_tab: bool,
-    pub voice_recorder: Option<crate::services::voice::AudioRecorder>,
+    pub voice_recorder: Option<Arc<crate::services::voice::AudioRecorder>>,
+    pub voice_live_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub voice_live_session: Option<Arc<std::sync::Mutex<LiveVoiceSession>>>,
     pub _voice_poll_task: Option<Task<()>>,
-    pub _voice_prewarm_task: Option<Task<()>>,
+    pub _voice_live_task: Option<Task<()>>,
     pub _voice_transcribe_task: Option<Task<()>>,
     pub _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Debug, Clone)]
+pub struct LiveVoiceSession {
+    pub base_text: String,
+    pub committed_text: String,
+    pub partial_text: String,
+    pub committed_offset: usize,
+    pub last_transcribed_total: usize,
+    pub gpu_ready: bool,
+    pub pass_inflight: bool,
 }
 
 impl WorkspaceState {
@@ -643,6 +656,12 @@ pub struct PrismApp {
     settings_models_req_seq: u64,
     pub settings_testing_ai: bool,
     pub settings_test_result: Option<(bool, String)>,
+    pub voice_install_status: crate::services::voice::EloquentInstallStatus,
+    pub voice_download_active: bool,
+    pub voice_download_progress: Option<crate::services::voice::EloquentDownloadProgress>,
+    pub voice_download_error: Option<String>,
+    pub voice_prewarming: bool,
+    voice_download_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub projects: Vec<ProjectSummary>,
     pub screen: AppScreen,
     pub dashboard_view: ViewMode,
@@ -667,6 +686,9 @@ pub struct PrismApp {
     _settings_backdrop_task: Option<Task<()>>,
     _drag_backdrop_task: Option<Task<()>>,
     _io_task: Option<Task<()>>,
+    _voice_download_task: Option<Task<()>>,
+    _voice_download_poll_task: Option<Task<()>>,
+    _voice_settings_prewarm_task: Option<Task<()>>,
     _app_subscriptions: Vec<Subscription>,
 }
 
@@ -784,6 +806,12 @@ impl PrismApp {
             settings_models_req_seq: 0,
             settings_testing_ai: false,
             settings_test_result: None,
+            voice_install_status: crate::services::voice::eloquent_install_status(),
+            voice_download_active: false,
+            voice_download_progress: None,
+            voice_download_error: None,
+            voice_prewarming: false,
+            voice_download_cancel: None,
             projects,
             screen: AppScreen::Dashboard,
             dashboard_view: ViewMode::List,
@@ -808,6 +836,9 @@ impl PrismApp {
             _settings_backdrop_task: None,
             _drag_backdrop_task: None,
             _io_task: None,
+            _voice_download_task: None,
+            _voice_download_poll_task: None,
+            _voice_settings_prewarm_task: None,
             _app_subscriptions: vec![
                 sub_search,
                 sub_modal,
@@ -893,6 +924,7 @@ impl PrismApp {
         self.settings_testing_ai = false;
         self.settings_test_result = None;
         self._ai_test_task = None;
+        self.voice_install_status = crate::services::voice::eloquent_install_status();
 
         let keys_map = self.storage.secure_store().load_all_provider_keys();
         let active_provider = self.settings.ai_provider;
@@ -1640,8 +1672,16 @@ impl PrismApp {
             cx.new(|cx| TextInput::new(cx, "filename.tex (Enter)").with_font_size(12.5));
         let new_folder_input =
             cx.new(|cx| TextInput::new(cx, "folder name (Enter)").with_font_size(12.5));
-        let dock_input = cx.new(|cx| TextInput::new(cx, "Ask anything").with_font_size(14.5));
-        let chat_tab_input = cx.new(|cx| TextInput::new(cx, "Ask anything").with_font_size(14.5));
+        let dock_input = cx.new(|cx| {
+            TextInput::new(cx, "Ask anything")
+                .with_font_size(14.5)
+                .with_multiline(6)
+        });
+        let chat_tab_input = cx.new(|cx| {
+            TextInput::new(cx, "Ask anything")
+                .with_font_size(14.5)
+                .with_multiline(6)
+        });
         let comment_search_input = cx.new(|cx| TextInput::new(cx, "Search").with_font_size(12.5));
         let comment_draft_input = cx.new(|cx| {
             TextInput::new(cx, "Add a comment on current line (Enter)...").with_font_size(12.5)
@@ -1934,8 +1974,10 @@ impl PrismApp {
             voice_state: crate::components::ai_dock::VoiceInputState::Idle,
             voice_target_is_chat_tab: false,
             voice_recorder: None,
+            voice_live_stop: None,
+            voice_live_session: None,
             _voice_poll_task: None,
-            _voice_prewarm_task: None,
+            _voice_live_task: None,
             _voice_transcribe_task: None,
             _subscriptions: vec![
                 sub_ed, sub_fs, sub_nf, sub_nfo, sub_dock, sub_chat, sub_cs, sub_cd, sub_ats,
@@ -3529,18 +3571,179 @@ impl PrismApp {
         }
     }
 
+    pub fn start_voice_model_download(&mut self, cx: &mut Context<Self>) {
+        if self.voice_download_active {
+            return;
+        }
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use crate::services::voice::{
+            ELOQUENT_MODEL_EXPECTED_BYTES, EloquentDownloadProgress, default_eloquent_install_dir,
+            download_eloquent_runtime, eloquent_install_status,
+        };
+
+        let target_dir = default_eloquent_install_dir();
+        let initial_progress = EloquentDownloadProgress {
+            stage: "Preparing download...".to_string(),
+            downloaded_bytes: 0,
+            total_bytes: ELOQUENT_MODEL_EXPECTED_BYTES,
+            speed_bps: 0.0,
+            eta_secs: None,
+            overall_fraction: 0.0,
+        };
+        let progress = Arc::new(std::sync::Mutex::new(initial_progress.clone()));
+        let cancel = Arc::new(AtomicBool::new(false));
+
+        self.voice_download_active = true;
+        self.voice_download_error = None;
+        self.voice_download_progress = Some(initial_progress);
+        self.voice_download_cancel = Some(cancel.clone());
+
+        let progress_poll = progress.clone();
+        let poll_task = cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor()
+                    .timer(Duration::from_millis(150))
+                    .await;
+                let snap = progress_poll.lock().ok().map(|p| p.clone());
+                let keep_going = this
+                    .update(cx, |this, cx| {
+                        if !this.voice_download_active {
+                            return false;
+                        }
+                        if let Some(s) = snap {
+                            this.voice_download_progress = Some(s);
+                            cx.notify();
+                        }
+                        true
+                    })
+                    .unwrap_or(false);
+                if !keep_going {
+                    break;
+                }
+            }
+        });
+
+        let dl_task = cx.spawn(async move |this, cx| {
+            let cancel_chk = cancel.clone();
+            let res = cx
+                .background_executor()
+                .spawn(async move { download_eloquent_runtime(&target_dir, progress, cancel) })
+                .await;
+            let was_cancelled = cancel_chk.load(Ordering::Acquire);
+            let _ = this.update(cx, |this, cx| {
+                this.voice_download_active = false;
+                this.voice_download_cancel = None;
+                this._voice_download_poll_task = None;
+                this._voice_download_task = None;
+                this.voice_install_status = eloquent_install_status();
+                match res {
+                    Ok(_) => {
+                        this.voice_download_progress = None;
+                        this.voice_download_error = None;
+                        this.show_toast("Offline GPU voice model ready (Gemma 4 E2B)", cx);
+                    }
+                    Err(e) => {
+                        this.voice_download_progress = None;
+                        if was_cancelled {
+                            this.voice_download_error = None;
+                            this.show_toast(
+                                "Download paused — resume anytime in Settings → Voice",
+                                cx,
+                            );
+                        } else {
+                            let msg = format!("{e}");
+                            this.voice_download_error = Some(msg.clone());
+                            this.show_toast(format!("Voice model download failed: {msg}"), cx);
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        });
+
+        self._voice_download_poll_task = Some(poll_task);
+        self._voice_download_task = Some(dl_task);
+        cx.notify();
+    }
+
+    pub fn cancel_voice_model_download(&mut self, cx: &mut Context<Self>) {
+        if let Some(cancel) = &self.voice_download_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            if let Some(p) = &mut self.voice_download_progress {
+                p.stage = "Cancelling download...".to_string();
+            }
+            cx.notify();
+        }
+    }
+
+    pub fn remove_voice_model(&mut self, cx: &mut Context<Self>) {
+        use crate::services::voice::{EloquentInstallStatus, eloquent_install_status, remove_eloquent_runtime};
+        let target_dir = match &self.voice_install_status {
+            EloquentInstallStatus::Installed { dir, .. } => dir.clone(),
+            EloquentInstallStatus::NotInstalled { install_dir, .. } => install_dir.clone(),
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { remove_eloquent_runtime(&target_dir) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.voice_install_status = eloquent_install_status();
+                match res {
+                    Ok(()) => this.show_toast("Removed offline GPU voice model", cx),
+                    Err(e) => this.show_toast(format!("Failed to remove voice model: {e}"), cx),
+                }
+                cx.notify();
+            });
+        });
+        self._io_task = Some(task);
+    }
+
+    pub fn prewarm_voice_gpu_from_settings(&mut self, cx: &mut Context<Self>) {
+        if self.voice_prewarming {
+            return;
+        }
+        self.voice_prewarming = true;
+        cx.notify();
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { crate::services::voice::EloquentGpuEngine::global().prewarm_gpu() })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.voice_prewarming = false;
+                this._voice_settings_prewarm_task = None;
+                match res {
+                    Ok(()) => this.show_toast("GPU voice engine loaded and ready", cx),
+                    Err(e) => this.show_toast(format!("GPU voice init failed: {e}"), cx),
+                }
+                cx.notify();
+            });
+        });
+        self._voice_settings_prewarm_task = Some(task);
+    }
+
     pub fn toggle_voice_dictation(
         &mut self,
         for_chat_tab: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        use std::sync::atomic::{AtomicBool, Ordering};
         use crate::components::ai_dock::VoiceInputState;
-        use crate::services::voice::{AudioRecorder, EloquentGpuEngine, resolve_eloquent_paths};
+        use crate::services::voice::{
+            AudioRecorder, EloquentGpuEngine, compose_live_dictation, encode_pcm16_wav,
+            has_speech_energy, resolve_eloquent_paths, trailing_silence_secs,
+        };
 
         enum Action {
             Busy,
-            Stop(AudioRecorder, bool),
+            Stop {
+                recorder: Arc<AudioRecorder>,
+                live_stop: Option<Arc<AtomicBool>>,
+                session: Option<Arc<std::sync::Mutex<LiveVoiceSession>>>,
+                target_chat: bool,
+            },
             Start,
         }
 
@@ -3549,12 +3752,23 @@ impl PrismApp {
                 return;
             };
             match w.voice_state {
-                VoiceInputState::LoadingGpu | VoiceInputState::Transcribing => Action::Busy,
+                VoiceInputState::Transcribing => Action::Busy,
                 VoiceInputState::Recording { .. } => {
-                    if let Some(rec) = w.voice_recorder.take() {
+                    if let Some(recorder) = w.voice_recorder.take() {
+                        let live_stop = w.voice_live_stop.take();
+                        if let Some(flag) = &live_stop {
+                            flag.store(true, Ordering::Release);
+                        }
+                        let session = w.voice_live_session.take();
                         w._voice_poll_task = None;
+                        w._voice_live_task = None;
                         w.voice_state = VoiceInputState::Transcribing;
-                        Action::Stop(rec, w.voice_target_is_chat_tab)
+                        Action::Stop {
+                            recorder,
+                            live_stop,
+                            session,
+                            target_chat: w.voice_target_is_chat_tab,
+                        }
                     } else {
                         w.voice_state = VoiceInputState::Idle;
                         Action::Start
@@ -3566,42 +3780,70 @@ impl PrismApp {
 
         match action {
             Action::Busy => {
-                self.show_toast("Offline GPU voice transcription is already running", cx);
+                self.show_toast("Offline GPU voice transcription is finishing...", cx);
             }
-            Action::Stop(recorder, target_chat) => {
+            Action::Stop {
+                recorder,
+                live_stop,
+                session,
+                target_chat,
+            } => {
+                if let Some(flag) = live_stop {
+                    flag.store(true, Ordering::Release);
+                }
                 cx.notify();
                 let task = cx.spawn(async move |this, cx| {
                     let res = cx
                         .background_executor()
                         .spawn(async move {
-                            let wav = recorder.stop()?;
-                            EloquentGpuEngine::global().transcribe_wav_gpu(wav)
+                            let all_samples = recorder.stop()?;
+                            let snap = session.as_ref().and_then(|s| s.lock().ok().map(|g| g.clone()));
+                            let Some(mut s) = snap else {
+                                if !has_speech_energy(&all_samples, 0.008) {
+                                    return Ok(String::new());
+                                }
+                                let wav = encode_pcm16_wav(&all_samples, 16_000);
+                                return EloquentGpuEngine::global().transcribe_wav_gpu(wav);
+                            };
+
+                            let tail_start = s.committed_offset.min(all_samples.len());
+                            let tail = &all_samples[tail_start..];
+                            let needs_final = all_samples.len() > s.last_transcribed_total + 1600
+                                && tail.len() >= 4800
+                                && has_speech_energy(tail, 0.008);
+                            if needs_final {
+                                let wav = encode_pcm16_wav(tail, 16_000);
+                                if let Ok(text) = EloquentGpuEngine::global().transcribe_wav_gpu(wav)
+                                {
+                                    let trimmed = text.trim();
+                                    if !trimmed.is_empty() {
+                                        s.partial_text = trimmed.to_string();
+                                    }
+                                }
+                            }
+                            Ok::<_, anyhow::Error>(compose_live_dictation(
+                                &s.base_text,
+                                &s.committed_text,
+                                &s.partial_text,
+                            ))
                         })
                         .await;
+
                     let _ = this.update(cx, |this, cx| {
                         let mut toast_msg: Option<String> = None;
                         if let AppScreen::Workspace(w) = &mut this.screen {
                             w.voice_state = VoiceInputState::Idle;
                             w._voice_transcribe_task = None;
                             match res {
-                                Ok(transcript) => {
-                                    let trimmed = transcript.trim();
-                                    if !trimmed.is_empty() {
+                                Ok(final_text) => {
+                                    if !final_text.trim().is_empty() {
                                         let target_input = if target_chat {
                                             w.chat_tab_input.clone()
                                         } else {
                                             w.dock_input.clone()
                                         };
                                         target_input.update(cx, |ti, cx| {
-                                            let existing = ti.text().to_string();
-                                            let combined = if existing.trim().is_empty() {
-                                                trimmed.to_string()
-                                            } else if existing.ends_with(char::is_whitespace) {
-                                                format!("{existing}{trimmed}")
-                                            } else {
-                                                format!("{existing} {trimmed}")
-                                            };
-                                            ti.set_text(combined, cx);
+                                            ti.set_text(final_text, cx);
                                         });
                                     } else {
                                         toast_msg =
@@ -3626,69 +3868,220 @@ impl PrismApp {
             }
             Action::Start => {
                 if resolve_eloquent_paths().is_none() {
+                    self.voice_install_status = crate::services::voice::eloquent_install_status();
+                    self.open_settings(SettingsTab::Voice, window, cx);
                     self.show_toast(
-                        "Offline GPU voice runtime not installed — run packaging\\install-eloquent.ps1",
+                        "Voice model not installed — download it in Settings → Voice",
                         cx,
                     );
                     return;
                 }
                 let recorder = match AudioRecorder::start() {
-                    Ok(r) => r,
+                    Ok(r) => Arc::new(r),
                     Err(e) => {
                         self.show_toast(format!("Microphone error: {e}"), cx);
                         return;
                     }
                 };
-                let target_input = {
-                    let AppScreen::Workspace(w) = &mut self.screen else {
+                let (target_input, base_text) = {
+                    let AppScreen::Workspace(w) = &self.screen else {
                         recorder.cancel();
                         return;
                     };
-                    w.voice_recorder = Some(recorder);
-                    w.voice_target_is_chat_tab = for_chat_tab;
-                    w.voice_state = VoiceInputState::Recording {
-                        elapsed_secs: 0.0,
-                        level: 0.0,
-                    };
-                    if for_chat_tab {
+                    let ti = if for_chat_tab {
                         w.chat_tab_input.clone()
                     } else {
                         w.dock_input.clone()
-                    }
+                    };
+                    let base = ti.read(cx).text().to_string();
+                    (ti, base)
                 };
                 window.focus(&target_input.focus_handle(cx));
 
-                // Overlap GPU model initialization with user speech recording.
-                let prewarm_task = cx.spawn(async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { EloquentGpuEngine::global().prewarm_gpu() })
-                        .await;
-                    if let Err(e) = res {
-                        let _ = this.update(cx, |this, cx| {
-                            let mut show_err = false;
-                            if let AppScreen::Workspace(w) = &mut this.screen {
-                                w._voice_prewarm_task = None;
-                                if let Some(rec) = w.voice_recorder.take() {
-                                    rec.cancel();
-                                    w._voice_poll_task = None;
-                                    w.voice_state = VoiceInputState::Idle;
-                                    show_err = true;
+                let already_warm = EloquentGpuEngine::global().is_loaded();
+                let live_stop = Arc::new(AtomicBool::new(false));
+                let session = Arc::new(std::sync::Mutex::new(LiveVoiceSession {
+                    base_text,
+                    committed_text: String::new(),
+                    partial_text: String::new(),
+                    committed_offset: 0,
+                    last_transcribed_total: 0,
+                    gpu_ready: already_warm,
+                    pass_inflight: false,
+                }));
+
+                if let AppScreen::Workspace(w) = &mut self.screen {
+                    w.voice_recorder = Some(recorder.clone());
+                    w.voice_target_is_chat_tab = for_chat_tab;
+                    w.voice_live_stop = Some(live_stop.clone());
+                    w.voice_live_session = Some(session.clone());
+                    w.voice_state = VoiceInputState::Recording {
+                        elapsed_secs: 0.0,
+                        level: 0.0,
+                        gpu_ready: already_warm,
+                        live_transcribing: false,
+                    };
+                }
+
+                // Live rolling GPU transcription loop (prewarms first, then streams utterances live).
+                let rec_live = recorder.clone();
+                let stop_live = live_stop.clone();
+                let sess_live = session.clone();
+                let live_task = cx.spawn(async move |this, cx| {
+                    if !already_warm {
+                        let prewarm = cx
+                            .background_executor()
+                            .spawn(async move { EloquentGpuEngine::global().prewarm_gpu() })
+                            .await;
+                        match prewarm {
+                            Ok(()) => {
+                                if let Ok(mut s) = sess_live.lock() {
+                                    s.gpu_ready = true;
                                 }
                             }
-                            if show_err {
-                                this.show_toast(format!("Eloquent GPU init failed: {e}"), cx);
+                            Err(e) => {
+                                let _ = this.update(cx, |this, cx| {
+                                    let mut show_err = false;
+                                    if let AppScreen::Workspace(w) = &mut this.screen {
+                                        w._voice_live_task = None;
+                                        if let Some(rec) = w.voice_recorder.take() {
+                                            rec.cancel();
+                                            w.voice_live_stop = None;
+                                            w.voice_live_session = None;
+                                            w._voice_poll_task = None;
+                                            w.voice_state = VoiceInputState::Idle;
+                                            show_err = true;
+                                        }
+                                    }
+                                    if show_err {
+                                        this.show_toast(
+                                            format!("Eloquent GPU init failed: {e}"),
+                                            cx,
+                                        );
+                                    }
+                                });
+                                return;
                             }
-                        });
+                        }
+                    }
+
+                    loop {
+                        // Sleep ~850ms in short slices so Stop reacts promptly.
+                        for _ in 0..6 {
+                            if stop_live.load(Ordering::Acquire) {
+                                return;
+                            }
+                            cx.background_executor()
+                                .timer(Duration::from_millis(140))
+                                .await;
+                        }
+                        if stop_live.load(Ordering::Acquire) {
+                            return;
+                        }
+
+                        let (committed_offset, last_total, has_partial) = {
+                            let Ok(s) = sess_live.lock() else {
+                                return;
+                            };
+                            (
+                                s.committed_offset,
+                                s.last_transcribed_total,
+                                !s.partial_text.is_empty(),
+                            )
+                        };
+
+                        let (window_samples, total_samples) =
+                            rec_live.snapshot_from(committed_offset);
+                        if window_samples.len() < 9_600 || total_samples < last_total + 5_600 {
+                            continue;
+                        }
+                        if !has_speech_energy(&window_samples, 0.008) {
+                            continue;
+                        }
+                        let new_rel_start = last_total.saturating_sub(committed_offset);
+                        if has_partial
+                            && new_rel_start < window_samples.len()
+                            && !has_speech_energy(&window_samples[new_rel_start..], 0.007)
+                        {
+                            continue;
+                        }
+
+                        if let Ok(mut s) = sess_live.lock() {
+                            s.pass_inflight = true;
+                        }
+                        let wav = encode_pcm16_wav(&window_samples, 16_000);
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                EloquentGpuEngine::global().transcribe_wav_gpu(wav)
+                            })
+                            .await;
+                        if let Ok(mut s) = sess_live.lock() {
+                            s.pass_inflight = false;
+                        }
+                        if stop_live.load(Ordering::Acquire) {
+                            return;
+                        }
+
+                        if let Ok(raw_text) = res {
+                            let trimmed = raw_text.trim();
+                            if trimmed.is_empty() {
+                                continue;
+                            }
+                            let should_commit = window_samples.len() >= 16_000 * 14
+                                || (window_samples.len() >= 16_000 * 4
+                                    && trailing_silence_secs(&window_samples, 16_000, 0.006) >= 1.1);
+                            let live_combined = {
+                                let Ok(mut s) = sess_live.lock() else {
+                                    return;
+                                };
+                                s.last_transcribed_total = total_samples;
+                                if should_commit {
+                                    if !s.committed_text.is_empty() {
+                                        s.committed_text.push(' ');
+                                    }
+                                    s.committed_text.push_str(trimmed);
+                                    s.partial_text.clear();
+                                    s.committed_offset = total_samples;
+                                } else {
+                                    s.partial_text = trimmed.to_string();
+                                }
+                                compose_live_dictation(
+                                    &s.base_text,
+                                    &s.committed_text,
+                                    &s.partial_text,
+                                )
+                            };
+
+                            let _ = this.update(cx, |this, cx| {
+                                if stop_live.load(Ordering::Acquire) {
+                                    return;
+                                }
+                                if let AppScreen::Workspace(w) = &this.screen {
+                                    let ti = if for_chat_tab {
+                                        w.chat_tab_input.clone()
+                                    } else {
+                                        w.dock_input.clone()
+                                    };
+                                    ti.update(cx, |ti, cx| ti.set_text(live_combined, cx));
+                                }
+                                cx.notify();
+                            });
+                        }
                     }
                 });
 
-                // 120ms UI poll for live elapsed timer and mic RMS bar.
+                // 120ms UI poll for live elapsed timer, GPU-ready status, and mic RMS bar.
+                let poll_sess = session.clone();
                 let poll_task = cx.spawn(async move |this, cx| {
                     loop {
                         cx.background_executor()
                             .timer(Duration::from_millis(120))
                             .await;
+                        let (gpu_ready, live_transcribing) = poll_sess
+                            .lock()
+                            .map(|s| (s.gpu_ready, s.pass_inflight))
+                            .unwrap_or((false, false));
                         let keep_going = this
                             .update(cx, |this, cx| {
                                 let AppScreen::Workspace(w) = &mut this.screen else {
@@ -3698,6 +4091,8 @@ impl PrismApp {
                                     w.voice_state = VoiceInputState::Recording {
                                         elapsed_secs: rec.elapsed_secs(),
                                         level: rec.level(),
+                                        gpu_ready,
+                                        live_transcribing,
                                     };
                                     cx.notify();
                                     true
@@ -3713,7 +4108,7 @@ impl PrismApp {
                 });
 
                 if let AppScreen::Workspace(w) = &mut self.screen {
-                    w._voice_prewarm_task = Some(prewarm_task);
+                    w._voice_live_task = Some(live_task);
                     w._voice_poll_task = Some(poll_task);
                 }
                 cx.notify();

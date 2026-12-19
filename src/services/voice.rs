@@ -1,13 +1,19 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, OnceLock, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::JoinHandle;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 
 pub const ELOQUENT_MODEL_FILENAME: &str = "gemma-4-E2B-it.litertlm";
 pub const LITERT_DLL_FILENAME: &str = "litert-lm.dll";
+pub const REQUIRED_DLLS: &[&str] = &["litert-lm.dll", "dxcompiler.dll", "dxil.dll"];
+pub const ELOQUENT_MODEL_EXPECTED_BYTES: u64 = 2_481_831_936;
+pub const ELOQUENT_MODEL_MIN_VALID_BYTES: u64 = 100_000_000;
+pub const ELOQUENT_MODEL_URL: &str =
+    "https://huggingface.co/litert-community/gemma-4-E2B-it-litert-lm/resolve/main/gemma-4-E2B-it.litertlm";
+pub const LITERT_PYPI_METADATA_URL: &str = "https://pypi.org/pypi/litert-lm-api/0.21.0/json";
 
 const ELOQUENT_SYSTEM_PROMPT: &str = "You are Eloquent, an offline voice dictation engine. \
 Transcribe the user's speech cleanly into polished, well-punctuated text. \
@@ -23,8 +29,40 @@ pub struct EloquentPaths {
     pub cache_dir: PathBuf,
 }
 
+/// Install state of the offline GPU Eloquent runtime and model.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EloquentInstallStatus {
+    Installed {
+        dir: PathBuf,
+        total_bytes: u64,
+    },
+    NotInstalled {
+        install_dir: PathBuf,
+        partial_bytes: u64,
+    },
+}
+
+/// Live progress snapshot reported while downloading the Eloquent runtime and model.
+#[derive(Debug, Clone)]
+pub struct EloquentDownloadProgress {
+    pub stage: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: f64,
+    pub eta_secs: Option<u64>,
+    pub overall_fraction: f32,
+}
+
+/// Default per-user install location for downloaded Eloquent runtime & model files.
+pub fn default_eloquent_install_dir() -> PathBuf {
+    dirs::data_local_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("prism-local")
+        .join("eloquent")
+}
+
 /// Checks `<exe_dir>/eloquent/`, `<CARGO_MANIFEST_DIR>/runtime/eloquent/`, and
-/// `%LOCALAPPDATA%/prism-local/eloquent/` for `litert-lm.dll` and `gemma-4-E2B-it.litertlm`.
+/// `%LOCALAPPDATA%/prism-local/eloquent/` for all required DLLs and a valid `gemma-4-E2B-it.litertlm`.
 pub fn resolve_eloquent_paths() -> Option<EloquentPaths> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe()
@@ -32,10 +70,12 @@ pub fn resolve_eloquent_paths() -> Option<EloquentPaths> {
     {
         candidates.push(dir.join("eloquent"));
     }
-    candidates.push(Path::new(env!("CARGO_MANIFEST_DIR")).join("runtime").join("eloquent"));
-    if let Some(local) = dirs::data_local_dir() {
-        candidates.push(local.join("prism-local").join("eloquent"));
-    }
+    candidates.push(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("runtime")
+            .join("eloquent"),
+    );
+    candidates.push(default_eloquent_install_dir());
 
     let cache_dir = dirs::data_local_dir()
         .unwrap_or_else(std::env::temp_dir)
@@ -43,18 +83,175 @@ pub fn resolve_eloquent_paths() -> Option<EloquentPaths> {
         .join("eloquent_cache");
 
     for dir in candidates {
-        let dll = dir.join(LITERT_DLL_FILENAME);
+        let all_dlls_present = REQUIRED_DLLS.iter().all(|name| dir.join(name).is_file());
         let model = dir.join(ELOQUENT_MODEL_FILENAME);
-        if dll.is_file() && model.is_file() {
+        let model_ok = model
+            .metadata()
+            .map(|m| m.is_file() && m.len() >= ELOQUENT_MODEL_MIN_VALID_BYTES)
+            .unwrap_or(false);
+        if all_dlls_present && model_ok {
             return Some(EloquentPaths {
+                dll_path: dir.join(LITERT_DLL_FILENAME),
                 runtime_dir: dir,
-                dll_path: dll,
                 model_path: model,
                 cache_dir,
             });
         }
     }
     None
+}
+
+/// Returns whether the offline GPU voice runtime is installed, plus disk size or partial bytes.
+pub fn eloquent_install_status() -> EloquentInstallStatus {
+    if let Some(paths) = resolve_eloquent_paths() {
+        let mut total = paths.model_path.metadata().map(|m| m.len()).unwrap_or(0);
+        for name in REQUIRED_DLLS {
+            total = total.saturating_add(
+                paths
+                    .runtime_dir
+                    .join(name)
+                    .metadata()
+                    .map(|m| m.len())
+                    .unwrap_or(0),
+            );
+        }
+        return EloquentInstallStatus::Installed {
+            dir: paths.runtime_dir,
+            total_bytes: total,
+        };
+    }
+
+    let install_dir = default_eloquent_install_dir();
+    let partial_bytes = install_dir
+        .join(format!("{ELOQUENT_MODEL_FILENAME}.part"))
+        .metadata()
+        .map(|m| m.len())
+        .unwrap_or(0);
+    EloquentInstallStatus::NotInstalled {
+        install_dir,
+        partial_bytes,
+    }
+}
+
+/// Formats byte counts cleanly for UI display (`B`, `KB`, `MB`, `GB`).
+pub fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = KB * 1024.0;
+    const GB: f64 = MB * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.0} KB", b / KB)
+    } else {
+        format!("{bytes} B")
+    }
+}
+
+/// Formats an estimated time remaining in seconds cleanly for UI display.
+pub fn format_eta(secs: u64) -> String {
+    if secs >= 3600 {
+        let h = secs / 3600;
+        let m = (secs % 3600) / 60;
+        format!("{h}h {m:02}m")
+    } else if secs >= 60 {
+        let m = secs / 60;
+        let s = secs % 60;
+        format!("{m}m {s:02}s")
+    } else {
+        format!("{secs}s")
+    }
+}
+
+/// Computes root-mean-square energy of signed 16-bit PCM samples normalized to `[0.0, 1.0]`.
+pub fn pcm_rms(samples: &[i16]) -> f32 {
+    if samples.is_empty() {
+        return 0.0;
+    }
+    let sum_sq: f64 = samples
+        .iter()
+        .map(|&s| {
+            let f = s as f64 / 32768.0;
+            f * f
+        })
+        .sum();
+    (sum_sq / samples.len() as f64).sqrt() as f32
+}
+
+/// Returns `true` if any 200ms frame (at 16 kHz = 3,200 samples) reaches `min_rms`.
+pub fn has_speech_energy(samples: &[i16], min_rms: f32) -> bool {
+    const FRAME: usize = 3_200;
+    if samples.is_empty() {
+        return false;
+    }
+    samples.chunks(FRAME).any(|frame| pcm_rms(frame) >= min_rms)
+}
+
+/// Walks backward in 100ms frames from the end of `samples` while energy stays below `silence_rms`.
+pub fn trailing_silence_secs(samples: &[i16], sample_rate: u32, silence_rms: f32) -> f32 {
+    if samples.is_empty() || sample_rate == 0 {
+        return 0.0;
+    }
+    let frame = ((sample_rate / 10) as usize).max(1);
+    let mut silent_samples = 0usize;
+    let mut end = samples.len();
+    while end > 0 {
+        let start = end.saturating_sub(frame);
+        if pcm_rms(&samples[start..end]) < silence_rms {
+            silent_samples += end - start;
+            end = start;
+        } else {
+            break;
+        }
+    }
+    silent_samples as f32 / sample_rate as f32
+}
+
+/// Cleanly composes existing input text with committed live utterances and the current partial hypothesis.
+pub fn compose_live_dictation(base: &str, committed: &str, partial: &str) -> String {
+    let mut dictation = String::new();
+    for seg in [committed.trim(), partial.trim()] {
+        if seg.is_empty() {
+            continue;
+        }
+        if !dictation.is_empty() {
+            dictation.push(' ');
+        }
+        dictation.push_str(seg);
+    }
+    if dictation.is_empty() {
+        return base.to_string();
+    }
+    if base.trim().is_empty() {
+        return dictation;
+    }
+    if base.ends_with(char::is_whitespace) {
+        format!("{base}{dictation}")
+    } else {
+        format!("{base} {dictation}")
+    }
+}
+
+/// Extracts the Windows x64 wheel `(url, size_bytes)` from PyPI package metadata JSON.
+pub fn parse_pypi_win_amd64_wheel_url(json_str: &str) -> Result<(String, u64)> {
+    let v: serde_json::Value =
+        serde_json::from_str(json_str).context("Failed to parse PyPI JSON metadata")?;
+    let urls = v
+        .get("urls")
+        .and_then(|u| u.as_array())
+        .ok_or_else(|| anyhow!("PyPI metadata missing 'urls' array"))?;
+    for entry in urls {
+        let filename = entry.get("filename").and_then(|s| s.as_str()).unwrap_or("");
+        if filename.ends_with("win_amd64.whl")
+            && let Some(url) = entry.get("url").and_then(|s| s.as_str())
+        {
+            let size = entry.get("size").and_then(|s| s.as_u64()).unwrap_or(0);
+            return Ok((url.to_string(), size));
+        }
+    }
+    Err(anyhow!("Could not find win_amd64 wheel in PyPI metadata"))
 }
 
 /// Encodes mono 16-bit signed little-endian PCM samples into a RIFF WAVE buffer.
@@ -162,8 +359,9 @@ pub fn parse_litert_response_text(json_str: &str) -> Result<String> {
 pub struct AudioRecorder {
     stop_flag: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
+    samples: Arc<Mutex<Vec<i16>>>,
     started_at: Instant,
-    thread: Option<JoinHandle<Result<Vec<i16>>>>,
+    thread: Mutex<Option<JoinHandle<Result<()>>>>,
 }
 
 impl AudioRecorder {
@@ -175,26 +373,37 @@ impl AudioRecorder {
         f32::from_bits(self.level_bits.load(Ordering::Relaxed)).clamp(0.0, 1.0)
     }
 
+    /// Returns a cloned slice of recorded PCM samples starting at `sample_offset` plus the total sample count.
+    pub fn snapshot_from(&self, sample_offset: usize) -> (Vec<i16>, usize) {
+        let guard = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        let total = guard.len();
+        let start = sample_offset.min(total);
+        (guard[start..].to_vec(), total)
+    }
+
     pub fn start() -> Result<Self> {
         #[cfg(target_os = "windows")]
         {
             let stop_flag = Arc::new(AtomicBool::new(false));
             let level_bits = Arc::new(AtomicU32::new(0f32.to_bits()));
+            let samples = Arc::new(Mutex::new(Vec::with_capacity(16_000 * 30)));
             let stop_bg = stop_flag.clone();
             let level_bg = level_bits.clone();
+            let samples_bg = samples.clone();
             let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
             let thread = std::thread::Builder::new()
                 .name("prism-voice-rec".to_string())
-                .spawn(move || winmm_record_loop(stop_bg, level_bg, ready_tx))
+                .spawn(move || winmm_record_loop(stop_bg, level_bg, samples_bg, ready_tx))
                 .context("Failed to spawn microphone recording thread")?;
 
             match ready_rx.recv() {
                 Ok(Ok(())) => Ok(Self {
                     stop_flag,
                     level_bits,
+                    samples,
                     started_at: Instant::now(),
-                    thread: Some(thread),
+                    thread: Mutex::new(Some(thread)),
                 }),
                 Ok(Err(e)) => {
                     let _ = thread.join();
@@ -212,25 +421,31 @@ impl AudioRecorder {
         }
     }
 
-    pub fn stop(mut self) -> Result<Vec<u8>> {
+    /// Stops recording, joins the capture thread, and returns all captured 16 kHz mono PCM samples.
+    pub fn stop(&self) -> Result<Vec<i16>> {
         self.stop_flag.store(true, Ordering::Release);
         let handle = self
             .thread
-            .take()
-            .ok_or_else(|| anyhow!("Recorder already stopped"))?;
-        let samples = handle
-            .join()
-            .map_err(|_| anyhow!("Microphone recording thread panicked"))??;
-        if samples.len() < 1600 {
-            bail!("Recording was too short — hold or speak a little longer.");
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle {
+            h.join()
+                .map_err(|_| anyhow!("Microphone recording thread panicked"))??;
         }
-        Ok(encode_pcm16_wav(&samples, 16_000))
+        let guard = self.samples.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(guard.clone())
     }
 
-    pub fn cancel(mut self) {
+    pub fn cancel(&self) {
         self.stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.thread.take() {
-            let _ = handle.join();
+        let handle = self
+            .thread
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(h) = handle {
+            let _ = h.join();
         }
     }
 }
@@ -238,7 +453,9 @@ impl AudioRecorder {
 impl Drop for AudioRecorder {
     fn drop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        if let Some(handle) = self.thread.take() {
+        if let Ok(mut guard) = self.thread.lock()
+            && let Some(handle) = guard.take()
+        {
             let _ = handle.join();
         }
     }
@@ -248,8 +465,9 @@ impl Drop for AudioRecorder {
 fn winmm_record_loop(
     stop_flag: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
+    samples: Arc<Mutex<Vec<i16>>>,
     ready_tx: mpsc::Sender<Result<()>>,
-) -> Result<Vec<i16>> {
+) -> Result<()> {
     use std::ffi::c_void;
     use std::ptr::null_mut;
 
@@ -375,7 +593,6 @@ fn winmm_record_loop(
 
     let _ = ready_tx.send(Ok(()));
 
-    let mut recorded: Vec<i16> = Vec::with_capacity(sample_rate as usize * 15);
     while !stop_flag.load(Ordering::Acquire) {
         let mut drained = false;
         for (idx, hdr) in headers.iter_mut().enumerate() {
@@ -384,15 +601,10 @@ fn winmm_record_loop(
                 let n_samples = (hdr.dw_bytes_recorded as usize / 2).min(BUF_SAMPLES);
                 if n_samples > 0 {
                     let slice = &buffers[idx][..n_samples];
-                    recorded.extend_from_slice(slice);
-                    let sum_sq: f64 = slice
-                        .iter()
-                        .map(|&s| {
-                            let f = s as f64 / 32768.0;
-                            f * f
-                        })
-                        .sum();
-                    let rms = (sum_sq / n_samples as f64).sqrt() as f32;
+                    if let Ok(mut guard) = samples.lock() {
+                        guard.extend_from_slice(slice);
+                    }
+                    let rms = pcm_rms(slice);
                     let norm = (rms * 4.5).clamp(0.0, 1.0);
                     level_bits.store(norm.to_bits(), Ordering::Relaxed);
                 }
@@ -414,7 +626,10 @@ fn winmm_record_loop(
     for (idx, hdr) in headers.iter_mut().enumerate() {
         let n_samples = (hdr.dw_bytes_recorded as usize / 2).min(BUF_SAMPLES);
         if n_samples > 0 {
-            recorded.extend_from_slice(&buffers[idx][..n_samples]);
+            let slice = &buffers[idx][..n_samples];
+            if let Ok(mut guard) = samples.lock() {
+                guard.extend_from_slice(slice);
+            }
         }
         unsafe {
             let _ = waveInUnprepareHeader(hwi, hdr, std::mem::size_of::<WaveHdr>() as u32);
@@ -425,7 +640,7 @@ fn winmm_record_loop(
     }
 
     level_bits.store(0f32.to_bits(), Ordering::Relaxed);
-    Ok(recorded)
+    Ok(())
 }
 
 // ============================================================================
@@ -440,11 +655,15 @@ enum EngineCmd {
         wav_bytes: Vec<u8>,
         reply: mpsc::Sender<Result<String>>,
     },
+    Unload {
+        reply: mpsc::Sender<Result<()>>,
+    },
 }
 
 #[derive(Clone)]
 pub struct EloquentGpuEngine {
     tx: mpsc::Sender<EngineCmd>,
+    loaded_flag: Arc<AtomicBool>,
 }
 
 impl EloquentGpuEngine {
@@ -452,11 +671,17 @@ impl EloquentGpuEngine {
         static INSTANCE: OnceLock<EloquentGpuEngine> = OnceLock::new();
         INSTANCE.get_or_init(|| {
             let (tx, rx) = mpsc::channel::<EngineCmd>();
+            let loaded_flag = Arc::new(AtomicBool::new(false));
+            let loaded_bg = loaded_flag.clone();
             let _ = std::thread::Builder::new()
                 .name("prism-eloquent-gpu".to_string())
-                .spawn(move || engine_worker_loop(rx));
-            Self { tx }
+                .spawn(move || engine_worker_loop(rx, loaded_bg));
+            Self { tx, loaded_flag }
         })
+    }
+
+    pub fn is_loaded(&self) -> bool {
+        self.loaded_flag.load(Ordering::Acquire)
     }
 
     pub fn prewarm_gpu(&self) -> Result<()> {
@@ -481,20 +706,32 @@ impl EloquentGpuEngine {
             .recv()
             .map_err(|_| anyhow!("Eloquent GPU worker thread dropped reply"))?
     }
+
+    pub fn unload_gpu(&self) -> Result<()> {
+        let (reply_tx, reply_rx) = mpsc::channel();
+        self.tx
+            .send(EngineCmd::Unload { reply: reply_tx })
+            .map_err(|_| anyhow!("Eloquent GPU worker thread stopped"))?;
+        reply_rx
+            .recv()
+            .map_err(|_| anyhow!("Eloquent GPU worker thread dropped reply"))?
+    }
 }
 
-fn engine_worker_loop(rx: mpsc::Receiver<EngineCmd>) {
+fn engine_worker_loop(rx: mpsc::Receiver<EngineCmd>, loaded_flag: Arc<AtomicBool>) {
     #[cfg(target_os = "windows")]
-    fn ensure_loaded(
-        slot: &mut Option<win_litert::LoadedEngine>,
-    ) -> Result<&mut win_litert::LoadedEngine> {
+    fn ensure_loaded<'a>(
+        slot: &'a mut Option<win_litert::LoadedEngine>,
+        loaded_flag: &AtomicBool,
+    ) -> Result<&'a mut win_litert::LoadedEngine> {
         if slot.is_none() {
             let paths = resolve_eloquent_paths().ok_or_else(|| {
                 anyhow!(
-                    "Eloquent offline GPU runtime not installed. Run packaging\\install-eloquent.ps1 to download LiteRT-LM and Gemma 4 E2B."
+                    "Eloquent offline GPU runtime not installed. Download it in Settings → Voice."
                 )
             })?;
             *slot = Some(win_litert::LoadedEngine::load(&paths)?);
+            loaded_flag.store(true, Ordering::Release);
         }
         Ok(slot.as_mut().unwrap())
     }
@@ -507,18 +744,24 @@ fn engine_worker_loop(rx: mpsc::Receiver<EngineCmd>) {
         {
             match cmd {
                 EngineCmd::Prewarm { reply } => {
-                    let res = ensure_loaded(&mut loaded).map(|_| ());
+                    let res = ensure_loaded(&mut loaded, &loaded_flag).map(|_| ());
                     let _ = reply.send(res);
                 }
                 EngineCmd::Transcribe { wav_bytes, reply } => {
-                    let res =
-                        ensure_loaded(&mut loaded).and_then(|eng| eng.transcribe_wav(&wav_bytes));
+                    let res = ensure_loaded(&mut loaded, &loaded_flag)
+                        .and_then(|eng| eng.transcribe_wav(&wav_bytes));
                     let _ = reply.send(res);
+                }
+                EngineCmd::Unload { reply } => {
+                    loaded = None;
+                    loaded_flag.store(false, Ordering::Release);
+                    let _ = reply.send(Ok(()));
                 }
             }
         }
         #[cfg(not(target_os = "windows"))]
         {
+            let _ = &loaded_flag;
             match cmd {
                 EngineCmd::Prewarm { reply } => {
                     let _ = reply.send(Err(anyhow!("Offline GPU voice is Windows-only.")));
@@ -526,9 +769,13 @@ fn engine_worker_loop(rx: mpsc::Receiver<EngineCmd>) {
                 EngineCmd::Transcribe { reply, .. } => {
                     let _ = reply.send(Err(anyhow!("Offline GPU voice is Windows-only.")));
                 }
+                EngineCmd::Unload { reply } => {
+                    let _ = reply.send(Ok(()));
+                }
             }
         }
     }
+    loaded_flag.store(false, Ordering::Release);
 }
 
 #[cfg(target_os = "windows")]
@@ -897,6 +1144,591 @@ mod win_litert {
     }
 }
 
+// ============================================================================
+// Native WinHTTP Resumable Model Downloader & Removal
+// ============================================================================
+
+/// Downloads the LiteRT-LM Windows DLLs and `gemma-4-E2B-it.litertlm` into `target_dir`
+/// with resumable HTTP Range support, live byte/speed/ETA progress, and cooperative cancellation.
+pub fn download_eloquent_runtime(
+    target_dir: &Path,
+    progress: Arc<Mutex<EloquentDownloadProgress>>,
+    cancel: Arc<AtomicBool>,
+) -> Result<EloquentPaths> {
+    #[cfg(target_os = "windows")]
+    {
+        std::fs::create_dir_all(target_dir)
+            .with_context(|| format!("Failed to create {}", target_dir.display()))?;
+
+        let set_stage = |stage: &str, frac: f32, downloaded: u64, total: u64| {
+            if let Ok(mut p) = progress.lock() {
+                p.stage = stage.to_string();
+                p.overall_fraction = p.overall_fraction.max(frac.clamp(0.0, 1.0));
+                p.downloaded_bytes = downloaded;
+                p.total_bytes = total;
+                p.speed_bps = 0.0;
+                p.eta_secs = None;
+            }
+        };
+
+        // Step 1: Download & extract LiteRT-LM runtime DLLs if missing.
+        let dlls_missing = REQUIRED_DLLS
+            .iter()
+            .any(|name| !target_dir.join(name).is_file());
+        if dlls_missing {
+            if cancel.load(Ordering::Acquire) {
+                bail!("Download cancelled");
+            }
+            set_stage("Fetching LiteRT-LM runtime metadata...", 0.005, 0, 0);
+            let meta_bytes = winhttp_fetch_bytes(LITERT_PYPI_METADATA_URL, &cancel)?;
+            let meta_str = String::from_utf8(meta_bytes)
+                .context("PyPI metadata response was not valid UTF-8")?;
+            let (wheel_url, wheel_size) = parse_pypi_win_amd64_wheel_url(&meta_str)?;
+
+            let whl_part = target_dir.join("litert_lm.whl.part");
+            winhttp_download_file(
+                &wheel_url,
+                &whl_part,
+                wheel_size,
+                "Downloading LiteRT-LM GPU runtime...",
+                0.01,
+                0.035,
+                &progress,
+                &cancel,
+            )?;
+
+            if cancel.load(Ordering::Acquire) {
+                bail!("Download cancelled");
+            }
+            set_stage("Extracting GPU runtime DLLs...", 0.038, wheel_size, wheel_size);
+            extract_required_dlls_from_wheel(&whl_part, target_dir)?;
+            let _ = std::fs::remove_file(&whl_part);
+        }
+
+        // Step 2: Download Gemma 4 E2B multimodal model (resumable .part -> atomic rename).
+        let model_final = target_dir.join(ELOQUENT_MODEL_FILENAME);
+        let model_ok = model_final
+            .metadata()
+            .map(|m| m.is_file() && m.len() >= ELOQUENT_MODEL_MIN_VALID_BYTES)
+            .unwrap_or(false);
+        if !model_ok {
+            let model_part = target_dir.join(format!("{ELOQUENT_MODEL_FILENAME}.part"));
+            winhttp_download_file(
+                ELOQUENT_MODEL_URL,
+                &model_part,
+                ELOQUENT_MODEL_EXPECTED_BYTES,
+                "Downloading Gemma 4 E2B voice model...",
+                0.04,
+                0.99,
+                &progress,
+                &cancel,
+            )?;
+            if model_final.exists() {
+                let _ = std::fs::remove_file(&model_final);
+            }
+            std::fs::rename(&model_part, &model_final).with_context(|| {
+                format!(
+                    "Failed to finalize model file at {}",
+                    model_final.display()
+                )
+            })?;
+        }
+
+        set_stage(
+            "Offline GPU voice runtime ready",
+            1.0,
+            ELOQUENT_MODEL_EXPECTED_BYTES,
+            ELOQUENT_MODEL_EXPECTED_BYTES,
+        );
+
+        let cache_dir = dirs::data_local_dir()
+            .unwrap_or_else(std::env::temp_dir)
+            .join("prism-local")
+            .join("eloquent_cache");
+        Ok(EloquentPaths {
+            dll_path: target_dir.join(LITERT_DLL_FILENAME),
+            runtime_dir: target_dir.to_path_buf(),
+            model_path: model_final,
+            cache_dir,
+        })
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (target_dir, progress, cancel);
+        bail!("Offline GPU voice download is supported on Windows only.")
+    }
+}
+
+/// Unloads the GPU engine (releasing DLL/file locks) and removes Eloquent runtime files from `dir`.
+pub fn remove_eloquent_runtime(dir: &Path) -> Result<()> {
+    let _ = EloquentGpuEngine::global().unload_gpu();
+    // Give Windows a brief moment to release memory-mapped handles after FreeLibrary.
+    std::thread::sleep(Duration::from_millis(120));
+
+    let targets = [
+        "litert-lm.dll",
+        "dxcompiler.dll",
+        "dxil.dll",
+        ELOQUENT_MODEL_FILENAME,
+        "gemma-4-E2B-it.litertlm.part",
+        "litert_lm.whl.part",
+    ];
+    for name in targets {
+        let p = dir.join(name);
+        if p.exists() {
+            std::fs::remove_file(&p)
+                .with_context(|| format!("Failed to remove {}", p.display()))?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+fn extract_required_dlls_from_wheel(wheel_path: &Path, target_dir: &Path) -> Result<()> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let whl_esc = wheel_path.to_string_lossy().replace('\'', "''");
+    let dst_esc = target_dir.to_string_lossy().replace('\'', "''");
+    let script = format!(
+        "$ErrorActionPreference='Stop'; Add-Type -AssemblyName System.IO.Compression.FileSystem; \
+         $z=[System.IO.Compression.ZipFile]::OpenRead('{whl_esc}'); \
+         try {{ foreach($n in @('litert-lm.dll','dxcompiler.dll','dxil.dll')) {{ \
+           $e=$z.Entries | Where-Object {{ $_.FullName -eq \"litert_lm/$n\" }} | Select-Object -First 1; \
+           if(-not $e) {{ throw \"Missing litert_lm/$n in wheel\" }}; \
+           [System.IO.Compression.ZipFileExtensions]::ExtractToFile($e, (Join-Path '{dst_esc}' $n), $true); \
+         }} }} finally {{ $z.Dispose() }}"
+    );
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-WindowStyle", "Hidden", "-Command", &script])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .context("Failed to run PowerShell to extract LiteRT-LM DLLs")?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        bail!("Failed to extract LiteRT-LM DLLs: {}", stderr.trim());
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "windows")]
+mod winhttp_dl {
+    use super::*;
+    use std::ffi::c_void;
+    use std::io::Write;
+    use std::os::windows::ffi::OsStrExt;
+    use std::ptr::{null, null_mut};
+
+    type HInternet = *mut c_void;
+
+    const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
+    const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
+    const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
+    const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
+    const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
+    const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
+    const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
+    const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
+
+    #[link(name = "winhttp")]
+    unsafe extern "system" {
+        fn WinHttpOpen(
+            psz_agent_w: *const u16,
+            dw_access_type: u32,
+            psz_proxy_w: *const u16,
+            psz_proxy_bypass_w: *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpSetTimeouts(
+            h_internet: HInternet,
+            n_resolve_timeout: i32,
+            n_connect_timeout: i32,
+            n_send_timeout: i32,
+            n_receive_timeout: i32,
+        ) -> i32;
+        fn WinHttpSetOption(
+            h_internet: HInternet,
+            dw_option: u32,
+            lp_buffer: *mut c_void,
+            dw_buffer_length: u32,
+        ) -> i32;
+        fn WinHttpConnect(
+            h_session: HInternet,
+            pswz_server_name: *const u16,
+            n_server_port: u16,
+            dw_reserved: u32,
+        ) -> HInternet;
+        fn WinHttpOpenRequest(
+            h_connect: HInternet,
+            pwsz_verb: *const u16,
+            pwsz_object_name: *const u16,
+            pwsz_version: *const u16,
+            pwsz_referrer: *const u16,
+            ppwsz_accept_types: *const *const u16,
+            dw_flags: u32,
+        ) -> HInternet;
+        fn WinHttpAddRequestHeaders(
+            h_request: HInternet,
+            lpsz_headers: *const u16,
+            dw_headers_length: u32,
+            dw_modifiers: u32,
+        ) -> i32;
+        fn WinHttpSendRequest(
+            h_request: HInternet,
+            lpsz_headers: *const u16,
+            dw_headers_length: u32,
+            lp_optional: *mut c_void,
+            dw_optional_length: u32,
+            dw_total_length: u32,
+            dw_context: usize,
+        ) -> i32;
+        fn WinHttpReceiveResponse(h_request: HInternet, lp_reserved: *mut c_void) -> i32;
+        fn WinHttpQueryHeaders(
+            h_request: HInternet,
+            dw_info_level: u32,
+            pwsz_name: *const u16,
+            lp_buffer: *mut c_void,
+            lpdw_buffer_length: *mut u32,
+            lpdw_index: *mut u32,
+        ) -> i32;
+        fn WinHttpReadData(
+            h_request: HInternet,
+            lp_buffer: *mut c_void,
+            dw_number_of_bytes_to_read: u32,
+            lpdw_number_of_bytes_read: *mut u32,
+        ) -> i32;
+        fn WinHttpCloseHandle(h_internet: HInternet) -> i32;
+    }
+
+    struct HandleGuard(HInternet);
+    impl Drop for HandleGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe {
+                    let _ = WinHttpCloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    fn to_wide(s: &str) -> Vec<u16> {
+        std::ffi::OsStr::new(s)
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect()
+    }
+
+    fn split_url_object(raw_url: &str) -> Result<(bool, String, u16, String)> {
+        let parsed = crate::services::ai::parse_http_url(raw_url)?;
+        let after_scheme = raw_url
+            .trim()
+            .split_once("://")
+            .map(|(_, r)| r)
+            .unwrap_or(raw_url);
+        let obj = match after_scheme.find('/') {
+            Some(idx) => &after_scheme[idx..],
+            None => "/",
+        };
+        Ok((parsed.is_https, parsed.host, parsed.port, obj.to_string()))
+    }
+
+    fn open_get(
+        raw_url: &str,
+        range_start: Option<u64>,
+    ) -> Result<(HandleGuard, HandleGuard, HandleGuard, u32, u64)> {
+        let (is_https, host, port, obj) = split_url_object(raw_url)?;
+        let agent_w = to_wide("PrismLocal/1.0");
+        let session = HandleGuard(unsafe {
+            WinHttpOpen(
+                agent_w.as_ptr(),
+                WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
+                null(),
+                null(),
+                0,
+            )
+        });
+        if session.0.is_null() {
+            bail!("WinHttpOpen failed ({})", std::io::Error::last_os_error());
+        }
+        unsafe {
+            let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 60_000);
+            let mut policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
+            let _ = WinHttpSetOption(
+                session.0,
+                WINHTTP_OPTION_REDIRECT_POLICY,
+                (&mut policy as *mut u32).cast(),
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+
+        let host_w = to_wide(&host);
+        let conn = HandleGuard(unsafe { WinHttpConnect(session.0, host_w.as_ptr(), port, 0) });
+        if conn.0.is_null() {
+            bail!(
+                "WinHttpConnect failed for {host} ({})",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let verb_w = to_wide("GET");
+        let obj_w = to_wide(&obj);
+        let flags = if is_https { WINHTTP_FLAG_SECURE } else { 0 };
+        let req = HandleGuard(unsafe {
+            WinHttpOpenRequest(
+                conn.0,
+                verb_w.as_ptr(),
+                obj_w.as_ptr(),
+                null(),
+                null(),
+                null(),
+                flags,
+            )
+        });
+        if req.0.is_null() {
+            bail!(
+                "WinHttpOpenRequest failed ({})",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        if let Some(start) = range_start
+            && start > 0
+        {
+            let range_hdr = to_wide(&format!("Range: bytes={start}-\r\n"));
+            unsafe {
+                let _ = WinHttpAddRequestHeaders(
+                    req.0,
+                    range_hdr.as_ptr(),
+                    u32::MAX,
+                    WINHTTP_ADDREQ_FLAG_ADD | WINHTTP_ADDREQ_FLAG_REPLACE,
+                );
+            }
+        }
+
+        let sent = unsafe { WinHttpSendRequest(req.0, null(), 0, null_mut(), 0, 0, 0) };
+        if sent == 0 {
+            bail!(
+                "WinHttpSendRequest failed ({})",
+                std::io::Error::last_os_error()
+            );
+        }
+        let recv = unsafe { WinHttpReceiveResponse(req.0, null_mut()) };
+        if recv == 0 {
+            bail!(
+                "WinHttpReceiveResponse failed ({})",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let mut status_code: u32 = 0;
+        let mut status_len: u32 = std::mem::size_of::<u32>() as u32;
+        let mut idx: u32 = 0;
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_STATUS_CODE | WINHTTP_QUERY_FLAG_NUMBER,
+                null(),
+                (&mut status_code as *mut u32).cast(),
+                &mut status_len,
+                &mut idx,
+            )
+        };
+        if ok == 0 {
+            bail!(
+                "Failed to read HTTP status code ({})",
+                std::io::Error::last_os_error()
+            );
+        }
+
+        let mut cl_buf = [0u16; 64];
+        let mut cl_bytes = (cl_buf.len() * 2) as u32;
+        let mut cl_idx: u32 = 0;
+        let content_len = if unsafe {
+            WinHttpQueryHeaders(
+                req.0,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                null(),
+                cl_buf.as_mut_ptr().cast(),
+                &mut cl_bytes,
+                &mut cl_idx,
+            )
+        } != 0
+        {
+            let u16_len = (cl_bytes as usize / 2).min(cl_buf.len());
+            String::from_utf16_lossy(&cl_buf[..u16_len])
+                .trim_matches(char::from(0))
+                .trim()
+                .parse::<u64>()
+                .unwrap_or(0)
+        } else {
+            0
+        };
+
+        Ok((session, conn, req, status_code, content_len))
+    }
+
+    pub fn fetch_bytes(url: &str, cancel: &AtomicBool) -> Result<Vec<u8>> {
+        let (_s, _c, req, status, _) = open_get(url, None)?;
+        if !(200..300).contains(&status) {
+            bail!("HTTP {status} fetching {url}");
+        }
+        let mut out = Vec::new();
+        let mut buf = [0u8; 32 * 1024];
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                bail!("Download cancelled");
+            }
+            let mut read: u32 = 0;
+            let ok = unsafe {
+                WinHttpReadData(
+                    req.0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut read,
+                )
+            };
+            if ok == 0 {
+                bail!("WinHttpReadData failed ({})", std::io::Error::last_os_error());
+            }
+            if read == 0 {
+                break;
+            }
+            out.extend_from_slice(&buf[..read as usize]);
+        }
+        Ok(out)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn download_file(
+        url: &str,
+        dest_part: &Path,
+        fallback_total: u64,
+        stage: &str,
+        frac_start: f32,
+        frac_end: f32,
+        progress: &Arc<Mutex<EloquentDownloadProgress>>,
+        cancel: &AtomicBool,
+    ) -> Result<()> {
+        let existing_len = dest_part.metadata().map(|m| m.len()).unwrap_or(0);
+        let range_req = if existing_len > 0 {
+            Some(existing_len)
+        } else {
+            None
+        };
+        let (_s, _c, req, status, content_len) = open_get(url, range_req)?;
+
+        if status == 416 && existing_len >= fallback_total && fallback_total > 0 {
+            return Ok(());
+        }
+
+        let (mut downloaded, total_bytes, append) = if status == 206 && existing_len > 0 {
+            let total = if content_len > 0 {
+                existing_len + content_len
+            } else {
+                fallback_total.max(existing_len)
+            };
+            (existing_len, total, true)
+        } else if (200..300).contains(&status) {
+            let total = if content_len > 0 {
+                content_len
+            } else {
+                fallback_total
+            };
+            (0u64, total, false)
+        } else {
+            bail!("HTTP {status} downloading {url}");
+        };
+
+        let mut file = if append {
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(dest_part)
+        } else {
+            std::fs::File::create(dest_part)
+        }
+        .with_context(|| format!("Failed to open {}", dest_part.display()))?;
+
+        let mut buf = vec![0u8; 64 * 1024];
+        let mut last_tick = Instant::now();
+        let mut bytes_since_tick = 0u64;
+        let mut ema_speed = 0.0f64;
+
+        let push_progress = |dl: u64, tot: u64, spd: f64| {
+            let ratio = if tot > 0 {
+                (dl as f64 / tot as f64).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let overall = frac_start + (frac_end - frac_start) * ratio;
+            let eta = if spd > 1024.0 && tot > dl {
+                Some(((tot - dl) as f64 / spd).ceil() as u64)
+            } else {
+                None
+            };
+            if let Ok(mut p) = progress.lock() {
+                p.stage = stage.to_string();
+                p.downloaded_bytes = dl;
+                p.total_bytes = tot;
+                p.speed_bps = spd;
+                p.eta_secs = eta;
+                p.overall_fraction = overall.clamp(0.0, 1.0);
+            }
+        };
+
+        push_progress(downloaded, total_bytes, 0.0);
+
+        loop {
+            if cancel.load(Ordering::Acquire) {
+                let _ = file.flush();
+                bail!("Download cancelled");
+            }
+            let mut read: u32 = 0;
+            let ok = unsafe {
+                WinHttpReadData(
+                    req.0,
+                    buf.as_mut_ptr().cast(),
+                    buf.len() as u32,
+                    &mut read,
+                )
+            };
+            if ok == 0 {
+                let _ = file.flush();
+                bail!("WinHttpReadData failed ({})", std::io::Error::last_os_error());
+            }
+            if read == 0 {
+                break;
+            }
+            file.write_all(&buf[..read as usize])
+                .context("Failed writing downloaded model chunk to disk")?;
+            let n = read as u64;
+            downloaded += n;
+            bytes_since_tick += n;
+
+            let dt = last_tick.elapsed().as_secs_f64();
+            if dt >= 0.25 {
+                let inst_speed = bytes_since_tick as f64 / dt;
+                ema_speed = if ema_speed <= 0.0 {
+                    inst_speed
+                } else {
+                    ema_speed * 0.65 + inst_speed * 0.35
+                };
+                last_tick = Instant::now();
+                bytes_since_tick = 0;
+                push_progress(downloaded, total_bytes, ema_speed);
+            }
+        }
+
+        file.flush().context("Failed flushing downloaded file")?;
+        push_progress(downloaded, total_bytes.max(downloaded), ema_speed);
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+use winhttp_dl::{download_file as winhttp_download_file, fetch_bytes as winhttp_fetch_bytes};
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -935,18 +1767,60 @@ mod tests {
     }
 
     #[test]
+    fn vad_and_live_composition_helpers_work() {
+        let silence = vec![0i16; 16_000];
+        assert_eq!(pcm_rms(&silence), 0.0);
+        assert!(!has_speech_energy(&silence, 0.008));
+        assert!((trailing_silence_secs(&silence, 16_000, 0.006) - 1.0).abs() < 0.01);
+
+        let mut speech_then_pause = vec![4000i16; 8_000];
+        speech_then_pause.extend(vec![0i16; 16_000]);
+        assert!(has_speech_energy(&speech_then_pause, 0.008));
+        let trail = trailing_silence_secs(&speech_then_pause, 16_000, 0.006);
+        assert!((trail - 1.0).abs() < 0.01, "got trail={trail}");
+
+        assert_eq!(compose_live_dictation("", "Hello world.", "Testing"), "Hello world. Testing");
+        assert_eq!(compose_live_dictation("Hi", "there.", ""), "Hi there.");
+        assert_eq!(compose_live_dictation("Hi ", "", "friend"), "Hi friend");
+        assert_eq!(compose_live_dictation("Keep me", "", ""), "Keep me");
+    }
+
+    #[test]
+    fn format_bytes_eta_and_pypi_parser_work() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(2048), "2 KB");
+        assert_eq!(format_bytes(5 * 1024 * 1024), "5.0 MB");
+        assert_eq!(format_bytes(ELOQUENT_MODEL_EXPECTED_BYTES), "2.31 GB");
+
+        assert_eq!(format_eta(42), "42s");
+        assert_eq!(format_eta(192), "3m 12s");
+        assert_eq!(format_eta(3840), "1h 04m");
+
+        let meta = r#"{"urls":[
+            {"filename":"litert_lm_api-0.21.0-py3-none-manylinux.whl","url":"https://example.com/linux.whl","size":10},
+            {"filename":"litert_lm_api-0.21.0-py3-none-win_amd64.whl","url":"https://example.com/win.whl","size":30900000}
+        ]}"#;
+        let (u, sz) = parse_pypi_win_amd64_wheel_url(meta).unwrap();
+        assert_eq!(u, "https://example.com/win.whl");
+        assert_eq!(sz, 30_900_000);
+    }
+
+    #[test]
     #[ignore]
     fn gpu_smoke_test_eloquent_transcribe() {
         let paths = resolve_eloquent_paths()
-            .expect("Eloquent runtime not found; run packaging/install-eloquent.ps1 first");
+            .expect("Eloquent runtime not found; download it in Settings -> Voice first");
         println!("Testing GPU-only LiteRT-LM with {:?}", paths);
         let engine = EloquentGpuEngine::global();
         engine.prewarm_gpu().expect("GPU engine init failed");
+        assert!(engine.is_loaded());
         let silence = vec![0i16; 16_000];
         let wav = encode_pcm16_wav(&silence, 16_000);
         let out = engine
             .transcribe_wav_gpu(wav)
             .expect("GPU audio transcription failed");
         println!("GPU transcription result: {out:?}");
+        engine.unload_gpu().expect("GPU engine unload failed");
+        assert!(!engine.is_loaded());
     }
 }

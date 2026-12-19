@@ -32,6 +32,7 @@ const CARD_ACTIVE_BORDER: u32 = 0x2c4a7a;
 pub enum SettingsTab {
     General,
     Models,
+    Voice,
     Export,
     Project,
 }
@@ -41,6 +42,7 @@ impl SettingsTab {
         match self {
             Self::General => "General",
             Self::Models => "Models",
+            Self::Voice => "Voice",
             Self::Export => "Export & Paths",
             Self::Project => "Active Project",
         }
@@ -52,6 +54,9 @@ impl SettingsTab {
                 "Configure LaTeX compilation defaults, preview layout, and editor behavior."
             }
             Self::Models => "Connect any AI provider, custom endpoint, or local model server.",
+            Self::Voice => {
+                "Offline GPU speech-to-text powered by Google AI Edge LiteRT-LM & Gemma 4 E2B."
+            }
             Self::Export => {
                 "Configure default folders for exported project files and compiled PDFs."
             }
@@ -69,6 +74,9 @@ impl SettingsTab {
             Self::Models => {
                 "models ai provider gemini openai openrouter groq deepseek anthropic claude ollama local api key endpoint base url verify test connection temperature max output tokens context system prompt"
             }
+            Self::Voice => {
+                "voice eloquent gemma audio mic microphone speech dictation offline gpu download model litert"
+            }
             Self::Export => "export paths folder directory pdf download save output locations",
             Self::Project => "project active main file engine compile export pdf download",
         }
@@ -78,6 +86,7 @@ impl SettingsTab {
         match self {
             Self::General => "settings",
             Self::Models => "sparkles",
+            Self::Voice => "mic",
             Self::Export => "download",
             Self::Project => "folder",
         }
@@ -86,7 +95,7 @@ impl SettingsTab {
     fn scope_label(self) -> &'static str {
         match self {
             Self::Project => "Project Settings",
-            Self::General | Self::Models | Self::Export => "Global Settings",
+            Self::General | Self::Models | Self::Voice | Self::Export => "Global Settings",
         }
     }
 }
@@ -119,6 +128,8 @@ struct SearchFlags {
     max_tokens: bool,
     doc_context: bool,
     system_prompt: bool,
+    // Voice
+    voice: bool,
     // Export
     export_dir: bool,
     pdf_dir: bool,
@@ -177,6 +188,10 @@ impl SearchFlags {
                 "custom system prompt instructions conversation",
                 q,
             ),
+            voice: contains_ci(
+                "voice eloquent gemma audio mic microphone speech dictation offline gpu download model litert",
+                q,
+            ),
             export_dir: contains_ci(
                 "default project export folder directory path output locations tex asset files",
                 q,
@@ -218,7 +233,7 @@ impl SearchFlags {
     }
 
     fn any_match(&self) -> bool {
-        self.any_general() || self.any_models() || self.any_export() || self.project
+        self.any_general() || self.any_models() || self.voice || self.any_export() || self.project
     }
 }
 
@@ -552,7 +567,12 @@ pub fn render_settings_modal(
 
     let flags = SearchFlags::from_query(&search_q, active_project_name);
 
-    let nav_tabs = [SettingsTab::General, SettingsTab::Models, SettingsTab::Export];
+    let nav_tabs = [
+        SettingsTab::General,
+        SettingsTab::Models,
+        SettingsTab::Voice,
+        SettingsTab::Export,
+    ];
     let visible_tabs: Vec<SettingsTab> = nav_tabs
         .into_iter()
         .filter(|t| {
@@ -562,6 +582,7 @@ pub fn render_settings_modal(
                 || match t {
                     SettingsTab::General => flags.any_general(),
                     SettingsTab::Models => flags.any_models(),
+                    SettingsTab::Voice => flags.voice,
                     SettingsTab::Export => flags.any_export(),
                     SettingsTab::Project => flags.project,
                 }
@@ -745,6 +766,25 @@ pub fn render_settings_modal(
                                                     })),
                                             )
                                         })
+                                        .when(tab == SettingsTab::Voice, |d| {
+                                            let dot_hex = if app.voice_download_active {
+                                                0x4b8df8
+                                            } else if matches!(
+                                                app.voice_install_status,
+                                                crate::services::voice::EloquentInstallStatus::Installed { .. }
+                                            ) {
+                                                ACCENT_SUCCESS
+                                            } else {
+                                                0x525663
+                                            };
+                                            d.child(
+                                                div()
+                                                    .flex_shrink_0()
+                                                    .size(px(6.0))
+                                                    .rounded(radius_pill())
+                                                    .bg(color(dot_hex)),
+                                            )
+                                        })
                                 })),
                         )
                     })
@@ -893,7 +933,7 @@ pub fn render_settings_modal(
         );
 
     // Page header content
-    let (scope_label, page_title, page_subtitle) = if is_searching {
+    let (_scope_label, page_title, page_subtitle) = if is_searching {
         (
             "Search",
             "Search Results",
@@ -913,6 +953,7 @@ pub fn render_settings_modal(
         match app.settings_tab {
             SettingsTab::General => render_general_tab(app, cx),
             SettingsTab::Models => render_models_tab(app, cx),
+            SettingsTab::Voice => render_voice_tab(app, cx),
             SettingsTab::Export => render_export_tab(app, cx),
             SettingsTab::Project => render_project_tab(app, cx),
         }
@@ -1255,6 +1296,9 @@ fn render_search_results(
             cx,
         ));
     }
+    if flags.voice {
+        container = container.child(render_voice_model_section(app, cx));
+    }
     if flags.any_export() {
         container = container.child(render_export_locations_section(
             app,
@@ -1580,6 +1624,433 @@ fn render_general_storage_section(app: &PrismApp) -> Div {
                     ),
             ),
         )
+}
+
+fn render_voice_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(26.0))
+        .child(render_voice_model_section(app, cx))
+}
+
+fn render_voice_model_section(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
+    use crate::services::voice::{
+        ELOQUENT_MODEL_EXPECTED_BYTES, EloquentInstallStatus, format_bytes, format_eta,
+    };
+
+    let is_downloading = app.voice_download_active;
+    let status = &app.voice_install_status;
+    let is_installed = matches!(status, EloquentInstallStatus::Installed { .. });
+
+    let (badge_text, badge_fg, badge_bg) = if is_downloading {
+        ("Downloading", 0x6ea8fe, color_alpha(0x4b8df826))
+    } else if is_installed {
+        ("Installed", ACCENT_SUCCESS, color_alpha(0x28c76f26))
+    } else {
+        ("Not Installed", TEXT_TERTIARY, color_alpha(0xffffff12))
+    };
+
+    let header_row = div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(14.0))
+        .border_b_1()
+        .border_color(color(ROW_DIVIDER))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(TEXT_PRIMARY))
+                        .child("Eloquent Offline GPU Voice (Gemma 4 E2B)"),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(color(TEXT_TERTIARY))
+                        .child("LiteRT-LM 0.21.0 · DirectX 12 GPU-only · Live rolling dictation"),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .h(px(24.0))
+                .px(px(10.0))
+                .rounded(radius_pill())
+                .bg(badge_bg)
+                .flex()
+                .items_center()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color(badge_fg))
+                .child(badge_text),
+        );
+
+    let body = if is_downloading {
+        let (stage, downloaded, total, speed_bps, eta_secs, frac) =
+            if let Some(p) = &app.voice_download_progress {
+                (
+                    p.stage.clone(),
+                    p.downloaded_bytes,
+                    p.total_bytes,
+                    p.speed_bps,
+                    p.eta_secs,
+                    p.overall_fraction.clamp(0.0, 1.0),
+                )
+            } else {
+                (
+                    "Preparing download...".to_string(),
+                    0,
+                    ELOQUENT_MODEL_EXPECTED_BYTES,
+                    0.0,
+                    None,
+                    0.0,
+                )
+            };
+        let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
+        let bytes_label = if total > 0 {
+            format!("{} / {}", format_bytes(downloaded), format_bytes(total))
+        } else if downloaded > 0 {
+            format_bytes(downloaded)
+        } else {
+            "Starting...".to_string()
+        };
+        let speed_label = if speed_bps > 1024.0 {
+            let spd = format!("{}/s", format_bytes(speed_bps as u64));
+            if let Some(eta) = eta_secs {
+                format!("{spd} · {} left", format_eta(eta))
+            } else {
+                spd
+            }
+        } else {
+            "Connecting...".to_string()
+        };
+
+        div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(15.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(TEXT_PRIMARY))
+                            .child(stage),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(0x6ea8fe))
+                            .child(format!("{pct}%")),
+                    ),
+            )
+            // Progress bar track + fill
+            .child(
+                div()
+                    .w_full()
+                    .h(px(8.0))
+                    .rounded(radius_pill())
+                    .bg(color(SEGMENT_TRACK_BG))
+                    .border_1()
+                    .border_color(color(INPUT_BORDER))
+                    .overflow_hidden()
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(frac.clamp(0.02, 1.0)))
+                            .rounded(radius_pill())
+                            .bg(color(0x4b8df8)),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(color(TEXT_SECONDARY))
+                            .child(bytes_label),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.0))
+                            .text_color(color(TEXT_TERTIARY))
+                            .child(speed_label),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .pt(px(2.0))
+                    .flex()
+                    .flex_row()
+                    .justify_end()
+                    .child(
+                        div()
+                            .id("voice-cancel-download-btn")
+                            .h(px(32.0))
+                            .px(px(14.0))
+                            .rounded(radius_pill())
+                            .bg(color(SEGMENT_TRACK_BG))
+                            .border_1()
+                            .border_color(color(INPUT_BORDER))
+                            .flex()
+                            .items_center()
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(NAV_HOVER_BG)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.cancel_voice_model_download(cx);
+                                }),
+                            )
+                            .text_size(px(12.5))
+                            .text_color(color(TEXT_PRIMARY))
+                            .child("Cancel Download"),
+                    ),
+            )
+    } else {
+        match status {
+            EloquentInstallStatus::Installed { dir, total_bytes } => {
+                let dir_str = dir.display().to_string();
+                let size_str = format_bytes(*total_bytes);
+                let prewarming = app.voice_prewarming;
+                let engine_loaded = crate::services::voice::EloquentGpuEngine::global().is_loaded();
+                div()
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(15.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(color(TEXT_SECONDARY))
+                                    .child(format!("Disk usage: {size_str} · GPU status: {}", if prewarming {
+                                        "Loading onto GPU..."
+                                    } else if engine_loaded {
+                                        "Warm & ready"
+                                    } else {
+                                        "Loads on first dictation"
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(color(TEXT_TERTIARY))
+                                    .child(format!("Location: {dir_str}")),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .pt(px(2.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .id("voice-prewarm-btn")
+                                    .h(px(32.0))
+                                    .px(px(14.0))
+                                    .rounded(radius_pill())
+                                    .bg(color(SEGMENT_TRACK_BG))
+                                    .border_1()
+                                    .border_color(color(INPUT_BORDER))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color(NAV_HOVER_BG)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.prewarm_voice_gpu_from_settings(cx);
+                                        }),
+                                    )
+                                    .text_size(px(12.5))
+                                    .text_color(color(TEXT_PRIMARY))
+                                    .child(if prewarming { "Loading GPU..." } else { "Prewarm GPU" }),
+                            )
+                            .child(
+                                div()
+                                    .id("voice-remove-btn")
+                                    .h(px(32.0))
+                                    .px(px(14.0))
+                                    .rounded(radius_pill())
+                                    .bg(color_alpha(0xff3d2f1a))
+                                    .border_1()
+                                    .border_color(color_alpha(0xff3d2f44))
+                                    .flex()
+                                    .items_center()
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color_alpha(0xff3d2f2e)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.remove_voice_model(cx);
+                                        }),
+                                    )
+                                    .text_size(px(12.5))
+                                    .text_color(color(ACCENT_ERROR))
+                                    .child("Remove Model"),
+                            ),
+                    )
+            }
+            EloquentInstallStatus::NotInstalled {
+                install_dir,
+                partial_bytes,
+            } => {
+                let btn_label = if *partial_bytes > 0 {
+                    format!("Resume Download ({} saved)", format_bytes(*partial_bytes))
+                } else {
+                    format!(
+                        "Download Model ({})",
+                        format_bytes(ELOQUENT_MODEL_EXPECTED_BYTES)
+                    )
+                };
+                div()
+                    .w_full()
+                    .px(px(16.0))
+                    .py(px(15.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .text_size(px(12.5))
+                                    .text_color(color(TEXT_SECONDARY))
+                                    .child("Download the LiteRT-LM runtime DLLs and Gemma 4 E2B multimodal model to dictate directly into the AI chatbox offline on your GPU."),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .text_color(color(TEXT_TERTIARY))
+                                    .child(format!(
+                                        "Target folder: {} · ~{} total download (resumable)",
+                                        install_dir.display(),
+                                        format_bytes(ELOQUENT_MODEL_EXPECTED_BYTES)
+                                    )),
+                            ),
+                    )
+                    .when_some(app.voice_download_error.as_ref(), |d, err| {
+                        d.child(
+                            div()
+                                .w_full()
+                                .px(px(12.0))
+                                .py(px(9.0))
+                                .rounded(px(8.0))
+                                .bg(color_alpha(0xff3d2f18))
+                                .border_1()
+                                .border_color(color_alpha(0xff3d2f44))
+                                .text_size(px(12.0))
+                                .text_color(color(ACCENT_ERROR))
+                                .child(err.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .w_full()
+                            .pt(px(2.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .justify_start()
+                            .child(
+                                div()
+                                    .id("voice-download-btn")
+                                    .h(px(34.0))
+                                    .px(px(16.0))
+                                    .rounded(radius_pill())
+                                    .bg(color(N50))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(7.0))
+                                    .cursor_pointer()
+                                    .hover(|s| s.bg(color(N150)))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.start_voice_model_download(cx);
+                                        }),
+                                    )
+                                    .child(icon("download", 13.0, color(0x0b0c0e)))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(color(0x0b0c0e))
+                                            .child(btn_label),
+                                    ),
+                            ),
+                    )
+            }
+        }
+    };
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(section_heading(
+            "Offline GPU Voice Model",
+            Some("Runs 100% locally on your DirectX 12 GPU with live rolling transcription."),
+        ))
+        .child(grouped_card().child(header_row).child(body))
 }
 
 fn render_models_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
