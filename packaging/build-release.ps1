@@ -143,6 +143,13 @@ try {
     Copy-Item -LiteralPath $exeSrc -Destination (Join-Path $stageDir "prism-local.exe") -Force
     Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination (Join-Path $stageDir "README.md") -Force
 
+    $eloquentSrc = Join-Path $Root "runtime\eloquent"
+    if (Test-Path -LiteralPath $eloquentSrc) {
+        Write-Host "Bundling Eloquent offline GPU runtime from $eloquentSrc..." -ForegroundColor Cyan
+        $eloquentStage = Join-Path $stageDir "eloquent"
+        Copy-Item -LiteralPath $eloquentSrc -Destination $eloquentStage -Recurse -Force
+    }
+
     $zipName = "prism-local-$Tag-windows-x86_64.zip"
     $zipPath = Join-Path $distDir $zipName
     Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force

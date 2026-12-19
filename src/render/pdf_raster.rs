@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use gpui::{App, RenderImage, Window};
 use image::{Frame, RgbaImage};
+use rayon::prelude::*;
 
 use crate::render::blur::{
     GaussianPyramid, PageBaseBitmap, ProgressiveBlurConfig, build_page_gaussian_pyramid_from_base,
@@ -858,55 +859,29 @@ pub fn render_document_snapshot_incremental(
         })
         .unwrap_or_default();
 
-    let mut measurer: Option<FontMeasurer> = None;
-    let mut image_cache: HashMap<String, Arc<RgbaImage>> = HashMap::new();
-    let mut rendered_pages = Vec::with_capacity(pages.len());
+    enum PagePlan {
+        Ready(Arc<RenderedPageAsset>),
+        NeedsPyramid(Arc<RenderedPageAsset>),
+        NeedsRender {
+            page_blocks: usize,
+            content_hash: u64,
+            footer_label: Option<String>,
+            search_seen_before: usize,
+        },
+    }
 
-    for (p_idx, page_blocks) in pages.iter().enumerate() {
-        let page_num = p_idx + 1;
-        let footer_label = if show_page_footer {
-            Some(format!("Page {page_num} of {total_pages}"))
-        } else {
-            None
+    let render_single_page = |page_blocks: &[DocBlock],
+                              content_hash: u64,
+                              footer_label: Option<&str>,
+                              search_seen_before: usize,
+                              measurer: &mut FontMeasurer,
+                              image_cache: &mut HashMap<String, Arc<RgbaImage>>|
+     -> Arc<RenderedPageAsset> {
+        let mut search_state = SearchRasterState {
+            query_lower: query_lower.clone(),
+            active_idx: key.search_match_idx,
+            seen: search_seen_before,
         };
-
-        let search_seen_before = search_state.seen;
-        let content_hash = compute_page_content_hash(
-            page_blocks,
-            doc_style,
-            &compile.existing_images,
-            &key,
-            footer_label.as_deref(),
-            blur_config,
-            &query_lower,
-            search_seen_before,
-        );
-
-        if let Some(existing) = reuse_map.get(&content_hash) {
-            search_state.seen += existing.search_seen_delta;
-            if !build_pyramids || existing.blur_pyramid.is_some() {
-                rendered_pages.push(existing.clone());
-            } else {
-                let pyr = Arc::new(build_page_gaussian_pyramid_from_base(
-                    &existing.base_bitmap,
-                    BG_PREVIEW_SURROUND,
-                    blur_config,
-                ));
-                rendered_pages.push(Arc::new(RenderedPageAsset {
-                    content_hash: existing.content_hash,
-                    search_seen_delta: existing.search_seen_delta,
-                    logical_w: existing.logical_w,
-                    logical_h: existing.logical_h,
-                    sharp_image: existing.sharp_image.clone(),
-                    base_bitmap: existing.base_bitmap.clone(),
-                    blur_pyramid: Some(pyr),
-                    text_lines: existing.text_lines.clone(),
-                }));
-            }
-            continue;
-        }
-
-        let font_measurer = measurer.get_or_insert_with(FontMeasurer::new);
         let mut cmds: Vec<PageDrawCmd> = Vec::with_capacity(128);
         let canon_content_w = (canon_w - canon_pad_x * 2.0).max(40.0);
 
@@ -916,8 +891,8 @@ pub fn render_document_snapshot_incremental(
             existing_images: &compile.existing_images,
             highlighted_heading: key.highlighted_heading.as_deref(),
             search: &mut search_state,
-            measurer: font_measurer,
-            image_cache: &mut image_cache,
+            measurer,
+            image_cache,
         };
 
         // Lay out strictly at canonical 1.0x scale so line breaks, margins,
@@ -975,14 +950,14 @@ pub fn render_document_snapshot_incremental(
             sharp_h,
             canon_w,
             canon_paper_h,
-            footer_label.as_deref(),
+            footer_label,
             &cmds,
             zoom_ratio,
             supersample,
         );
         let text_lines = Arc::new(
             painted_text_lines
-                .unwrap_or_else(|| build_rendered_text_lines(&cmds, font_measurer, zoom_ratio)),
+                .unwrap_or_else(|| build_rendered_text_lines(&cmds, measurer, zoom_ratio)),
         );
 
         let base_bitmap = Arc::new(downsample_page_base_bgra(
@@ -1007,7 +982,7 @@ pub fn render_document_snapshot_incremental(
             .expect("sharp_bgra size matches sharp_w * sharp_h * 4");
         let sharp_image = Arc::new(RenderImage::new(vec![Frame::new(img_buf)]));
 
-        rendered_pages.push(Arc::new(RenderedPageAsset {
+        Arc::new(RenderedPageAsset {
             content_hash,
             search_seen_delta,
             logical_w: paper_w,
@@ -1016,8 +991,194 @@ pub fn render_document_snapshot_incremental(
             base_bitmap,
             blur_pyramid,
             text_lines,
-        }));
-    }
+        })
+    };
+
+    let rendered_pages = if query_lower.is_empty() {
+        let mut plans = Vec::with_capacity(pages.len());
+        for (p_idx, page_blocks) in pages.iter().enumerate() {
+            let page_num = p_idx + 1;
+            let footer_label = if show_page_footer {
+                Some(format!("Page {page_num} of {total_pages}"))
+            } else {
+                None
+            };
+            let content_hash = compute_page_content_hash(
+                page_blocks,
+                doc_style,
+                &compile.existing_images,
+                &key,
+                footer_label.as_deref(),
+                blur_config,
+                &query_lower,
+                0,
+            );
+            if let Some(existing) = reuse_map.get(&content_hash) {
+                if !build_pyramids || existing.blur_pyramid.is_some() {
+                    plans.push(PagePlan::Ready(existing.clone()));
+                } else {
+                    plans.push(PagePlan::NeedsPyramid(existing.clone()));
+                }
+            } else {
+                plans.push(PagePlan::NeedsRender {
+                    page_blocks: p_idx,
+                    content_hash,
+                    footer_label,
+                    search_seen_before: 0,
+                });
+            }
+        }
+
+        let dirty_count = plans
+            .iter()
+            .filter(|p| !matches!(p, PagePlan::Ready(_)))
+            .count();
+        if dirty_count >= 2 {
+            plans
+                .into_par_iter()
+                .map(|plan| match plan {
+                    PagePlan::Ready(existing) => existing,
+                    PagePlan::NeedsPyramid(existing) => {
+                        let pyr = Arc::new(build_page_gaussian_pyramid_from_base(
+                            &existing.base_bitmap,
+                            BG_PREVIEW_SURROUND,
+                            blur_config,
+                        ));
+                        Arc::new(RenderedPageAsset {
+                            content_hash: existing.content_hash,
+                            search_seen_delta: existing.search_seen_delta,
+                            logical_w: existing.logical_w,
+                            logical_h: existing.logical_h,
+                            sharp_image: existing.sharp_image.clone(),
+                            base_bitmap: existing.base_bitmap.clone(),
+                            blur_pyramid: Some(pyr),
+                            text_lines: existing.text_lines.clone(),
+                        })
+                    }
+                    PagePlan::NeedsRender {
+                        page_blocks,
+                        content_hash,
+                        footer_label,
+                        search_seen_before,
+                    } => {
+                        let mut local_measurer = FontMeasurer::new();
+                        let mut local_image_cache = HashMap::new();
+                        render_single_page(
+                            &pages[page_blocks],
+                            content_hash,
+                            footer_label.as_deref(),
+                            search_seen_before,
+                            &mut local_measurer,
+                            &mut local_image_cache,
+                        )
+                    }
+                })
+                .collect()
+        } else {
+            let mut measurer: Option<FontMeasurer> = None;
+            let mut image_cache: HashMap<String, Arc<RgbaImage>> = HashMap::new();
+            plans
+                .into_iter()
+                .map(|plan| match plan {
+                    PagePlan::Ready(existing) => existing,
+                    PagePlan::NeedsPyramid(existing) => {
+                        let pyr = Arc::new(build_page_gaussian_pyramid_from_base(
+                            &existing.base_bitmap,
+                            BG_PREVIEW_SURROUND,
+                            blur_config,
+                        ));
+                        Arc::new(RenderedPageAsset {
+                            content_hash: existing.content_hash,
+                            search_seen_delta: existing.search_seen_delta,
+                            logical_w: existing.logical_w,
+                            logical_h: existing.logical_h,
+                            sharp_image: existing.sharp_image.clone(),
+                            base_bitmap: existing.base_bitmap.clone(),
+                            blur_pyramid: Some(pyr),
+                            text_lines: existing.text_lines.clone(),
+                        })
+                    }
+                    PagePlan::NeedsRender {
+                        page_blocks,
+                        content_hash,
+                        footer_label,
+                        search_seen_before,
+                    } => {
+                        let fm = measurer.get_or_insert_with(FontMeasurer::new);
+                        render_single_page(
+                            &pages[page_blocks],
+                            content_hash,
+                            footer_label.as_deref(),
+                            search_seen_before,
+                            fm,
+                            &mut image_cache,
+                        )
+                    }
+                })
+                .collect()
+        }
+    } else {
+        let mut measurer: Option<FontMeasurer> = None;
+        let mut image_cache: HashMap<String, Arc<RgbaImage>> = HashMap::new();
+        let mut out = Vec::with_capacity(pages.len());
+        for (p_idx, page_blocks) in pages.iter().enumerate() {
+            let page_num = p_idx + 1;
+            let footer_label = if show_page_footer {
+                Some(format!("Page {page_num} of {total_pages}"))
+            } else {
+                None
+            };
+
+            let search_seen_before = search_state.seen;
+            let content_hash = compute_page_content_hash(
+                page_blocks,
+                doc_style,
+                &compile.existing_images,
+                &key,
+                footer_label.as_deref(),
+                blur_config,
+                &query_lower,
+                search_seen_before,
+            );
+
+            if let Some(existing) = reuse_map.get(&content_hash) {
+                search_state.seen += existing.search_seen_delta;
+                if !build_pyramids || existing.blur_pyramid.is_some() {
+                    out.push(existing.clone());
+                } else {
+                    let pyr = Arc::new(build_page_gaussian_pyramid_from_base(
+                        &existing.base_bitmap,
+                        BG_PREVIEW_SURROUND,
+                        blur_config,
+                    ));
+                    out.push(Arc::new(RenderedPageAsset {
+                        content_hash: existing.content_hash,
+                        search_seen_delta: existing.search_seen_delta,
+                        logical_w: existing.logical_w,
+                        logical_h: existing.logical_h,
+                        sharp_image: existing.sharp_image.clone(),
+                        base_bitmap: existing.base_bitmap.clone(),
+                        blur_pyramid: Some(pyr),
+                        text_lines: existing.text_lines.clone(),
+                    }));
+                }
+                continue;
+            }
+
+            let fm = measurer.get_or_insert_with(FontMeasurer::new);
+            let page = render_single_page(
+                page_blocks,
+                content_hash,
+                footer_label.as_deref(),
+                search_seen_before,
+                fm,
+                &mut image_cache,
+            );
+            search_state.seen += page.search_seen_delta;
+            out.push(page);
+        }
+        out
+    };
 
     RenderedDocumentSnapshot {
         id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
@@ -1035,7 +1196,7 @@ pub fn upgrade_snapshot_pyramids(
 ) -> RenderedDocumentSnapshot {
     let pages = snapshot
         .pages
-        .iter()
+        .par_iter()
         .map(|page| {
             if page.blur_pyramid.is_some() {
                 page.clone()

@@ -1,5 +1,32 @@
 #[cfg(feature = "hot-reload")]
 mod imp {
+    // Workaround for dioxus-cli v0.7.10 Windows x86_64 stub generation:
+    // stub.o uses `movabs rax, <addr>; jmp rax`, which clobbers RAX before entering `__chkstk`.
+    // Defining `__chkstk` in the tip crate keeps it in `defined_symbols` so patch DLLs probe
+    // stack frames safely without overflowing.
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    core::arch::global_asm!(
+        ".global __chkstk",
+        "__chkstk:",
+        "push rcx",
+        "push rax",
+        "cmp rax, 0x1000",
+        "lea rcx, [rsp + 24]",
+        "jb 2f",
+        "1:",
+        "sub rcx, 0x1000",
+        "test qword ptr [rcx], rcx",
+        "sub rax, 0x1000",
+        "cmp rax, 0x1000",
+        "ja 1b",
+        "2:",
+        "sub rcx, rax",
+        "test qword ptr [rcx], rcx",
+        "pop rax",
+        "pop rcx",
+        "ret",
+    );
+
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
     use std::sync::{Arc, Condvar, Mutex, OnceLock};

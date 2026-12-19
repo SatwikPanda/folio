@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use gpui::{App, Bounds, Pixels, RenderImage, Window};
 use image::{Frame, RgbaImage};
+use rayon::prelude::*;
 
 /// Which viewport edge carries maximum blur strength for a progressive blur strip.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
@@ -412,9 +413,10 @@ fn box_blur_h_bgra(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize
     let diameter = (radius * 2 + 1) as u32;
     let inv: u64 = ((1u64 << 24) + (diameter as u64 / 2)) / (diameter as u64);
     let max_x = w - 1;
+    let row_bytes = w * 4;
 
-    for y in 0..h {
-        let row_off = y * w * 4;
+    let process_row = |y: usize, dst_row: &mut [u8]| {
+        let row_off = y * row_bytes;
         let first_idx = row_off;
         let last_idx = row_off + max_x * 4;
 
@@ -435,11 +437,11 @@ fn box_blur_h_bgra(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize
         }
 
         for x in 0..w {
-            let out_idx = row_off + x * 4;
-            dst[out_idx] = (((acc_b as u64 * inv + (1u64 << 23)) >> 24).min(255)) as u8;
-            dst[out_idx + 1] = (((acc_g as u64 * inv + (1u64 << 23)) >> 24).min(255)) as u8;
-            dst[out_idx + 2] = (((acc_r as u64 * inv + (1u64 << 23)) >> 24).min(255)) as u8;
-            dst[out_idx + 3] = 255;
+            let out_idx = x * 4;
+            dst_row[out_idx] = (((acc_b as u64 * inv + (1u64 << 23)) >> 24).min(255)) as u8;
+            dst_row[out_idx + 1] = (((acc_g as u64 * inv + (1u64 << 23)) >> 24).min(255)) as u8;
+            dst_row[out_idx + 2] = (((acc_r as u64 * inv + (1u64 << 23)) >> 24).min(255)) as u8;
+            dst_row[out_idx + 3] = 255;
 
             let add_x = x + radius + 1;
             let (ab, ag, ar) = if add_x <= max_x {
@@ -465,6 +467,16 @@ fn box_blur_h_bgra(src: &[u8], dst: &mut [u8], w: usize, h: usize, radius: usize
             acc_g = acc_g + ag - rg;
             acc_r = acc_r + ar - rr;
         }
+    };
+
+    if h >= 16 && w.saturating_mul(h) >= 4096 {
+        dst.par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(y, dst_row)| process_row(y, dst_row));
+    } else {
+        dst.chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(y, dst_row)| process_row(y, dst_row));
     }
 }
 
@@ -572,9 +584,9 @@ fn downsample_and_pad_bgra(
 
     let area = (step * step) as u32;
     let half = area / 2;
-    for cy in 0..content_h {
+    let full_row_bytes = full_w * 4;
+    let fill_row = |cy: usize, dst_row: &mut [u8]| {
         let sy0 = cy * step;
-        let dst_row = (cy + pad_y) * full_w * 4;
         for cx in 0..content_w {
             let sx0 = cx * step;
             let (mut sb, mut sg, mut sr) = (0u32, 0u32, 0u32);
@@ -589,12 +601,23 @@ fn downsample_and_pad_bgra(
                     sr += src_bgra[idx + 2] as u32;
                 }
             }
-            let d = dst_row + (cx + pad_x) * 4;
-            out[d] = ((sb + half) / area).min(255) as u8;
-            out[d + 1] = ((sg + half) / area).min(255) as u8;
-            out[d + 2] = ((sr + half) / area).min(255) as u8;
-            out[d + 3] = 255;
+            let d = (cx + pad_x) * 4;
+            dst_row[d] = ((sb + half) / area).min(255) as u8;
+            dst_row[d + 1] = ((sg + half) / area).min(255) as u8;
+            dst_row[d + 2] = ((sr + half) / area).min(255) as u8;
+            dst_row[d + 3] = 255;
         }
+    };
+
+    let body = &mut out[pad_y * full_row_bytes..(pad_y + content_h) * full_row_bytes];
+    if content_h >= 16 && content_w.saturating_mul(content_h) >= 4096 {
+        body.par_chunks_exact_mut(full_row_bytes)
+            .enumerate()
+            .for_each(|(cy, dst_row)| fill_row(cy, dst_row));
+    } else {
+        body.chunks_exact_mut(full_row_bytes)
+            .enumerate()
+            .for_each(|(cy, dst_row)| fill_row(cy, dst_row));
     }
 
     (content_w, content_h, full_w, full_h, out)
@@ -775,8 +798,7 @@ fn composite_progressive_blur_strip_opt(
     let curve = config.curve_exponent.clamp(0.25, 6.0);
     let feather_rows = (config.edge_feather_px.max(0.0)) / ds;
     let row_bytes = out_w * 4;
-
-    for oy in 0..out_h {
+    let fill_row = |oy: usize, dst_row: &mut [u8]| {
         let (t, alpha_u8) = progressive_ramp_and_alpha(oy, out_h, feather_rows, config.edge);
         let target_sigma = min_sigma + (max_sigma - min_sigma) * t.powf(curve);
         let tint_a = tint_max_a * t.powf(curve);
@@ -786,7 +808,6 @@ fn composite_progressive_blur_strip_opt(
         let base_g = (bg_g * inv_tint_a + tint_g * tint_a).round().clamp(0.0, 255.0) as u8;
         let base_r = (bg_r * inv_tint_a + tint_r * tint_a).round().clamp(0.0, 255.0) as u8;
 
-        let dst_row = &mut out[oy * row_bytes..(oy + 1) * row_bytes];
         for px in dst_row.chunks_exact_mut(4) {
             px[0] = base_b;
             px[1] = base_g;
@@ -870,6 +891,16 @@ fn composite_progressive_blur_strip_opt(
                 dst_row[di + 3] = alpha_u8;
             }
         }
+    };
+
+    if out_h >= 16 && out_w.saturating_mul(out_h) >= 4096 {
+        out.par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(oy, dst_row)| fill_row(oy, dst_row));
+    } else {
+        out.chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(oy, dst_row)| fill_row(oy, dst_row));
     }
 
     (out_w, out_h, out)
@@ -900,9 +931,8 @@ pub fn blit_preview_band_from_bases(
     }
 
     let row_bytes = band_w * 4;
-    for sy in 0..band_h {
+    let fill_row = |sy: usize, dst_row: &mut [u8]| {
         let screen_y = band_top_screen + ((sy as f32) + 0.5) * ds;
-        let dst_row = &mut band[sy * row_bytes..(sy + 1) * row_bytes];
 
         for pl in placements {
             let Some(&base) = bases.get(pl.page_index) else {
@@ -947,6 +977,16 @@ pub fn blit_preview_band_from_bases(
                 dst_row[di..di + 4].copy_from_slice(&base_row[si..si + 4]);
             }
         }
+    };
+
+    if band_h >= 16 && band_w.saturating_mul(band_h) >= 4096 {
+        band.par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(sy, dst_row)| fill_row(sy, dst_row));
+    } else {
+        band.chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(sy, dst_row)| fill_row(sy, dst_row));
     }
     band
 }
@@ -980,10 +1020,9 @@ pub fn composite_progressive_blur_strip_from_bases(
     }
 
     let row_bytes = out_w * 4;
-    for sy in 0..full_h {
+    let fill_row = |sy: usize, dst_row: &mut [u8]| {
         let rel_oy = (sy as isize) - (pad_rows as isize);
         let screen_y = by + ((rel_oy as f32) + 0.5) * ds;
-        let dst_row = &mut strip_src[sy * row_bytes..(sy + 1) * row_bytes];
 
         for pl in placements {
             let Some(&base) = bases.get(pl.page_index) else {
@@ -1023,6 +1062,18 @@ pub fn composite_progressive_blur_strip_from_bases(
                 dst_row[di..di + 4].copy_from_slice(&base_row[si..si + 4]);
             }
         }
+    };
+
+    if full_h >= 16 && out_w.saturating_mul(full_h) >= 4096 {
+        strip_src
+            .par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(sy, dst_row)| fill_row(sy, dst_row));
+    } else {
+        strip_src
+            .chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(sy, dst_row)| fill_row(sy, dst_row));
     }
 
     let blurred = apply_progressive_gaussian_blur(&strip_src, out_w, full_h, pad_rows, out_h, config);
@@ -1129,7 +1180,7 @@ pub fn apply_progressive_gaussian_blur(
     let mut out = vec![0u8; w * out_h * 4];
     let row_bytes = w * 4;
 
-    for oy in 0..out_h {
+    let fill_row = |oy: usize, out_row: &mut [u8]| {
         let sy = oy + pad_rows;
         let (t, alpha_u8) = progressive_ramp_and_alpha(oy, out_h, feather_rows, config.edge);
         let target_sigma = min_sigma + (max_sigma - min_sigma) * t.powf(curve);
@@ -1150,10 +1201,8 @@ pub fn apply_progressive_gaussian_blur(
         let inv_tint_a = 1.0 - tint_a;
 
         let src_off = sy * row_bytes;
-        let dst_off = oy * row_bytes;
         let lo_row = &levels[lo][src_off..src_off + row_bytes];
         let hi_row = &levels[hi][src_off..src_off + row_bytes];
-        let out_row = &mut out[dst_off..dst_off + row_bytes];
 
         let w_hi = (blend * 256.0).round() as u32;
         let w_lo = 256 - w_hi;
@@ -1171,16 +1220,32 @@ pub fn apply_progressive_gaussian_blur(
             out_row[i + 2] = (r * inv_tint_a + tint_r * tint_a).round().clamp(0.0, 255.0) as u8;
             out_row[i + 3] = alpha_u8;
         }
+    };
+
+    if out_h >= 16 && w.saturating_mul(out_h) >= 4096 {
+        out.par_chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(oy, out_row)| fill_row(oy, out_row));
+    } else {
+        out.chunks_exact_mut(row_bytes)
+            .enumerate()
+            .for_each(|(oy, out_row)| fill_row(oy, out_row));
     }
 
     out
 }
 
-/// Captures the active window's client area, downsamples it 3x, applies a smooth Gaussian
-/// blur, and darkens it toward black so modal overlays float over a real frosted backdrop.
-///
-/// Returns `None` on non-Windows platforms or if the window capture fails/is blank.
-pub fn capture_blurred_window_backdrop(sigma: f32, darken_alpha: f32) -> Option<Arc<RenderImage>> {
+/// Raw client-area window capture produced on the UI thread (fast GDI `PrintWindow` only)
+/// so downsampling and Gaussian blur can run asynchronously off the UI thread.
+#[derive(Clone)]
+pub struct RawWindowCapture {
+    pub width: usize,
+    pub height: usize,
+    pub bgra: Vec<u8>,
+}
+
+/// Captures the active window's raw BGRA client pixels without blurring.
+pub fn capture_raw_window_backdrop() -> Option<RawWindowCapture> {
     #[cfg(target_os = "windows")]
     {
         use std::ffi::c_void;
@@ -1353,62 +1418,11 @@ pub fn capture_blurred_window_backdrop(sigma: f32, darken_alpha: f32) -> Option<
                     .step_by(97)
                     .any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0);
                 if has_content {
-                    let ds = 2usize;
-                    let dw = (w / ds).max(1);
-                    let dh = (h / ds).max(1);
-                    let mut down = vec![0u8; dw * dh * 4];
-                    for dy in 0..dh {
-                        let sy0 = dy * ds;
-                        let sy1 = (sy0 + ds).min(h);
-                        for dx in 0..dw {
-                            let sx0 = dx * ds;
-                            let sx1 = (sx0 + ds).min(w);
-                            let mut sb = 0u32;
-                            let mut sg = 0u32;
-                            let mut sr = 0u32;
-                            let mut cnt = 0u32;
-                            for sy in sy0..sy1 {
-                                let row_off = sy * w * 4;
-                                for sx in sx0..sx1 {
-                                    let idx = row_off + sx * 4;
-                                    sb += src[idx] as u32;
-                                    sg += src[idx + 1] as u32;
-                                    sr += src[idx + 2] as u32;
-                                    cnt += 1;
-                                }
-                            }
-                            let cnt = cnt.max(1);
-                            let di = (dy * dw + dx) * 4;
-                            down[di] = (sb / cnt) as u8;
-                            down[di + 1] = (sg / cnt) as u8;
-                            down[di + 2] = (sr / cnt) as u8;
-                            down[di + 3] = 255;
-                        }
-                    }
-
-                    let keep = (1.0 - darken_alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0);
-                    let blurred = if let Some(gpu_out) =
-                        crate::render::gpu_blur::gpu_gaussian_blur_bgra(
-                            &down,
-                            dw,
-                            dh,
-                            sigma.max(0.5),
-                            keep,
-                        ) {
-                        gpu_out
-                    } else {
-                        let mut cpu_out =
-                            fast_gaussian_blur_bgra(&down, dw, dh, sigma.max(0.5), 3);
-                        for px in cpu_out.chunks_exact_mut(4) {
-                            px[0] = (px[0] as f32 * keep).round().clamp(0.0, 255.0) as u8;
-                            px[1] = (px[1] as f32 * keep).round().clamp(0.0, 255.0) as u8;
-                            px[2] = (px[2] as f32 * keep).round().clamp(0.0, 255.0) as u8;
-                            px[3] = 255;
-                        }
-                        cpu_out
-                    };
-                    RgbaImage::from_raw(dw as u32, dh as u32, blurred)
-                        .map(|buf| Arc::new(RenderImage::new(vec![Frame::new(buf)])))
+                    Some(RawWindowCapture {
+                        width: w,
+                        height: h,
+                        bgra: src.to_vec(),
+                    })
                 } else {
                     None
                 }
@@ -1425,9 +1439,91 @@ pub fn capture_blurred_window_backdrop(sigma: f32, darken_alpha: f32) -> Option<
 
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (sigma, darken_alpha);
         None
     }
+}
+
+/// Downsamples a raw window capture 2x, applies a GPU or parallel CPU Gaussian blur, and darkens
+/// it toward black so modal overlays float over a real frosted backdrop. Safe to run off-thread.
+pub fn blur_captured_window_backdrop(
+    raw: RawWindowCapture,
+    sigma: f32,
+    darken_alpha: f32,
+) -> Option<Arc<RenderImage>> {
+    let w = raw.width;
+    let h = raw.height;
+    let src = &raw.bgra;
+    if w < 16 || h < 16 || src.len() < w.saturating_mul(h).saturating_mul(4) {
+        return None;
+    }
+
+    let ds = 2usize;
+    let dw = (w / ds).max(1);
+    let dh = (h / ds).max(1);
+    let mut down = vec![0u8; dw * dh * 4];
+    let down_row_bytes = dw * 4;
+    down.par_chunks_exact_mut(down_row_bytes)
+        .enumerate()
+        .for_each(|(dy, dst_row)| {
+            let sy0 = dy * ds;
+            let sy1 = (sy0 + ds).min(h);
+            for dx in 0..dw {
+                let sx0 = dx * ds;
+                let sx1 = (sx0 + ds).min(w);
+                let mut sb = 0u32;
+                let mut sg = 0u32;
+                let mut sr = 0u32;
+                let mut cnt = 0u32;
+                for sy in sy0..sy1 {
+                    let row_off = sy * w * 4;
+                    for sx in sx0..sx1 {
+                        let idx = row_off + sx * 4;
+                        sb += src[idx] as u32;
+                        sg += src[idx + 1] as u32;
+                        sr += src[idx + 2] as u32;
+                        cnt += 1;
+                    }
+                }
+                let cnt = cnt.max(1);
+                let di = dx * 4;
+                dst_row[di] = (sb / cnt) as u8;
+                dst_row[di + 1] = (sg / cnt) as u8;
+                dst_row[di + 2] = (sr / cnt) as u8;
+                dst_row[di + 3] = 255;
+            }
+        });
+
+    let keep = (1.0 - darken_alpha.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+    let blurred = if let Some(gpu_out) = crate::render::gpu_blur::gpu_gaussian_blur_bgra(
+        &down,
+        dw,
+        dh,
+        sigma.max(0.5),
+        keep,
+    ) {
+        gpu_out
+    } else {
+        let mut cpu_out = fast_gaussian_blur_bgra(&down, dw, dh, sigma.max(0.5), 3);
+        cpu_out.par_chunks_exact_mut(4).for_each(|px| {
+            px[0] = (px[0] as f32 * keep).round().clamp(0.0, 255.0) as u8;
+            px[1] = (px[1] as f32 * keep).round().clamp(0.0, 255.0) as u8;
+            px[2] = (px[2] as f32 * keep).round().clamp(0.0, 255.0) as u8;
+            px[3] = 255;
+        });
+        cpu_out
+    };
+    RgbaImage::from_raw(dw as u32, dh as u32, blurred)
+        .map(|buf| Arc::new(RenderImage::new(vec![Frame::new(buf)])))
+}
+
+/// Captures the active window's client area, downsamples it 2x, applies a smooth Gaussian
+/// blur, and darkens it toward black so modal overlays float over a real frosted backdrop.
+///
+/// Returns `None` on non-Windows platforms or if the window capture fails/is blank.
+#[allow(dead_code)]
+pub fn capture_blurred_window_backdrop(sigma: f32, darken_alpha: f32) -> Option<Arc<RenderImage>> {
+    let raw = capture_raw_window_backdrop()?;
+    blur_captured_window_backdrop(raw, sigma, darken_alpha)
 }
 
 #[cfg(test)]

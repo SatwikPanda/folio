@@ -15,7 +15,8 @@ Do **not** scan the entire repository up front. Follow the hierarchical `AGENTS.
 | --- | --- | --- |
 | `src/` | Rust application source, GPUI views/components, LaTeX engine, PDF rasterizer, services | [src/AGENTS.md](src/AGENTS.md) |
 | `assets/` | Bundled DM Sans fonts, SVG UI icons, AI provider PNGs, and Windows app `.ico` | [assets/AGENTS.md](assets/AGENTS.md) |
-| `packaging/` | Windows Inno Setup script (`prism-local.iss`) and release bundler (`build-release.ps1`) | [packaging/AGENTS.md](packaging/AGENTS.md) |
+| `packaging/` | Windows Inno Setup script (`prism-local.iss`), release bundler (`build-release.ps1`), and Eloquent GPU voice installer (`install-eloquent.ps1`) | [packaging/AGENTS.md](packaging/AGENTS.md) |
+| `runtime/` | Local offline GPU voice runtime (`eloquent/`: LiteRT-LM DLLs + Gemma 4 E2B model, gitignored) | — |
 | `.github/` | GitHub Actions CI (`ci.yml`) and tag/main Release (`release.yml`) workflows | [.github/AGENTS.md](.github/AGENTS.md) |
 | `.cargo/` | Cargo target flags (`config.toml`: 8 MB `/STACK:8388608` on Windows MSVC) | — |
 | `target/` | Cargo build artifacts and `dev-run/` shadow binaries (gitignored) | — |
@@ -36,7 +37,7 @@ Do **not** scan the entire repository up front. Follow the hierarchical `AGENTS.
 - **Code editor, text input, PDF preview UI, settings modal, tools panel, AI dock, titlebar**: Start at [src/components/AGENTS.md](src/components/AGENTS.md).
 - **LaTeX parsing, AST, linting, syntax highlighting, diffing, source sync, PDF export, external TeX**: Start at [src/latex/AGENTS.md](src/latex/AGENTS.md).
 - **2x HiDPI page rasterization, Win32 text shaping, hit-testing, progressive Gaussian blur**: Start at [src/render/AGENTS.md](src/render/AGENTS.md).
-- **AI HTTP providers (Gemini/OpenAI/Anthropic/Ollama), DPAPI secret vault, local disk storage**: Start at [src/services/AGENTS.md](src/services/AGENTS.md).
+- **AI HTTP providers (Gemini/OpenAI/Anthropic/Ollama), DPAPI secret vault, local disk storage, offline GPU voice dictation**: Start at [src/services/AGENTS.md](src/services/AGENTS.md).
 - **Colors, typography, embedded icons/fonts, animations, smooth scrolling**: Start at [src/ui/AGENTS.md](src/ui/AGENTS.md).
 - **Icons, logos, or fonts**: Start at [assets/AGENTS.md](assets/AGENTS.md).
 - **Windows installer or GitHub release automation**: Start at [packaging/AGENTS.md](packaging/AGENTS.md) and [.github/AGENTS.md](.github/AGENTS.md).

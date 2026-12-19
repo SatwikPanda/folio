@@ -59,7 +59,8 @@ pub fn render_workspace(
         _ => ws.project.summary.active_main_file.clone(),
     };
     let composer_state = app.build_ai_composer_state(ws, &active_tex_file, cx);
-    let make_dock_actions = |submit_cb: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
+    let make_dock_actions = |for_chat_tab: bool,
+                             submit_cb: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
                              quick_prompt_cb: Rc<
         dyn Fn(String, &mut gpui::Window, &mut gpui::App),
     >|
@@ -76,6 +77,7 @@ pub fn render_workspace(
         let e_ref = app_entity.clone();
         let e_set = app_entity.clone();
         let e_dbg = app_entity.clone();
+        let e_voice = app_entity.clone();
         AiDockActions {
             on_submit_prompt: submit_cb,
             on_stop: Rc::new(move |_, cx| {
@@ -159,6 +161,11 @@ pub fn render_workspace(
             }),
             on_open_ai_debug: Rc::new(move |_, cx| {
                 e_dbg.update(cx, |this, cx| this.open_ai_debug_tab(cx));
+            }),
+            on_toggle_voice: Rc::new(move |w, cx| {
+                e_voice.update(cx, |this, cx| {
+                    this.toggle_voice_dictation(for_chat_tab, w, cx);
+                });
             }),
         }
     };
@@ -246,7 +253,8 @@ pub fn render_workspace(
                                 let e_new = app_entity.clone();
                                 let e_clear = app_entity.clone();
                                 let e_back = app_entity.clone();
-                                let chat_composer = composer_state.clone();
+                                let mut chat_composer = composer_state.clone();
+                                chat_composer.voice_active_here = ws.voice_target_is_chat_tab;
                                 let streaming_preview = ws.ai_streaming_chat_preview.clone();
                                 render_chat_tab_view(
                                     &thread_title,
@@ -305,6 +313,7 @@ pub fn render_workspace(
                                             });
                                         }),
                                         dock: make_dock_actions(
+                                            true,
                                             Rc::new(move |_, cx| {
                                                 let cid = cid_submit.clone();
                                                 e_submit.update(cx, |this, cx| {
@@ -405,31 +414,36 @@ pub fn render_workspace(
                                             ))
                                         })
                                     })
-                                    .child(render_floating_ai_dock(
-                                        &ws.dock_input,
-                                        &composer_state,
-                                        make_dock_actions(
-                                            Rc::new(move |w, cx| {
-                                                dock_submit_e.update(cx, |this, cx| {
-                                                    this.submit_dock_prompt(w, cx);
-                                                });
-                                            }),
-                                            Rc::new(move |prompt, _, cx| {
-                                                dock_qp_e.update(cx, |this, cx| {
-                                                    if let crate::app::AppScreen::Workspace(w) =
-                                                        &mut this.screen
-                                                    {
-                                                        w.ai_dock_popover = None;
-                                                    }
-                                                    this.submit_inline_latex_edit(
-                                                        &prompt, None, cx,
-                                                    );
-                                                });
-                                            }),
-                                        ),
-                                        window,
-                                        cx,
-                                    ));
+                                    .child({
+                                        let mut dock_composer = composer_state.clone();
+                                        dock_composer.voice_active_here = !ws.voice_target_is_chat_tab;
+                                        render_floating_ai_dock(
+                                            &ws.dock_input,
+                                            &dock_composer,
+                                            make_dock_actions(
+                                                false,
+                                                Rc::new(move |w, cx| {
+                                                    dock_submit_e.update(cx, |this, cx| {
+                                                        this.submit_dock_prompt(w, cx);
+                                                    });
+                                                }),
+                                                Rc::new(move |prompt, _, cx| {
+                                                    dock_qp_e.update(cx, |this, cx| {
+                                                        if let crate::app::AppScreen::Workspace(w) =
+                                                            &mut this.screen
+                                                        {
+                                                            w.ai_dock_popover = None;
+                                                        }
+                                                        this.submit_inline_latex_edit(
+                                                            &prompt, None, cx,
+                                                        );
+                                                    });
+                                                }),
+                                            ),
+                                            window,
+                                            cx,
+                                        )
+                                    });
                                 d.child(anim::slide_from_bottom_abs(
                                     "ws-ai-dock-anim",
                                     220,
@@ -503,41 +517,7 @@ pub fn render_workspace(
                         .cloned()
                         .collect();
 
-                    let ats_report = if ws.tools_tab == crate::models::ToolsTab::AtsScore {
-                        let ats_source = match &active_tab_item {
-                            Some(OpenTab::File(f)) if !is_image_file(f) => ws
-                                .file_buffers
-                                .get(f)
-                                .cloned()
-                                .unwrap_or_default(),
-                            _ => ws
-                                .file_buffers
-                                .get(&ws.project.summary.active_main_file)
-                                .cloned()
-                                .unwrap_or_default(),
-                        };
-                        let ats_jd = ws.ats_jd_input.read(cx).text().to_string();
-                        crate::latex::ats::compute_ats_report(
-                            &ats_source,
-                            &ats_jd,
-                            ws.cached_pages.len().max(1),
-                        )
-                    } else {
-                        crate::latex::ats::AtsReport {
-                            overall_score: 0,
-                            grade_label: "",
-                            has_job_description: false,
-                            word_count: 0,
-                            estimated_pages: 1,
-                            bullet_count: 0,
-                            quantified_bullets: 0,
-                            action_verb_bullets: 0,
-                            categories: Vec::new(),
-                            matched_keywords: Vec::new(),
-                            missing_keywords: Vec::new(),
-                            top_suggestions: Vec::new(),
-                        }
-                    };
+                    let ats_report = ws.cached_ats_report.clone();
 
                     let ai_trace_snaps: Vec<crate::services::ai::AiDebugTrace> =
                         if ws.tools_tab == crate::models::ToolsTab::AiDebug {
@@ -585,6 +565,9 @@ pub fn render_workspace(
                                     e.update(cx, |this, cx| {
                                         if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
                                             w.tools_tab = tab;
+                                        }
+                                        if tab == crate::models::ToolsTab::AtsScore {
+                                            this.ensure_ats_report_computed(cx);
                                         }
                                         cx.notify();
                                     });

@@ -343,6 +343,10 @@ pub struct WorkspaceState {
     pub comment_search_input: Entity<TextInput>,
     pub comment_draft_input: Entity<TextInput>,
     pub ats_jd_input: Entity<TextInput>,
+    pub cached_ats_key: (u64, String, usize),
+    pub cached_ats_report: crate::latex::ats::AtsReport,
+    pub ats_compute_inflight: bool,
+    pub _ats_task: Option<Task<()>>,
     pub preview_blur_config: ProgressiveBlurConfig,
     pub preview_blur_cache: Rc<RefCell<PreviewBlurCache>>,
     pub preview_render_cache: PreviewRenderCache,
@@ -375,6 +379,12 @@ pub struct WorkspaceState {
     pub _preview_zoom_debounce_task: Option<Task<()>>,
     pub _ai_chat_task: Option<Task<()>>,
     pub _ai_edit_task: Option<Task<()>>,
+    pub voice_state: crate::components::ai_dock::VoiceInputState,
+    pub voice_target_is_chat_tab: bool,
+    pub voice_recorder: Option<crate::services::voice::AudioRecorder>,
+    pub _voice_poll_task: Option<Task<()>>,
+    pub _voice_prewarm_task: Option<Task<()>>,
+    pub _voice_transcribe_task: Option<Task<()>>,
     pub _subscriptions: Vec<Subscription>,
 }
 
@@ -654,6 +664,9 @@ pub struct PrismApp {
     _ai_test_task: Option<Task<()>>,
     _ai_models_task: Option<Task<()>>,
     _folder_picker_task: Option<Task<()>>,
+    _settings_backdrop_task: Option<Task<()>>,
+    _drag_backdrop_task: Option<Task<()>>,
+    _io_task: Option<Task<()>>,
     _app_subscriptions: Vec<Subscription>,
 }
 
@@ -792,6 +805,9 @@ impl PrismApp {
             _ai_test_task: None,
             _ai_models_task: None,
             _folder_picker_task: None,
+            _settings_backdrop_task: None,
+            _drag_backdrop_task: None,
+            _io_task: None,
             _app_subscriptions: vec![
                 sub_search,
                 sub_modal,
@@ -916,8 +932,27 @@ impl PrismApp {
             if let Some(old) = self.settings_backdrop_blur.take() {
                 self.pending_dropped_images.push(old);
             }
-            self.settings_backdrop_blur =
-                crate::render::blur::capture_blurred_window_backdrop(3.2, 0.42);
+            if let Some(raw) = crate::render::blur::capture_raw_window_backdrop() {
+                let task = cx.spawn(async move |this, cx| {
+                    let blurred = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::render::blur::blur_captured_window_backdrop(raw, 3.2, 0.42)
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.settings_open
+                            && let Some(img) = blurred
+                        {
+                            if let Some(old) = this.settings_backdrop_blur.replace(img) {
+                                this.pending_dropped_images.push(old);
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+                self._settings_backdrop_task = Some(task);
+            }
         }
         self.settings_open = true;
         if tab == SettingsTab::Models {
@@ -1352,34 +1387,61 @@ impl PrismApp {
                 if val.is_empty() {
                     return;
                 }
-                match self.storage.import_folder(&PathBuf::from(&val)) {
-                    Ok(data) => {
-                        self.refresh_projects();
-                        self.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
-                    }
-                    Err(e) => self.show_toast(format!("Import failed: {e}"), cx),
-                }
+                let storage = self.storage.clone();
+                let path = PathBuf::from(&val);
+                let task = cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { storage.import_folder(&path) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| match res {
+                        Ok(data) => {
+                            this.refresh_projects();
+                            this.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
+                        }
+                        Err(e) => this.show_toast(format!("Import failed: {e}"), cx),
+                    });
+                });
+                self._io_task = Some(task);
             }
             ActiveModal::ImportTexFile => {
                 if val.is_empty() {
                     return;
                 }
-                match self.storage.import_tex_file(&PathBuf::from(&val)) {
-                    Ok(data) => {
-                        self.refresh_projects();
-                        self.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
-                    }
-                    Err(e) => self.show_toast(format!("Import failed: {e}"), cx),
-                }
+                let storage = self.storage.clone();
+                let path = PathBuf::from(&val);
+                let task = cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { storage.import_tex_file(&path) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| match res {
+                        Ok(data) => {
+                            this.refresh_projects();
+                            this.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
+                        }
+                        Err(e) => this.show_toast(format!("Import failed: {e}"), cx),
+                    });
+                });
+                self._io_task = Some(task);
             }
             ActiveModal::ExportProject(pid) => {
                 if val.is_empty() {
                     return;
                 }
-                match self.storage.export_project_to_dir(&pid, &PathBuf::from(&val)) {
-                    Ok(out) => self.show_toast(format!("Exported to {}", out.display()), cx),
-                    Err(e) => self.show_toast(format!("Export failed: {e}"), cx),
-                }
+                let storage = self.storage.clone();
+                let path = PathBuf::from(&val);
+                let task = cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { storage.export_project_to_dir(&pid, &path) })
+                        .await;
+                    let _ = this.update(cx, |this, cx| match res {
+                        Ok(out) => this.show_toast(format!("Exported to {}", out.display()), cx),
+                        Err(e) => this.show_toast(format!("Export failed: {e}"), cx),
+                    });
+                });
+                self._io_task = Some(task);
             }
             ActiveModal::RenameSidebarItem {
                 rel_path,
@@ -1430,28 +1492,50 @@ impl PrismApp {
     }
 
     pub fn duplicate_project(&mut self, pid: &str, cx: &mut Context<Self>) {
-        match self.storage.duplicate_project(pid) {
-            Ok(data) => {
-                self.refresh_projects();
-                self.show_toast(format!("Duplicated as \"{}\"", data.summary.name), cx);
-            }
-            Err(e) => self.show_toast(format!("Duplicate failed: {e}"), cx),
-        }
+        let storage = self.storage.clone();
+        let pid = pid.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { storage.duplicate_project(&pid) })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(data) => {
+                    this.refresh_projects();
+                    this.show_toast(format!("Duplicated as \"{}\"", data.summary.name), cx);
+                }
+                Err(e) => this.show_toast(format!("Duplicate failed: {e}"), cx),
+            });
+        });
+        self._io_task = Some(task);
     }
 
-    pub fn duplicate_current_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn duplicate_current_project(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         let pid = match &self.screen {
             AppScreen::Workspace(w) => w.project.summary.id.clone(),
             _ => return,
         };
-        match self.storage.duplicate_project(&pid) {
-            Ok(data) => {
-                self.refresh_projects();
-                self.open_project(&data.summary.id, window, cx);
-                self.show_toast(format!("Opened duplicate \"{}\"", data.summary.name), cx);
-            }
-            Err(e) => self.show_toast(format!("Duplicate failed: {e}"), cx),
-        }
+        let storage = self.storage.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { storage.duplicate_project(&pid) })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(data) => {
+                    this.refresh_projects();
+                    this.show_toast(
+                        format!(
+                            "Duplicated as \"{}\" — open it from the dashboard",
+                            data.summary.name
+                        ),
+                        cx,
+                    );
+                }
+                Err(e) => this.show_toast(format!("Duplicate failed: {e}"), cx),
+            });
+        });
+        self._io_task = Some(task);
     }
 
     pub fn delete_project(&mut self, pid: &str, cx: &mut Context<Self>) {
@@ -1492,15 +1576,6 @@ impl PrismApp {
             return;
         };
 
-        let mut file_buffers = BTreeMap::new();
-        for f in &project.files {
-            if !is_image_file(f)
-                && let Ok(txt) = self.storage.load_file_text(project_id, f)
-            {
-                file_buffers.insert(f.clone(), txt);
-            }
-        }
-
         let main_file = if project.files.contains(&project.summary.active_main_file) {
             project.summary.active_main_file.clone()
         } else {
@@ -1512,17 +1587,45 @@ impl PrismApp {
                 .unwrap_or_else(|| "main.tex".to_string())
         };
 
-        let main_text = file_buffers.get(&main_file).cloned().unwrap_or_default();
-        let outline = parse_outline(&main_text);
-        let stats = compute_stats(&main_text);
-        let compile_result = compile_project(
-            &self.storage.project_dir(project_id),
-            &main_file,
-            &main_text,
-            &project.files,
-            project.summary.tex_engine,
-            false,
-        );
+        let mut file_buffers = BTreeMap::new();
+        let main_text = if !is_image_file(&main_file) {
+            self.storage
+                .load_file_text(project_id, &main_file)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        file_buffers.insert(main_file.clone(), main_text.clone());
+
+        let secondary_files: Vec<String> = project
+            .files
+            .iter()
+            .filter(|f| *f != &main_file && !is_image_file(f))
+            .cloned()
+            .collect();
+        let project_files = project.files.clone();
+        let project_engine = project.summary.tex_engine;
+        let project_id_owned = project_id.to_string();
+        let init_pid_check = project_id.to_string();
+
+        let outline = Vec::new();
+        let stats = DocumentStats {
+            words: 0,
+            words_in_text: 0,
+            words_in_headers: 0,
+            words_outside_text: 0,
+            num_headers: 0,
+            num_figures: 0,
+            num_math_inlines: 0,
+            num_math_displayed: 0,
+        };
+        let compile_result = CompileResult {
+            status: CompileStatus::CompiledLivePreview,
+            engine_label: "Preparing preview...".to_string(),
+            diagnostics: Vec::new(),
+            doc: crate::latex::parser::LatexDoc::default(),
+            existing_images: std::collections::HashSet::new(),
+        };
 
         let blur_default = self.settings.editor_progressive_blur;
         let editor = cx.new(|cx| {
@@ -1668,8 +1771,9 @@ impl PrismApp {
                 this.add_workspace_comment(cx);
             }
         });
-        let sub_ats = cx.subscribe(&ats_jd_input, |_, _, ev: &TextInputEvent, cx| {
+        let sub_ats = cx.subscribe(&ats_jd_input, |this, _, ev: &TextInputEvent, cx| {
             if matches!(ev, TextInputEvent::Change) {
+                this.ensure_ats_report_computed(cx);
                 cx.notify();
             }
         });
@@ -1699,17 +1803,9 @@ impl PrismApp {
 
         let initial_page_size = self.settings.default_page_size;
         let initial_preview_layout = self.settings.default_preview_layout;
-        let initial_pages = match initial_preview_layout {
-            PreviewLayout::Continuous => Vec::new(),
-            PreviewLayout::Segmented => paginate_blocks(
-                &compile_result.doc.blocks,
-                &compile_result.doc.style,
-                initial_page_size,
-                0,
-            ),
-        };
+        let initial_pages = Vec::new();
         let initial_pages_key = PaginationCacheKey {
-            compile_revision: 1,
+            compile_revision: 0,
             page_size: initial_page_size,
             rotation_deg: 0,
             preview_layout: initial_preview_layout,
@@ -1718,14 +1814,14 @@ impl PrismApp {
         let blur_config = ProgressiveBlurConfig::default();
         let initial_win_w = f32::from(window.bounds().size.width).max(900.0);
         let expanded_folders: BTreeSet<String> = project.folders.iter().cloned().collect();
-        let mut ws_state = WorkspaceState {
+        let ws_state = WorkspaceState {
             project,
             sidebar_open: true,
             sidebar_width: 280.0,
             right_pane_width: DEFAULT_RIGHT_PANE_WIDTH,
             sidebar_tab: SidebarTab::Files,
             outline_open: true,
-            open_tabs: vec![OpenTab::File(main_file)],
+            open_tabs: vec![OpenTab::File(main_file.clone())],
             active_tab: 0,
             file_buffers,
             editor,
@@ -1786,6 +1882,23 @@ impl PrismApp {
             comment_search_input,
             comment_draft_input,
             ats_jd_input,
+            cached_ats_key: (0, String::new(), 0),
+            cached_ats_report: crate::latex::ats::AtsReport {
+                overall_score: 0,
+                grade_label: "",
+                has_job_description: false,
+                word_count: 0,
+                estimated_pages: 1,
+                bullet_count: 0,
+                quantified_bullets: 0,
+                action_verb_bullets: 0,
+                categories: Vec::new(),
+                matched_keywords: Vec::new(),
+                missing_keywords: Vec::new(),
+                top_suggestions: Vec::new(),
+            },
+            ats_compute_inflight: false,
+            _ats_task: None,
             preview_blur_config: blur_config,
             preview_blur_cache: Rc::new(RefCell::new(PreviewBlurCache::new())),
             preview_render_cache: PreviewRenderCache::new(),
@@ -1818,6 +1931,12 @@ impl PrismApp {
             _preview_zoom_debounce_task: None,
             _ai_chat_task: None,
             _ai_edit_task: None,
+            voice_state: crate::components::ai_dock::VoiceInputState::Idle,
+            voice_target_is_chat_tab: false,
+            voice_recorder: None,
+            _voice_poll_task: None,
+            _voice_prewarm_task: None,
+            _voice_transcribe_task: None,
             _subscriptions: vec![
                 sub_ed, sub_fs, sub_nf, sub_nfo, sub_dock, sub_chat, sub_cs, sub_cd, sub_ats,
                 sub_ps, sub_pe,
@@ -1825,22 +1944,121 @@ impl PrismApp {
         };
 
         let (initial_zoom_key, _) = ws_state.compute_preview_zoom_key(initial_win_w, cx);
-        let initial_snapshot = Arc::new(render_document_snapshot_incremental(
-            &self.storage.project_dir(project_id),
-            &ws_state.compile_result,
-            &ws_state.cached_pages,
-            initial_zoom_key,
-            &ws_state.preview_blur_config,
-            None,
-            false,
-        ));
-        ws_state.preview_render_cache.insert(initial_snapshot);
-
         let focus_ed = ws_state.editor.focus_handle(cx);
+        let storage_bg = self.storage.clone();
+        let project_dir_bg = self.storage.project_dir(project_id);
+        let main_file_bg = main_file;
+        let main_text_bg = main_text;
+        let blur_config_bg = ws_state.preview_blur_config;
+
         self.open_menu = None;
         self.queue_workspace_blur_drops(cx);
         self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
         self.screen = AppScreen::Workspace(Box::new(ws_state));
+
+        let init_task = cx.spawn(async move |this, cx| {
+            let (loaded_secondary, outline, stats, compile_result, pages, snapshot) = cx
+                .background_executor()
+                .spawn(async move {
+                    use rayon::prelude::*;
+                    let loaded_secondary: Vec<(String, String)> = secondary_files
+                        .par_iter()
+                        .filter_map(|f| {
+                            storage_bg
+                                .load_file_text(&project_id_owned, f)
+                                .ok()
+                                .map(|txt| (f.clone(), txt))
+                        })
+                        .collect();
+                    let outline = parse_outline(&main_text_bg);
+                    let stats = compute_stats(&main_text_bg);
+                    let compile_result = compile_project(
+                        &project_dir_bg,
+                        &main_file_bg,
+                        &main_text_bg,
+                        &project_files,
+                        project_engine,
+                        false,
+                    );
+                    let pages = match initial_preview_layout {
+                        PreviewLayout::Continuous => Vec::new(),
+                        PreviewLayout::Segmented => paginate_blocks(
+                            &compile_result.doc.blocks,
+                            &compile_result.doc.style,
+                            initial_page_size,
+                            0,
+                        ),
+                    };
+                    let pages_for_render = match initial_preview_layout {
+                        PreviewLayout::Continuous => vec![compile_result.doc.blocks.clone()],
+                        PreviewLayout::Segmented => {
+                            if pages.is_empty() {
+                                vec![Vec::new()]
+                            } else {
+                                pages.clone()
+                            }
+                        }
+                    };
+                    let snapshot = render_document_snapshot_incremental(
+                        &project_dir_bg,
+                        &compile_result,
+                        &pages_for_render,
+                        initial_zoom_key,
+                        &blur_config_bg,
+                        None,
+                        false,
+                    );
+                    (
+                        loaded_secondary,
+                        outline,
+                        stats,
+                        compile_result,
+                        pages,
+                        snapshot,
+                    )
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                let mut should_compute_ats = false;
+                if let AppScreen::Workspace(w) = &mut this.screen
+                    && w.project.summary.id == init_pid_check
+                {
+                    for (fname, txt) in loaded_secondary {
+                        w.file_buffers.entry(fname).or_insert(txt);
+                    }
+                    if w.edit_revision == 0 {
+                        w.outline = outline;
+                        w.stats = stats;
+                        w.compile_result = compile_result;
+                        w.compile_revision = w.compile_revision.wrapping_add(1);
+                        let geometry_matches = w.page_size == initial_page_size
+                            && w.rotation_deg == 0
+                            && w.preview_layout == initial_preview_layout;
+                        if geometry_matches {
+                            w.cached_pages = pages;
+                            w.cached_pages_key = PaginationCacheKey {
+                                compile_revision: w.compile_revision,
+                                page_size: initial_page_size,
+                                rotation_deg: 0,
+                                preview_layout: initial_preview_layout,
+                            };
+                            let mut snap = snapshot;
+                            snap.key.compile_revision = w.compile_revision;
+                            w.preview_render_cache.insert(Arc::new(snap));
+                        }
+                        should_compute_ats = w.tools_tab == ToolsTab::AtsScore;
+                    }
+                    cx.notify();
+                }
+                if should_compute_ats {
+                    this.ensure_ats_report_computed(cx);
+                }
+            });
+        });
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w._compile_task = Some(init_task);
+        }
 
         window.focus(&focus_ed);
         cx.notify();
@@ -1857,7 +2075,6 @@ impl PrismApp {
             };
             let new_text = w.editor.read(cx).text().to_string();
             w.file_buffers.insert(active_file.clone(), new_text.clone());
-            refresh_live_diagnostics_for_file(w, &active_file, &new_text);
             w.edit_revision = w.edit_revision.wrapping_add(1);
             let has_pending_diff_on_active = w
                 .pending_ai_diff
@@ -2083,6 +2300,7 @@ impl PrismApp {
                 } else if schedule_idle {
                     this.schedule_preview_idle_upgrade(cx);
                 }
+                this.ensure_ats_report_computed(cx);
             });
         });
 
@@ -3306,6 +3524,200 @@ impl PrismApp {
             slow_warning,
             has_error,
             copied_key: ws.ai_copied_key.clone(),
+            voice_state: ws.voice_state,
+            voice_active_here: false,
+        }
+    }
+
+    pub fn toggle_voice_dictation(
+        &mut self,
+        for_chat_tab: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        use crate::components::ai_dock::VoiceInputState;
+        use crate::services::voice::{AudioRecorder, EloquentGpuEngine, resolve_eloquent_paths};
+
+        enum Action {
+            Busy,
+            Stop(AudioRecorder, bool),
+            Start,
+        }
+
+        let action = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            match w.voice_state {
+                VoiceInputState::LoadingGpu | VoiceInputState::Transcribing => Action::Busy,
+                VoiceInputState::Recording { .. } => {
+                    if let Some(rec) = w.voice_recorder.take() {
+                        w._voice_poll_task = None;
+                        w.voice_state = VoiceInputState::Transcribing;
+                        Action::Stop(rec, w.voice_target_is_chat_tab)
+                    } else {
+                        w.voice_state = VoiceInputState::Idle;
+                        Action::Start
+                    }
+                }
+                VoiceInputState::Idle => Action::Start,
+            }
+        };
+
+        match action {
+            Action::Busy => {
+                self.show_toast("Offline GPU voice transcription is already running", cx);
+            }
+            Action::Stop(recorder, target_chat) => {
+                cx.notify();
+                let task = cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let wav = recorder.stop()?;
+                            EloquentGpuEngine::global().transcribe_wav_gpu(wav)
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        let mut toast_msg: Option<String> = None;
+                        if let AppScreen::Workspace(w) = &mut this.screen {
+                            w.voice_state = VoiceInputState::Idle;
+                            w._voice_transcribe_task = None;
+                            match res {
+                                Ok(transcript) => {
+                                    let trimmed = transcript.trim();
+                                    if !trimmed.is_empty() {
+                                        let target_input = if target_chat {
+                                            w.chat_tab_input.clone()
+                                        } else {
+                                            w.dock_input.clone()
+                                        };
+                                        target_input.update(cx, |ti, cx| {
+                                            let existing = ti.text().to_string();
+                                            let combined = if existing.trim().is_empty() {
+                                                trimmed.to_string()
+                                            } else if existing.ends_with(char::is_whitespace) {
+                                                format!("{existing}{trimmed}")
+                                            } else {
+                                                format!("{existing} {trimmed}")
+                                            };
+                                            ti.set_text(combined, cx);
+                                        });
+                                    } else {
+                                        toast_msg =
+                                            Some("No speech detected in recording".to_string());
+                                    }
+                                }
+                                Err(e) => {
+                                    toast_msg = Some(format!("Voice dictation failed: {e}"));
+                                }
+                            }
+                        }
+                        if let Some(msg) = toast_msg {
+                            this.show_toast(msg, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    });
+                });
+                if let AppScreen::Workspace(w) = &mut self.screen {
+                    w._voice_transcribe_task = Some(task);
+                }
+            }
+            Action::Start => {
+                if resolve_eloquent_paths().is_none() {
+                    self.show_toast(
+                        "Offline GPU voice runtime not installed — run packaging\\install-eloquent.ps1",
+                        cx,
+                    );
+                    return;
+                }
+                let recorder = match AudioRecorder::start() {
+                    Ok(r) => r,
+                    Err(e) => {
+                        self.show_toast(format!("Microphone error: {e}"), cx);
+                        return;
+                    }
+                };
+                let target_input = {
+                    let AppScreen::Workspace(w) = &mut self.screen else {
+                        recorder.cancel();
+                        return;
+                    };
+                    w.voice_recorder = Some(recorder);
+                    w.voice_target_is_chat_tab = for_chat_tab;
+                    w.voice_state = VoiceInputState::Recording {
+                        elapsed_secs: 0.0,
+                        level: 0.0,
+                    };
+                    if for_chat_tab {
+                        w.chat_tab_input.clone()
+                    } else {
+                        w.dock_input.clone()
+                    }
+                };
+                window.focus(&target_input.focus_handle(cx));
+
+                // Overlap GPU model initialization with user speech recording.
+                let prewarm_task = cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move { EloquentGpuEngine::global().prewarm_gpu() })
+                        .await;
+                    if let Err(e) = res {
+                        let _ = this.update(cx, |this, cx| {
+                            let mut show_err = false;
+                            if let AppScreen::Workspace(w) = &mut this.screen {
+                                w._voice_prewarm_task = None;
+                                if let Some(rec) = w.voice_recorder.take() {
+                                    rec.cancel();
+                                    w._voice_poll_task = None;
+                                    w.voice_state = VoiceInputState::Idle;
+                                    show_err = true;
+                                }
+                            }
+                            if show_err {
+                                this.show_toast(format!("Eloquent GPU init failed: {e}"), cx);
+                            }
+                        });
+                    }
+                });
+
+                // 120ms UI poll for live elapsed timer and mic RMS bar.
+                let poll_task = cx.spawn(async move |this, cx| {
+                    loop {
+                        cx.background_executor()
+                            .timer(Duration::from_millis(120))
+                            .await;
+                        let keep_going = this
+                            .update(cx, |this, cx| {
+                                let AppScreen::Workspace(w) = &mut this.screen else {
+                                    return false;
+                                };
+                                if let Some(rec) = &w.voice_recorder {
+                                    w.voice_state = VoiceInputState::Recording {
+                                        elapsed_secs: rec.elapsed_secs(),
+                                        level: rec.level(),
+                                    };
+                                    cx.notify();
+                                    true
+                                } else {
+                                    false
+                                }
+                            })
+                            .unwrap_or(false);
+                        if !keep_going {
+                            break;
+                        }
+                    }
+                });
+
+                if let AppScreen::Workspace(w) = &mut self.screen {
+                    w._voice_prewarm_task = Some(prewarm_task);
+                    w._voice_poll_task = Some(poll_task);
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -4858,30 +5270,167 @@ impl PrismApp {
         cx.notify();
     }
 
+    pub fn ensure_ats_report_computed(&mut self, cx: &mut Context<Self>) {
+        let (pid, key, source, jd, pages) = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            if w.tools_tab != ToolsTab::AtsScore {
+                return;
+            }
+            let active_file = match w.open_tabs.get(w.active_tab) {
+                Some(OpenTab::File(f)) if !is_image_file(f) => f.clone(),
+                _ => w.project.summary.active_main_file.clone(),
+            };
+            let source = w.file_buffers.get(&active_file).cloned().unwrap_or_default();
+            let jd = w.ats_jd_input.read(cx).text().to_string();
+            let pages = w.cached_pages.len().max(1);
+            let key = (w.compile_revision, jd.clone(), pages);
+            if w.cached_ats_key == key && !w.ats_compute_inflight {
+                return;
+            }
+            w.ats_compute_inflight = true;
+            (w.project.summary.id.clone(), key, source, jd, pages)
+        };
+        let task = cx.spawn(async move |this, cx| {
+            let report = cx
+                .background_executor()
+                .spawn(async move { crate::latex::ats::compute_ats_report(&source, &jd, pages) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let AppScreen::Workspace(w) = &mut this.screen
+                    && w.project.summary.id == pid
+                {
+                    w.cached_ats_key = key;
+                    w.cached_ats_report = report;
+                    w.ats_compute_inflight = false;
+                    cx.notify();
+                }
+            });
+        });
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w._ats_task = Some(task);
+        }
+    }
+
     pub fn run_compile(&mut self, cx: &mut Context<Self>) {
         self.save_active_buffer(cx);
-        let AppScreen::Workspace(w) = &mut self.screen else {
-            return;
+        let (
+            pid,
+            main,
+            source,
+            existing_files,
+            engine,
+            page_size,
+            rotation_deg,
+            preview_layout,
+            blur_config,
+            desired_key,
+            prev_snapshot,
+        ) = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            let main = w.project.summary.active_main_file.clone();
+            let source = w.file_buffers.get(&main).cloned().unwrap_or_default();
+            let (desired_key, _) = w.compute_preview_zoom_key(w.last_window_width, cx);
+            let prev_snapshot = w.preview_render_cache.find_best_for_display(&desired_key);
+            w._preview_idle_task = None;
+            w._preview_render_task = None;
+            w.preview_render_inflight = None;
+            w.live_compile_inflight = true;
+            w.live_compile_pending = false;
+            (
+                w.project.summary.id.clone(),
+                main,
+                source,
+                w.project.files.clone(),
+                w.project.summary.tex_engine,
+                w.page_size,
+                w.rotation_deg,
+                w.preview_layout,
+                w.preview_blur_config,
+                desired_key,
+                prev_snapshot,
+            )
         };
-        let main = w.project.summary.active_main_file.clone();
-        let source = w.file_buffers.get(&main).cloned().unwrap_or_default();
-        w.compile_result = compile_project(
-            &self.storage.project_dir(&w.project.summary.id),
-            &main,
-            &source,
-            &w.project.files,
-            w.project.summary.tex_engine,
-            true,
-        );
-        w.compile_revision = w.compile_revision.wrapping_add(1);
-        w._compile_task = None;
-        w._preview_idle_task = None;
-        w._preview_render_task = None;
-        w.preview_render_inflight = None;
-        w.live_compile_inflight = false;
-        w.live_compile_pending = false;
-        let label = w.compile_result.engine_label.clone();
-        self.show_toast(format!("Compiled with {label}"), cx);
+        let project_dir = self.storage.project_dir(&pid);
+        let task = cx.spawn(async move |this, cx| {
+            let (compile_result, pages, snapshot) = cx
+                .background_executor()
+                .spawn(async move {
+                    let compile_result = compile_project(
+                        &project_dir,
+                        &main,
+                        &source,
+                        &existing_files,
+                        engine,
+                        true,
+                    );
+                    let pages = match preview_layout {
+                        PreviewLayout::Continuous => Vec::new(),
+                        PreviewLayout::Segmented => paginate_blocks(
+                            &compile_result.doc.blocks,
+                            &compile_result.doc.style,
+                            page_size,
+                            rotation_deg,
+                        ),
+                    };
+                    let pages_for_render = match preview_layout {
+                        PreviewLayout::Continuous => vec![compile_result.doc.blocks.clone()],
+                        PreviewLayout::Segmented => {
+                            if pages.is_empty() {
+                                vec![Vec::new()]
+                            } else {
+                                pages.clone()
+                            }
+                        }
+                    };
+                    let snapshot = render_document_snapshot_incremental(
+                        &project_dir,
+                        &compile_result,
+                        &pages_for_render,
+                        desired_key,
+                        &blur_config,
+                        prev_snapshot.as_deref(),
+                        false,
+                    );
+                    (compile_result, pages, snapshot)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                let mut label = None;
+                if let AppScreen::Workspace(w) = &mut this.screen
+                    && w.project.summary.id == pid
+                {
+                    label = Some(compile_result.engine_label.clone());
+                    w.compile_result = compile_result;
+                    w.compile_revision = w.compile_revision.wrapping_add(1);
+                    let geometry_matches = w.page_size == page_size
+                        && w.rotation_deg == rotation_deg
+                        && w.preview_layout == preview_layout;
+                    if geometry_matches {
+                        w.cached_pages = pages;
+                        w.cached_pages_key = PaginationCacheKey {
+                            compile_revision: w.compile_revision,
+                            page_size,
+                            rotation_deg,
+                            preview_layout,
+                        };
+                        let mut snap = snapshot;
+                        snap.key.compile_revision = w.compile_revision;
+                        w.preview_render_cache.insert(Arc::new(snap));
+                    }
+                    w.live_compile_inflight = false;
+                }
+                if let Some(l) = label {
+                    this.show_toast(format!("Compiled with {l}"), cx);
+                }
+            });
+        });
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w._compile_task = Some(task);
+        }
     }
 
     pub fn download_current_pdf(&mut self, cx: &mut Context<Self>) {
@@ -4914,20 +5463,30 @@ impl PrismApp {
         };
 
         let download_dir = self.settings.resolved_pdf_dir();
-        let _ = std::fs::create_dir_all(&download_dir);
         let out_path = download_dir.join(format!("{file_stem}.pdf"));
-
-        match crate::latex::pdf_export::export_project_pdf(
-            &self.storage.project_dir(&project_id),
-            &main_file,
-            &source,
-            engine,
-            page_size,
-            &out_path,
-        ) {
-            Ok(_) => self.show_toast(format!("Saved PDF to {}", out_path.display()), cx),
-            Err(e) => self.show_toast(format!("PDF export failed: {e}"), cx),
-        }
+        let project_dir = self.storage.project_dir(&project_id);
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    let _ = std::fs::create_dir_all(&download_dir);
+                    crate::latex::pdf_export::export_project_pdf(
+                        &project_dir,
+                        &main_file,
+                        &source,
+                        engine,
+                        page_size,
+                        &out_path,
+                    )
+                    .map(|_| out_path)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(p) => this.show_toast(format!("Saved PDF to {}", p.display()), cx),
+                Err(e) => this.show_toast(format!("PDF export failed: {e}"), cx),
+            });
+        });
+        self._io_task = Some(task);
     }
 
     pub fn set_engine(&mut self, engine: TexEngine, cx: &mut Context<Self>) {
@@ -4941,37 +5500,83 @@ impl PrismApp {
 
     pub fn create_workspace_snapshot(&mut self, cx: &mut Context<Self>) {
         self.save_active_buffer(cx);
-        let AppScreen::Workspace(w) = &mut self.screen else {
-            return;
+        let pid = match &self.screen {
+            AppScreen::Workspace(w) => w.project.summary.id.clone(),
+            _ => return,
         };
-        match self
-            .storage
-            .create_snapshot(&w.project.summary.id, "Edited workspace")
-        {
-            Ok(meta) => {
-                w.project.meta = meta;
-                self.show_toast("Version snapshot saved", cx);
-            }
-            Err(e) => self.show_toast(format!("Snapshot failed: {e}"), cx),
-        }
+        let storage = self.storage.clone();
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move { storage.create_snapshot(&pid, "Edited workspace") })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(meta) => {
+                    if let AppScreen::Workspace(w) = &mut this.screen {
+                        w.project.meta = meta;
+                    }
+                    this.show_toast("Version snapshot saved", cx);
+                }
+                Err(e) => this.show_toast(format!("Snapshot failed: {e}"), cx),
+            });
+        });
+        self._io_task = Some(task);
     }
 
     pub fn restore_workspace_snapshot(
         &mut self,
         version_id: &str,
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let pid = match &self.screen {
             AppScreen::Workspace(w) => w.project.summary.id.clone(),
             _ => return,
         };
-        if let Err(e) = self.storage.restore_snapshot(&pid, version_id) {
-            self.show_toast(format!("Restore failed: {e}"), cx);
-            return;
-        }
-        self.open_project(&pid, window, cx);
-        self.show_toast("Restored version snapshot", cx);
+        let storage = self.storage.clone();
+        let vid = version_id.to_string();
+        let task = cx.spawn(async move |this, cx| {
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    storage.restore_snapshot(&pid, &vid)?;
+                    let reloaded = storage.load_project(&pid)?;
+                    let mut buffers = BTreeMap::new();
+                    for f in &reloaded.files {
+                        if !is_image_file(f)
+                            && let Ok(txt) = storage.load_file_text(&pid, f)
+                        {
+                            buffers.insert(f.clone(), txt);
+                        }
+                    }
+                    Ok::<_, anyhow::Error>((pid, reloaded, buffers))
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok((pid, reloaded, buffers)) => {
+                    if let AppScreen::Workspace(w) = &mut this.screen
+                        && w.project.summary.id == pid
+                    {
+                        let active_main = reloaded.summary.active_main_file.clone();
+                        w.project = reloaded;
+                        w.file_buffers = buffers;
+                        if let Some(OpenTab::File(f)) = w.open_tabs.get(w.active_tab).cloned() {
+                            if let Some(txt) = w.file_buffers.get(&f).cloned() {
+                                w.editor.update(cx, |ed, cx| ed.set_text(&txt, cx));
+                            }
+                        } else if let Some(txt) = w.file_buffers.get(&active_main).cloned() {
+                            w.editor.update(cx, |ed, cx| ed.set_text(&txt, cx));
+                        }
+                        w.edit_revision = 0;
+                        w.dirty_file = None;
+                    }
+                    this.dispatch_live_compile_and_render(cx);
+                    this.show_toast("Restored version snapshot", cx);
+                }
+                Err(e) => this.show_toast(format!("Restore failed: {e}"), cx),
+            });
+        });
+        self._io_task = Some(task);
     }
 
     pub fn improve_resume_ats_with_ai(&mut self, cx: &mut Context<Self>) {
@@ -6004,8 +6609,27 @@ impl PrismApp {
             if let Some(old) = self.external_drag_backdrop_blur.take() {
                 self.pending_dropped_images.push(old);
             }
-            self.external_drag_backdrop_blur =
-                crate::render::blur::capture_blurred_window_backdrop(3.8, 0.48);
+            if let Some(raw) = crate::render::blur::capture_raw_window_backdrop() {
+                let task = cx.spawn(async move |this, cx| {
+                    let blurred = cx
+                        .background_executor()
+                        .spawn(async move {
+                            crate::render::blur::blur_captured_window_backdrop(raw, 3.8, 0.48)
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| {
+                        if this.external_drag_active
+                            && let Some(img) = blurred
+                        {
+                            if let Some(old) = this.external_drag_backdrop_blur.replace(img) {
+                                this.pending_dropped_images.push(old);
+                            }
+                            cx.notify();
+                        }
+                    });
+                });
+                self._drag_backdrop_task = Some(task);
+            }
             cx.notify();
         } else if self.external_drag_file_count != file_count {
             self.external_drag_file_count = file_count;
@@ -6028,13 +6652,14 @@ impl PrismApp {
     fn handle_external_paths_drop(
         &mut self,
         paths: &[PathBuf],
-        window: &mut Window,
+        _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.clear_external_drag_overlay(cx);
         if paths.is_empty() {
             return;
         }
+        let owned_paths = paths.to_vec();
         match &self.screen {
             AppScreen::Workspace(_) => {
                 self.save_active_buffer(cx);
@@ -6042,70 +6667,97 @@ impl PrismApp {
                     AppScreen::Workspace(w) => w.project.summary.id.clone(),
                     _ => return,
                 };
-                match self
-                    .storage
-                    .import_external_paths_into_project(&pid, paths, None)
-                {
-                    Ok(added) => {
-                        if let AppScreen::Workspace(w) = &mut self.screen {
-                            if let Ok(reloaded) = self.storage.load_project(&pid) {
-                                w.project.files = reloaded.files;
-                                w.project.folders = reloaded.folders;
-                            }
+                let storage = self.storage.clone();
+                let task = cx.spawn(async move |this, cx| {
+                    let res = cx
+                        .background_executor()
+                        .spawn(async move {
+                            let added = storage.import_external_paths_into_project(
+                                &pid,
+                                &owned_paths,
+                                None,
+                            )?;
+                            let reloaded = storage.load_project(&pid).ok();
+                            let mut loaded_texts = Vec::new();
                             for rel in &added {
                                 if !is_image_file(rel)
-                                    && let Ok(txt) = self.storage.load_file_text(&pid, rel)
+                                    && let Ok(txt) = storage.load_file_text(&pid, rel)
                                 {
-                                    w.file_buffers.insert(rel.clone(), txt);
+                                    loaded_texts.push((rel.clone(), txt));
                                 }
-                                Self::expand_folder_ancestors(&mut w.expanded_folders, rel, false);
                             }
-                            w.sidebar_open = true;
-                            w.sidebar_tab = SidebarTab::Files;
-                            let active_tex = match w.open_tabs.get(w.active_tab) {
-                                Some(OpenTab::File(f))
-                                    if *f == w.project.summary.active_main_file
-                                        || f.ends_with(".tex") =>
-                                {
-                                    f.clone()
+                            Ok::<_, anyhow::Error>((pid, added, reloaded, loaded_texts))
+                        })
+                        .await;
+                    let _ = this.update(cx, |this, cx| match res {
+                        Ok((pid, added, reloaded, loaded_texts)) => {
+                            let mut need_compile = false;
+                            if let AppScreen::Workspace(w) = &mut this.screen
+                                && w.project.summary.id == pid
+                            {
+                                if let Some(rel) = reloaded {
+                                    w.project.files = rel.files;
+                                    w.project.folders = rel.folders;
                                 }
-                                _ => w.project.summary.active_main_file.clone(),
+                                for (rel, txt) in loaded_texts {
+                                    w.file_buffers.insert(rel, txt);
+                                }
+                                for rel in &added {
+                                    Self::expand_folder_ancestors(
+                                        &mut w.expanded_folders,
+                                        rel,
+                                        false,
+                                    );
+                                }
+                                w.sidebar_open = true;
+                                w.sidebar_tab = SidebarTab::Files;
+                                need_compile = !added.is_empty();
+                            }
+                            if need_compile {
+                                this.dispatch_live_compile_and_render(cx);
+                            }
+                            let msg = if added.len() == 1 {
+                                format!("Added {}", added[0])
+                            } else if added.is_empty() {
+                                "No new files added".to_string()
+                            } else {
+                                format!("Added {} items to project", added.len())
                             };
-                            if let Some(src) = w.file_buffers.get(&active_tex).cloned() {
-                                refresh_live_diagnostics_for_file(w, &active_tex, &src);
-                            }
+                            this.show_toast(msg, cx);
                         }
-                        let msg = if added.len() == 1 {
-                            format!("Added {}", added[0])
-                        } else if added.is_empty() {
-                            "No new files added".to_string()
-                        } else {
-                            format!("Added {} items to project", added.len())
-                        };
-                        self.show_toast(msg, cx);
-                    }
-                    Err(e) => self.show_toast(format!("Drop import failed: {e}"), cx),
-                }
+                        Err(e) => this.show_toast(format!("Drop import failed: {e}"), cx),
+                    });
+                });
+                self._io_task = Some(task);
             }
             AppScreen::Dashboard => {
-                if paths.len() == 1 && paths[0].is_dir() {
-                    match self.storage.import_folder(&paths[0]) {
-                        Ok(data) => {
-                            self.refresh_projects();
-                            self.open_project(&data.summary.id, window, cx);
-                            self.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
-                        }
-                        Err(e) => self.show_toast(format!("Import failed: {e}"), cx),
-                    }
-                } else if paths.len() == 1 && paths[0].is_file() {
-                    match self.storage.import_tex_file(&paths[0]) {
-                        Ok(data) => {
-                            self.refresh_projects();
-                            self.open_project(&data.summary.id, window, cx);
-                            self.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
-                        }
-                        Err(e) => self.show_toast(format!("Import failed: {e}"), cx),
-                    }
+                if owned_paths.len() == 1 && (owned_paths[0].is_dir() || owned_paths[0].is_file()) {
+                    let is_dir = owned_paths[0].is_dir();
+                    let target = owned_paths[0].clone();
+                    let storage = self.storage.clone();
+                    let task = cx.spawn(async move |this, cx| {
+                        let res = cx
+                            .background_executor()
+                            .spawn(async move {
+                                if is_dir {
+                                    storage.import_folder(&target)
+                                } else {
+                                    storage.import_tex_file(&target)
+                                }
+                            })
+                            .await;
+                        let _ = this.update(cx, |this, cx| match res {
+                            Ok(data) => {
+                                this.refresh_projects();
+                                this.show_toast(
+                                    format!("Imported \"{}\"", data.summary.name),
+                                    cx,
+                                );
+                            }
+                            Err(e) => this.show_toast(format!("Import failed: {e}"), cx),
+                        });
+                    });
+                    self._io_task = Some(task);
                 } else {
                     self.show_toast("Open a project to drop files into it", cx);
                 }

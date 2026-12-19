@@ -10,7 +10,8 @@ Produces the Windows desktop installer (`setup.exe`), portable `.zip` archive, s
   - Installs per-user by default (`PrivilegesRequired=lowest`, overridable in dialog), registers Start Menu + optional Desktop shortcut, embeds `assets/prism_logo.ico`, and writes `dist/prism-local-<tag>-windows-x86_64-setup.exe`.
 - **`build-release.ps1`**: PowerShell 5.1 / 7+ release packager.
   - Parameters: `[-Tag <string>] [-SkipBuild] [-SkipTests]`.
-  - Reads version from `Cargo.toml` (defaults tag to `v<version>`), optionally runs `cargo test --locked` and `cargo build --release --locked`, locates Inno Setup `ISCC.exe`, builds the installer, packages `prism-local-<tag>-windows-x86_64.zip`, copies `prism-local.exe`, and writes `dist/SHA256SUMS.txt`.
+  - Reads version from `Cargo.toml` (defaults tag to `v<version>`), optionally runs `cargo test --locked` and `cargo build --release --locked`, locates Inno Setup `ISCC.exe`, builds the installer (bundling `runtime/eloquent/` when present via `skipifsourcedoesntexist`), packages `prism-local-<tag>-windows-x86_64.zip` (plus `eloquent/` if present), copies `prism-local.exe`, and writes `dist/SHA256SUMS.txt`.
+- **`install-eloquent.ps1`**: Downloads `litert-lm-api` `0.21.0` Windows x64 wheel DLLs (`litert-lm.dll`, `dxcompiler.dll`, `dxil.dll`) and `gemma-4-E2B-it.litertlm` (~2.48 GB, resumable via `curl.exe -C -`) into `runtime/eloquent/` (gitignored) for offline GPU-only voice dictation.
 
 ## Output Artifacts (`dist/`, gitignored)
 

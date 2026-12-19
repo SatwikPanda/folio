@@ -4,13 +4,17 @@ Handles all external I/O: local project storage, Windows DPAPI encrypted secret 
 
 ## Files
 
-- **`mod.rs`**: Exports `ai`, `secure_store`, `storage`.
+- **`mod.rs`**: Exports `ai`, `secure_store`, `storage`, `voice`.
 - **`storage.rs`**: Local disk manager (`LocalStorage`) storing projects, nested `.tex`/image assets & folders, version snapshots, and `AppSettings` JSON under the user's local app data directory. Provides `normalize_rel_path`, `validate_single_segment`, `create_folder`, `move_file`, `move_folder`, `rename_item`, `delete_folder`, and `import_external_paths_into_project`. Also holds `EXAMPLE_MAIN_TEX`, `BLANK_MAIN_TEX`, and `generate_diagram_jpeg`.
 - **`secure_store.rs`**: Encrypted API key vault (`SecureStore`, `SecretVault`) backed by Windows DPAPI (`CryptProtectData` / `CryptUnprotectData` via `protect_bytes` / `unprotect_bytes`). Keeps each `AiProvider`'s API key encrypted independently on disk.
 - **`ai.rs`**: Multi-provider AI client over a persistent thread-safe WinHTTP HTTP/2 session supporting **Gemini**, **OpenAI**, **Anthropic**, and **Ollama**:
   - Request/response builders & parsers: `build_gemini_request_body` / `_ex` (omits `thinkingLevel: "low"` on Gemini 4 and Fast mode Gemini 3 to prevent v1beta stalls; supports `fast_mode` and `selection_context`), `build_openai_request_body` / `_ex` (`reasoning_effort` scaled by `fast_mode` + JSON mode), `build_anthropic_request_body`, `parse_*_response`.
   - Model discovery & validation: `fetch_available_models`, `parse_*_models_response`, `parse_ollama_tags_response`, `validate_model_name`, `DiscoveredModel`.
   - Execution, cancellation & wire telemetry: `send_ai_latex_edit_streaming_traced`, `send_ai_chat_streaming_traced`, `send_ai_latex_edit_streaming`, `probe_model_stream_benchmark`, `AiCancelToken` (double-close-safe WinHTTP handle cancellation), `AiDebugTrace` (sanitized payload, timings, SSE event timeline, raw excerpt — never logs API keys), `AiModelBenchmarkRow`, `AiRequestPhase`, `send_ai_chat`, `send_ai_latex_edit`, `test_ai_connection`, `parse_http_url`, `format_winhttp_code`, `AiChatRequest`, `AiDocumentContext`, `HttpTimeouts`. Tight `[u8; 4096]` `WinHttpReadData` streaming loop with HTTP/1.1 & HTTP/2 session support and SSE headers (`Accept: text/event-stream`, `Cache-Control: no-cache`, `Accept-Encoding: identity`).
+- **`voice.rs`**: Offline GPU-only voice dictation powered by **LiteRT-LM** (`litert-lm.dll`, `dxcompiler.dll`, `dxil.dll`) and **Gemma 4 E2B** (`gemma-4-E2B-it.litertlm`):
+  - `resolve_eloquent_paths`: locates `<exe_dir>/eloquent/`, `<CARGO_MANIFEST_DIR>/runtime/eloquent/`, or `%LOCALAPPDATA%/prism-local/eloquent/`.
+  - `AudioRecorder`: zero-extra-crate Win32 `winmm.dll` capture (16 kHz, 16-bit, mono PCM, 4×100 ms ring buffers, live `AtomicU32` RMS level, `encode_pcm16_wav`).
+  - `EloquentGpuEngine`: dedicated worker thread loading `litert-lm.dll` via `LoadLibraryExW` with `LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_DEFAULT_DIRS`; both main backend and audio backend are forced to `"gpu"` (no CPU fallback).
 
 ## Security Invariants
 

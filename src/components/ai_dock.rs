@@ -38,6 +38,18 @@ pub fn model_picker_list_height(model_count: usize) -> f32 {
     visible * MODEL_PICKER_ROW_HEIGHT_PX + (visible - 1.0).max(0.0) * MODEL_PICKER_ROW_GAP_PX
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub enum VoiceInputState {
+    #[default]
+    Idle,
+    Recording {
+        elapsed_secs: f32,
+        level: f32,
+    },
+    LoadingGpu,
+    Transcribing,
+}
+
 #[derive(Debug, Clone)]
 pub struct AiModelOption {
     pub id: String,
@@ -65,6 +77,8 @@ pub struct AiComposerState {
     pub slow_warning: bool,
     pub has_error: bool,
     pub copied_key: Option<String>,
+    pub voice_state: VoiceInputState,
+    pub voice_active_here: bool,
 }
 
 pub struct AiDockActions {
@@ -82,6 +96,7 @@ pub struct AiDockActions {
     pub on_refresh_models: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_open_ai_settings: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_open_ai_debug: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_toggle_voice: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
 /// Floating bottom AI composer rendered over the LaTeX code editor.
@@ -408,6 +423,8 @@ fn render_composer_card(
     let on_submit = actions.on_submit_prompt.clone();
     let on_stop = actions.on_stop.clone();
     let on_debug = actions.on_open_ai_debug.clone();
+    let on_toggle_voice = actions.on_toggle_voice.clone();
+    let _ = &on_debug;
     let on_settings = actions.on_open_ai_settings.clone();
 
     let has_api_key = state.has_api_key;
@@ -864,28 +881,140 @@ fn render_composer_card(
                                         }),
                                 )
                                 .child({
-                                    let dbg_col = if state.has_error {
-                                        ACCENT_ERROR
-                                    } else if state.slow_warning {
-                                        ACCENT_WARNING
+                                    let vs = state.voice_state;
+                                    let active_here = state.voice_active_here;
+                                    let is_recording = matches!(vs, VoiceInputState::Recording { .. });
+                                    let is_loading_gpu = matches!(vs, VoiceInputState::LoadingGpu);
+                                    let is_transcribing = matches!(vs, VoiceInputState::Transcribing);
+                                    let show_expanded = active_here
+                                        && (is_recording || is_loading_gpu || is_transcribing);
+                                    if is_recording && (active_here || !is_busy) {
+                                        let elapsed_secs = match vs {
+                                            VoiceInputState::Recording { elapsed_secs, .. } => elapsed_secs,
+                                            _ => 0.0,
+                                        };
+                                        let level = match vs {
+                                            VoiceInputState::Recording { level, .. } => level,
+                                            _ => 0.0,
+                                        };
+                                        let total_s = elapsed_secs.max(0.0) as u32;
+                                        let mins = total_s / 60;
+                                        let secs = total_s % 60;
+                                        let timer_txt = format!("{mins}:{secs:02}");
+                                        let bar_w = (4.0 + level.clamp(0.0, 1.0) * 14.0).round();
+                                        div()
+                                            .id((id_prefix, 4u64))
+                                            .h(px(30.0))
+                                            .px(px(9.0))
+                                            .rounded(radius_pill())
+                                            .bg(color_alpha(0xff3d2f28))
+                                            .border_1()
+                                            .border_color(color_alpha(0xff3d2f66))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(color_alpha(0xff3d2f3a)))
+                                            .active(|s| s.opacity(0.8))
+                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                                cx.stop_propagation();
+                                                on_toggle_voice(w, cx);
+                                            })
+                                            .child(anim::pulse_opacity(
+                                                (id_prefix, 41u64),
+                                                750,
+                                                0.45,
+                                                1.0,
+                                                div()
+                                                    .size(px(7.0))
+                                                    .rounded(radius_pill())
+                                                    .bg(color(ACCENT_ERROR)),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .h(px(4.0))
+                                                    .w(px(18.0))
+                                                    .rounded(radius_pill())
+                                                    .bg(color_alpha(0xffffff1a))
+                                                    .overflow_hidden()
+                                                    .child(
+                                                        div()
+                                                            .h_full()
+                                                            .w(px(bar_w))
+                                                            .rounded(radius_pill())
+                                                            .bg(color(ACCENT_ERROR)),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                    .text_color(color(ACCENT_ERROR))
+                                                    .whitespace_nowrap()
+                                                    .child(timer_txt),
+                                            )
+                                            .into_any_element()
+                                    } else if show_expanded && (is_loading_gpu || is_transcribing) {
+                                        let (dot_col, label) = if is_loading_gpu {
+                                            (ACCENT_WARNING, "GPU...")
+                                        } else {
+                                            (AI_ACCENT_BLUE, "Transcribing...")
+                                        };
+                                        div()
+                                            .id((id_prefix, 4u64))
+                                            .h(px(30.0))
+                                            .px(px(9.0))
+                                            .rounded(radius_pill())
+                                            .bg(color(AI_DOCK_TRAY_BG))
+                                            .border_1()
+                                            .border_color(color(AI_DOCK_TRAY_BORDER))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(5.0))
+                                            .cursor_pointer()
+                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                                cx.stop_propagation();
+                                                on_toggle_voice(w, cx);
+                                            })
+                                            .child(anim::pulse_opacity(
+                                                (id_prefix, 42u64),
+                                                850,
+                                                0.45,
+                                                1.0,
+                                                div()
+                                                    .size(px(6.5))
+                                                    .rounded(radius_pill())
+                                                    .bg(color(dot_col)),
+                                            ))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(color(TEXT_SECONDARY))
+                                                    .whitespace_nowrap()
+                                                    .child(label),
+                                            )
+                                            .into_any_element()
                                     } else {
-                                        TEXT_SECONDARY
-                                    };
-                                    div()
-                                        .id((id_prefix, 4u64))
-                                        .size(px(30.0))
-                                        .rounded(radius_pill())
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(color(AI_DOCK_GHOST_HOVER)))
-                                        .active(|s| s.opacity(0.8))
-                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                            cx.stop_propagation();
-                                            on_debug(w, cx);
-                                        })
-                                        .child(icon("waveform", 15.0, color(dbg_col)))
+                                        div()
+                                            .id((id_prefix, 4u64))
+                                            .size(px(30.0))
+                                            .rounded(radius_pill())
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(color(AI_DOCK_GHOST_HOVER)))
+                                            .active(|s| s.opacity(0.8))
+                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                                cx.stop_propagation();
+                                                on_toggle_voice(w, cx);
+                                            })
+                                            .child(icon("mic", 15.0, color(TEXT_SECONDARY)))
+                                            .into_any_element()
+                                    }
                                 })
                                 .child(
                                     div()
