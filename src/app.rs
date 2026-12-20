@@ -7705,17 +7705,6 @@ impl PrismApp {
 
         let modal_el = render_modal(self, cx);
         let settings_el = render_settings_modal(self, window_width, window_height, cx);
-        let window_glow_el = match &self.screen {
-            AppScreen::Workspace(ws) => {
-                let is_busy = ws.ai_dock_busy || ws.ai_pending_chat_id.is_some();
-                Some(crate::components::ai_dock::render_ai_bottom_glow(
-                    crate::components::ai_dock::resolve_ai_glow_mode(is_busy, ws.voice_state),
-                    ws.ai_glow_state.clone(),
-                    ws.voice_recorder.clone(),
-                ))
-            }
-            AppScreen::Dashboard => None,
-        };
         let drop_overlay_el = render_external_drop_overlay(self, cx);
         let toast_text = self.toast.clone();
         let (light_top_right, controls_top, controls_right) = if self.settings_open {
@@ -7802,7 +7791,6 @@ impl PrismApp {
                 180,
                 main_view,
             ))
-            .when_some(window_glow_el, |d, glow_el| d.child(glow_el))
             .when_some(overlay, |d, ov| d.child(ov))
             .when_some(modal_el, |d, m| d.child(m))
             .when_some(settings_el, |d, s| d.child(s))

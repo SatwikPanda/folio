@@ -8,8 +8,7 @@ use std::time::{Duration, Instant};
 use gpui::{
     Animation, AnimationExt, App, Bounds, BoxShadow, ContentMask, Corners, Div, Entity, Focusable,
     FontWeight, HighlightStyle, Hsla, MouseButton, ObjectFit, Pixels, RenderImage, StyledText,
-    Window, canvas, div, ease_out_quint, fill, img, linear_color_stop, linear_gradient, point,
-    prelude::*, px, size,
+    Window, canvas, div, ease_out_quint, img, point, prelude::*, px, size,
 };
 
 use crate::app::SidebarDragItem;
@@ -327,23 +326,23 @@ pub fn render_ai_bottom_glow(
                     let energy = (lvl * 0.7 + peak * 0.3).clamp(0.0, 1.0);
 
                     // Layer 1: Wide multi-color aurora bloom across the full window bottom.
-                    // Pods sit just below the bottom edge so only the soft feathered aura rises up.
-                    const BLOOM_COUNT: usize = 8;
+                    // Pure overlapping GPU analytic Gaussian pods (zero vertical seams, zero hard line).
+                    const BLOOM_COUNT: usize = 10;
                     let seg_w = w / (BLOOM_COUNT as f32);
                     for i in 0..BLOOM_COUNT {
                         let u = (i as f32 + 0.5) / (BLOOM_COUNT as f32);
                         let wave = 0.5 + 0.5 * (phase * 1.65 + u * std::f32::consts::TAU).sin();
                         let col = sample_aura_color(u * 0.95 - phase * 0.22);
-                        let bloom_alpha = ((0.36 + 0.42 * energy) + 0.14 * wave) * vis;
-                        let blur = 62.0 + 54.0 * energy + 28.0 * wave;
-                        let spread = 16.0 + 22.0 * energy + 8.0 * wave;
-                        let pill_w = seg_w * 1.48;
-                        let pill_h = 20.0 + 18.0 * energy;
+                        let bloom_alpha = ((0.42 + 0.42 * energy) + 0.12 * wave) * vis;
+                        let blur = (78.0 + 58.0 * energy + 22.0 * wave).max(seg_w * 0.65);
+                        let spread = 18.0 + 22.0 * energy + 6.0 * wave;
+                        let pill_w = seg_w * 1.95;
+                        let pill_h = 26.0 + 18.0 * energy;
                         let center_x = f32::from(bounds.left()) + u * w;
                         let shadow_bounds = Bounds::new(
                             point(
                                 px(center_x - pill_w * 0.5),
-                                bounds.bottom() + px(4.0 - 4.0 * wave * energy),
+                                bounds.bottom() + px(14.0 - 4.0 * wave * energy),
                             ),
                             size(px(pill_w), px(pill_h)),
                         );
@@ -359,46 +358,34 @@ pub fn render_ai_bottom_glow(
                         );
                     }
 
-                    // Layer 2: Pure smooth upward-fading multi-stop gradient washes (zero hard line).
-                    const SEGMENTS: usize = 24;
-                    let outer_h = ((56.0 + 76.0 * energy) * vis).max(6.0);
-                    let inner_h = ((22.0 + 34.0 * energy) * vis).max(4.0);
-                    let dx = w / (SEGMENTS as f32);
-
-                    for i in 0..SEGMENTS {
-                        let u0 = (i as f32) / (SEGMENTS as f32);
-                        let u1 = ((i + 1) as f32) / (SEGMENTS as f32);
-                        let um = 0.5 * (u0 + u1);
-                        let x0 = f32::from(bounds.left()) + u0 * w;
-                        let sw = dx + 0.8;
-                        let cm = sample_aura_color(um * 0.95 - phase * 0.22);
-                        let wave = 0.5 + 0.5 * (phase * 2.0 + um * std::f32::consts::TAU).sin();
-
-                        let outer_alpha = ((0.28 + 0.34 * energy) + 0.08 * wave) * vis;
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(x0), bounds.bottom() - px(outer_h)),
-                                size(px(sw), px(outer_h)),
-                            ),
-                            linear_gradient(
-                                0.0,
-                                linear_color_stop(cm.opacity(outer_alpha.clamp(0.0, 0.85)), 0.0),
-                                linear_color_stop(cm.opacity(0.0), 1.0),
-                            ),
-                        ));
-
-                        let inner_alpha = (0.44 + 0.36 * energy) * vis;
-                        window.paint_quad(fill(
-                            Bounds::new(
-                                point(px(x0), bounds.bottom() - px(inner_h)),
-                                size(px(sw), px(inner_h)),
-                            ),
-                            linear_gradient(
-                                0.0,
-                                linear_color_stop(cm.opacity(inner_alpha.clamp(0.0, 0.92)), 0.0),
-                                linear_color_stop(cm.opacity(0.0), 1.0),
-                            ),
-                        ));
+                    // Layer 2: Concentrated seamless bottom glow ribbon using overlapping Gaussian pods
+                    // (replaces discrete paint_quad strips so there is zero color banding).
+                    const CORE_COUNT: usize = 14;
+                    let core_w = w / (CORE_COUNT as f32);
+                    for i in 0..CORE_COUNT {
+                        let u = (i as f32 + 0.5) / (CORE_COUNT as f32);
+                        let wave = 0.5 + 0.5 * (phase * 2.0 + u * std::f32::consts::TAU).sin();
+                        let col = sample_aura_color(u * 0.95 - phase * 0.22);
+                        let core_alpha = ((0.50 + 0.36 * energy) + 0.08 * wave) * vis;
+                        let blur = (36.0 + 28.0 * energy + 10.0 * wave).max(core_w * 0.50);
+                        let spread = 6.0 + 10.0 * energy;
+                        let pill_w = core_w * 1.90;
+                        let pill_h = 18.0 + 10.0 * energy;
+                        let center_x = f32::from(bounds.left()) + u * w;
+                        let shadow_bounds = Bounds::new(
+                            point(px(center_x - pill_w * 0.5), bounds.bottom() + px(12.0)),
+                            size(px(pill_w), px(pill_h)),
+                        );
+                        window.paint_shadows(
+                            shadow_bounds,
+                            Corners::all(px(pill_h * 0.5)),
+                            &[BoxShadow {
+                                color: col.opacity(core_alpha.clamp(0.0, 0.94)),
+                                offset: point(px(0.0), px(-6.0 - 8.0 * energy)),
+                                blur_radius: px(blur),
+                                spread_radius: px(spread),
+                            }],
+                        );
                     }
 
                     // Layer 3: Soft bottom-left & bottom-right outer corner aura (zero hard side line).
@@ -408,9 +395,9 @@ pub fn render_ai_bottom_glow(
 
                     for (is_left, col) in [(true, left_col), (false, right_col)] {
                         let x_glow = if is_left {
-                            bounds.left() - px(20.0)
+                            bounds.left() - px(22.0)
                         } else {
-                            bounds.right() + px(6.0)
+                            bounds.right() + px(8.0)
                         };
                         window.paint_shadows(
                             Bounds::new(
@@ -3098,20 +3085,71 @@ pub struct ChatTabActions {
     pub on_new_chat: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_clear_chat: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_back_to_editor: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub dock: AiDockActions,
+    pub on_open_ai_debug: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_open_ai_settings: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+pub fn render_chat_tab_composer(
+    input: &Entity<TextInput>,
+    composer_state: &AiComposerState,
+    actions: &AiDockActions,
+    window: &Window,
+    cx: &App,
+) -> Div {
+    let input_focus = input.focus_handle(cx);
+    let is_focused = input_focus.is_focused(window);
+    let has_text = !input.read(cx).text().trim().is_empty();
+
+    div()
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .gap(px(8.0))
+        .when_some(composer_state.popover, |col, pop| {
+            let pop_key = popover_anim_key(pop);
+            col.child(
+                div().w_full().max_w(px(720.0)).child(anim::pop_up_fade(
+                    ("chat-pop-anim", pop_key),
+                    170,
+                    10.0,
+                    render_composer_popover("chat", pop, composer_state, actions),
+                )),
+            )
+        })
+        .when(composer_state.popover.is_none() && composer_state.is_busy, |col| {
+            col.child(
+                div().w_full().max_w(px(720.0)).child(anim::pop_up_fade(
+                    "chat-stream-pill-anim",
+                    160,
+                    6.0,
+                    render_live_streaming_pill(composer_state, actions),
+                )),
+            )
+        })
+        .child(
+            div().w_full().max_w(px(720.0)).child(render_composer_card(
+                "chat",
+                input,
+                input_focus,
+                is_focused,
+                has_text,
+                composer_state,
+                actions,
+            )),
+        )
 }
 
 #[allow(clippy::too_many_arguments)]
 pub fn render_chat_tab_view(
     thread_title: &str,
     messages: &[ChatMessage],
-    input: &Entity<TextInput>,
     composer_state: &AiComposerState,
     streaming_preview: &str,
     scroller: SmoothScrollHandle,
     actions: ChatTabActions,
-    window: &Window,
-    cx: &App,
+    _window: &Window,
+    _cx: &App,
 ) -> Div {
     let on_starter = actions.on_starter_prompt;
     let on_copy = actions.on_copy_message;
@@ -3121,12 +3159,9 @@ pub fn render_chat_tab_view(
     let on_new_chat = actions.on_new_chat;
     let on_clear_chat = actions.on_clear_chat;
     let on_back = actions.on_back_to_editor;
-    let on_debug = actions.dock.on_open_ai_debug.clone();
-    let on_open_settings = actions.dock.on_open_ai_settings.clone();
+    let on_debug = actions.on_open_ai_debug;
+    let on_open_settings = actions.on_open_ai_settings;
 
-    let input_focus = input.focus_handle(cx);
-    let is_focused = input_focus.is_focused(window);
-    let has_text = !input.read(cx).text().trim().is_empty();
     let badge_for_msgs = composer_state.model_badge.clone();
     let show_scroll_bottom = !messages.is_empty() && scroller.is_scrolled_from_bottom(80.0);
     let scroller_for_btn = scroller.clone();
@@ -3257,6 +3292,7 @@ pub fn render_chat_tab_view(
                         .flex_1()
                         .w_full()
                         .px(px(24.0))
+                        .pb(px(164.0))
                         .flex()
                         .flex_col()
                         .items_center()
@@ -3426,7 +3462,7 @@ pub fn render_chat_tab_view(
                             .items_center()
                             .px(px(20.0))
                             .pt(px(18.0))
-                            .pb(px(22.0))
+                            .pb(px(184.0))
                             .child(
                                 div()
                                     .w_full()
@@ -3684,7 +3720,7 @@ pub fn render_chat_tab_view(
                     wrap.child(anim::slide_from_bottom_abs(
                         "chat-scroll-bottom-anim",
                         150,
-                        12.0,
+                        156.0,
                         8.0,
                         div()
                             .absolute()
@@ -3715,51 +3751,6 @@ pub fn render_chat_tab_view(
                             ),
                     ))
                 }),
-        )
-        // 3. Bottom Composer Area
-        .child(
-            div()
-                .w_full()
-                .flex_shrink_0()
-                .px(px(18.0))
-                .pt(px(8.0))
-                .pb(px(14.0))
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(8.0))
-                .when_some(composer_state.popover, |col, pop| {
-                    let pop_key = popover_anim_key(pop);
-                    col.child(
-                        div().w_full().max_w(px(720.0)).child(anim::pop_up_fade(
-                            ("chat-pop-anim", pop_key),
-                            170,
-                            10.0,
-                            render_composer_popover("chat", pop, composer_state, &actions.dock),
-                        )),
-                    )
-                })
-                .when(composer_state.popover.is_none() && composer_state.is_busy, |col| {
-                    col.child(
-                        div().w_full().max_w(px(720.0)).child(anim::pop_up_fade(
-                            "chat-stream-pill-anim",
-                            160,
-                            6.0,
-                            render_live_streaming_pill(composer_state, &actions.dock),
-                        )),
-                    )
-                })
-                .child(
-                    div().w_full().max_w(px(720.0)).child(render_composer_card(
-                        "chat",
-                        input,
-                        input_focus,
-                        is_focused,
-                        has_text,
-                        composer_state,
-                        &actions.dock,
-                    )),
-                ),
         )
 }
 

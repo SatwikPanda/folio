@@ -1003,7 +1003,7 @@ mod win_litert {
             let _ = std::fs::create_dir_all(&paths.cache_dir);
             let api = LiteRtApi::load(&paths.dll_path)?;
             unsafe {
-                let _ = (api.set_min_log_level)(3); // WARNING+
+                let _ = (api.set_min_log_level)(4); // ERROR+
             }
 
             let model_c = CString::new(paths.model_path.to_string_lossy().as_bytes())

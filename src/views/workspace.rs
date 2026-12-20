@@ -12,7 +12,8 @@ use crate::app::{
 };
 use crate::ui::assets::icon;
 use crate::components::ai_dock::{
-    AiDockActions, ChatTabActions, render_chat_tab_view, render_floating_ai_dock,
+    AiDockActions, ChatTabActions, render_ai_bottom_glow, render_chat_tab_composer,
+    render_chat_tab_view, render_floating_ai_dock, resolve_ai_glow_mode,
 };
 use crate::components::pdf_preview::{
     PdfPreviewActions, PdfPreviewViewState, PreviewInlineEditView, render_pdf_preview,
@@ -40,7 +41,10 @@ pub fn render_workspace(
 ) -> Div {
     let project_dir = app.storage.project_dir(&ws.project.summary.id);
     let active_tab_item = ws.open_tabs.get(ws.active_tab).cloned();
-    let is_chat_tab = matches!(active_tab_item, Some(OpenTab::Chat(_)));
+    let active_chat_id = match &active_tab_item {
+        Some(OpenTab::Chat(id)) => Some(id.clone()),
+        _ => None,
+    };
     let active_image_file = match &active_tab_item {
         Some(OpenTab::File(f)) if is_image_file(f) => Some(f.clone()),
         _ => None,
@@ -221,20 +225,24 @@ pub fn render_workspace(
         }
     };
 
-    div()
+    let center_left = 8.0
+        + if ws.sidebar_open {
+            ws.sidebar_width + 8.0
+        } else {
+            0.0
+        }
+        + 1.0;
+    let center_right = 8.0 + right_pane_width + 8.0 + 1.0;
+    let glow_mode = resolve_ai_glow_mode(
+        ws.ai_dock_busy || ws.ai_pending_chat_id.is_some(),
+        ws.voice_state,
+    );
+
+    let main_panes = div()
         .size_full()
-        .bg(color(BG_APP))
         .p(px(8.0))
         .flex()
         .flex_row()
-        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
-            if let crate::app::AppScreen::Workspace(w) = &mut this.screen
-                && w.ai_dock_popover.is_some()
-            {
-                w.ai_dock_popover = None;
-                cx.notify();
-            }
-        }))
         // 1. Left Sidebar
         .when(ws.sidebar_open && !ws.preview_fullscreen, |d| {
             d.child(render_left_sidebar(app, ws, cx)).child(
@@ -291,13 +299,9 @@ pub fn render_workspace(
                                     .map(|c| (c.title.clone(), c.messages.clone()))
                                     .unwrap_or_else(|| ("New chat".to_string(), Vec::new()));
                                 let cid_starter = chat_id.clone();
-                                let cid_submit = chat_id.clone();
-                                let cid_qp = chat_id.clone();
                                 let cid_regen = chat_id.clone();
                                 let cid_clear = chat_id.clone();
                                 let e_starter = app_entity.clone();
-                                let e_submit = app_entity.clone();
-                                let e_qp = app_entity.clone();
                                 let e_copy = app_entity.clone();
                                 let e_regen = app_entity.clone();
                                 let e_reuse = app_entity.clone();
@@ -305,13 +309,14 @@ pub fn render_workspace(
                                 let e_new = app_entity.clone();
                                 let e_clear = app_entity.clone();
                                 let e_back = app_entity.clone();
+                                let e_dbg = app_entity.clone();
+                                let e_set = app_entity.clone();
                                 let mut chat_composer = composer_state.clone();
                                 chat_composer.voice_active_here = ws.voice_target_is_chat_tab;
                                 let streaming_preview = ws.ai_streaming_chat_preview.clone();
                                 render_chat_tab_view(
                                     &thread_title,
                                     &msgs,
-                                    &ws.chat_tab_input,
                                     &chat_composer,
                                     &streaming_preview,
                                     app.smooth_scrolls.get("chat-messages-scroll"),
@@ -364,26 +369,16 @@ pub fn render_workspace(
                                                 this.switch_to_active_editor_tab(w, cx);
                                             });
                                         }),
-                                        dock: make_dock_actions(
-                                            true,
-                                            Rc::new(move |_, cx| {
-                                                let cid = cid_submit.clone();
-                                                e_submit.update(cx, |this, cx| {
-                                                    this.submit_active_chat_tab(&cid, cx);
-                                                });
-                                            }),
-                                            Rc::new(move |prompt, _, cx| {
-                                                let cid = cid_qp.clone();
-                                                e_qp.update(cx, |this, cx| {
-                                                    if let crate::app::AppScreen::Workspace(w) =
-                                                        &mut this.screen
-                                                    {
-                                                        w.ai_dock_popover = None;
-                                                    }
-                                                    this.send_chat_message(&cid, &prompt, cx);
-                                                });
-                                            }),
-                                        ),
+                                        on_open_ai_debug: Rc::new(move |_, cx| {
+                                            e_dbg.update(cx, |this, cx| {
+                                                this.open_ai_debug_tab(cx);
+                                            });
+                                        }),
+                                        on_open_ai_settings: Rc::new(move |w, cx| {
+                                            e_set.update(cx, |this, cx| {
+                                                this.open_settings(SettingsTab::Models, w, cx);
+                                            });
+                                        }),
                                     },
                                     window,
                                     cx,
@@ -419,90 +414,6 @@ pub fn render_workspace(
                                     )
                             } else {
                                 div().size_full().child(ws.editor.clone())
-                            })
-                            // Floating Bottom AI Dock (shown on code/file tabs, not chat tabs)
-                            .when(!is_chat_tab, |d| {
-                                let active_is_diff_file = ws
-                                    .pending_ai_diff
-                                    .as_ref()
-                                    .is_some_and(|diff| {
-                                        matches!(&active_tab_item, Some(OpenTab::File(f)) if f == &diff.file_name)
-                                    });
-                                let active_hunk_id = if active_is_diff_file {
-                                    ws.editor.read(cx).active_hunk_id()
-                                } else {
-                                    None
-                                };
-                                let dock_submit_e = app_entity.clone();
-                                let dock_qp_e = app_entity.clone();
-                                let dock_wrap = div()
-                                    .absolute()
-                                    .left(px(16.0))
-                                    .right(px(16.0))
-                                    .flex()
-                                    .flex_col()
-                                    .items_center()
-                                    .gap(px(8.0))
-                                    .when_some(ws.pending_ai_diff.as_ref(), |col, diff| {
-                                        col.child(anim::pop_up_fade(
-                                            "ws-diff-bar-anim",
-                                            160,
-                                            6.0,
-                                            render_floating_diff_review_bar(
-                                                diff,
-                                                active_is_diff_file,
-                                                active_hunk_id,
-                                                cx,
-                                            ),
-                                        ))
-                                    })
-                                    .when(ws.pending_ai_diff.is_none() && !ws.ai_dock_busy, |col| {
-                                        col.when_some(ws.ai_dock_status.as_ref(), |c, msg| {
-                                            c.child(anim::pop_up_fade(
-                                                "ws-status-card-anim",
-                                                160,
-                                                6.0,
-                                                render_floating_status_card(msg, cx),
-                                            ))
-                                        })
-                                    })
-                                    .child({
-                                        let mut dock_composer = composer_state.clone();
-                                        dock_composer.voice_active_here = !ws.voice_target_is_chat_tab;
-                                        render_floating_ai_dock(
-                                            &ws.dock_input,
-                                            &dock_composer,
-                                            make_dock_actions(
-                                                false,
-                                                Rc::new(move |w, cx| {
-                                                    dock_submit_e.update(cx, |this, cx| {
-                                                        this.submit_dock_prompt(w, cx);
-                                                    });
-                                                }),
-                                                Rc::new(move |prompt, _, cx| {
-                                                    dock_qp_e.update(cx, |this, cx| {
-                                                        if let crate::app::AppScreen::Workspace(w) =
-                                                            &mut this.screen
-                                                        {
-                                                            w.ai_dock_popover = None;
-                                                        }
-                                                        this.submit_inline_latex_edit(
-                                                            &prompt, None, cx,
-                                                        );
-                                                    });
-                                                }),
-                                            ),
-                                            window,
-                                            cx,
-                                        )
-                                    });
-                                d.child(anim::slide_from_bottom_abs(
-                                    "ws-ai-dock-anim",
-                                    220,
-                                    12.0,
-                                    14.0,
-                                    dock_wrap,
-                                ))
                             }),
                     ),
             )
@@ -1056,7 +967,148 @@ pub fn render_workspace(
                         },
                     )
                 }),
+        ));
+
+    div()
+        .relative()
+        .size_full()
+        .bg(color(BG_APP))
+        .on_mouse_down(MouseButton::Left, cx.listener(|this, _, _, cx| {
+            if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                && w.ai_dock_popover.is_some()
+            {
+                w.ai_dock_popover = None;
+                cx.notify();
+            }
+        }))
+        // Layer 1: 3-pane workspace layout
+        .child(main_panes)
+        // Layer 2: Seamless full-window bottom gradient glow (spans all panes, behind chatbox)
+        .child(render_ai_bottom_glow(
+            glow_mode,
+            ws.ai_glow_state.clone(),
+            ws.voice_recorder.clone(),
         ))
+        // Layer 3: Floating AI chatbox / dock rendered ABOVE the bottom gradient
+        .when(!ws.preview_fullscreen, |d| {
+            if let Some(chat_id) = active_chat_id.clone() {
+                let cid_submit = chat_id.clone();
+                let cid_qp = chat_id;
+                let e_submit = app_entity.clone();
+                let e_qp = app_entity.clone();
+                let mut chat_composer = composer_state.clone();
+                chat_composer.voice_active_here = ws.voice_target_is_chat_tab;
+                let chat_dock_actions = make_dock_actions(
+                    true,
+                    Rc::new(move |_, cx| {
+                        let cid = cid_submit.clone();
+                        e_submit.update(cx, |this, cx| {
+                            this.submit_active_chat_tab(&cid, cx);
+                        });
+                    }),
+                    Rc::new(move |prompt, _, cx| {
+                        let cid = cid_qp.clone();
+                        e_qp.update(cx, |this, cx| {
+                            if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                                w.ai_dock_popover = None;
+                            }
+                            this.send_chat_message(&cid, &prompt, cx);
+                        });
+                    }),
+                );
+                d.child(
+                    div()
+                        .absolute()
+                        .left(px(center_left + 18.0))
+                        .right(px(center_right + 18.0))
+                        .bottom(px(23.0))
+                        .child(render_chat_tab_composer(
+                            &ws.chat_tab_input,
+                            &chat_composer,
+                            &chat_dock_actions,
+                            window,
+                            cx,
+                        )),
+                )
+            } else {
+                let active_is_diff_file = ws.pending_ai_diff.as_ref().is_some_and(|diff| {
+                    matches!(&active_tab_item, Some(OpenTab::File(f)) if f == &diff.file_name)
+                });
+                let active_hunk_id = if active_is_diff_file {
+                    ws.editor.read(cx).active_hunk_id()
+                } else {
+                    None
+                };
+                let dock_submit_e = app_entity.clone();
+                let dock_qp_e = app_entity.clone();
+                let dock_wrap = div()
+                    .absolute()
+                    .left(px(center_left + 16.0))
+                    .right(px(center_right + 16.0))
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .gap(px(8.0))
+                    .when_some(ws.pending_ai_diff.as_ref(), |col, diff| {
+                        col.child(anim::pop_up_fade(
+                            "ws-diff-bar-anim",
+                            160,
+                            6.0,
+                            render_floating_diff_review_bar(
+                                diff,
+                                active_is_diff_file,
+                                active_hunk_id,
+                                cx,
+                            ),
+                        ))
+                    })
+                    .when(ws.pending_ai_diff.is_none() && !ws.ai_dock_busy, |col| {
+                        col.when_some(ws.ai_dock_status.as_ref(), |c, msg| {
+                            c.child(anim::pop_up_fade(
+                                "ws-status-card-anim",
+                                160,
+                                6.0,
+                                render_floating_status_card(msg, cx),
+                            ))
+                        })
+                    })
+                    .child({
+                        let mut dock_composer = composer_state.clone();
+                        dock_composer.voice_active_here = !ws.voice_target_is_chat_tab;
+                        render_floating_ai_dock(
+                            &ws.dock_input,
+                            &dock_composer,
+                            make_dock_actions(
+                                false,
+                                Rc::new(move |w, cx| {
+                                    dock_submit_e.update(cx, |this, cx| {
+                                        this.submit_dock_prompt(w, cx);
+                                    });
+                                }),
+                                Rc::new(move |prompt, _, cx| {
+                                    dock_qp_e.update(cx, |this, cx| {
+                                        if let crate::app::AppScreen::Workspace(w) =
+                                            &mut this.screen
+                                        {
+                                            w.ai_dock_popover = None;
+                                        }
+                                        this.submit_inline_latex_edit(&prompt, None, cx);
+                                    });
+                                }),
+                            ),
+                            window,
+                            cx,
+                        )
+                    });
+                d.child(anim::slide_from_bottom_abs(
+                    "ws-ai-dock-anim",
+                    220,
+                    21.0,
+                    14.0,
+                    dock_wrap,
+                ))
+            }
+        })
 }
 
 fn render_left_sidebar(
