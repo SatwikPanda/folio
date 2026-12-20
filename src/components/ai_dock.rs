@@ -1,32 +1,74 @@
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
+use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use gpui::{
-    App, Div, Entity, Focusable, FontWeight, HighlightStyle, MouseButton, StyledText, Window, div,
-    img, prelude::*, px,
+    Animation, AnimationExt, App, Bounds, BoxShadow, ContentMask, Corners, Div, Entity, Focusable,
+    FontWeight, HighlightStyle, Hsla, MouseButton, ObjectFit, Pixels, RenderImage, StyledText,
+    Window, canvas, div, ease_out_quint, fill, img, linear_color_stop, linear_gradient, point,
+    prelude::*, px, size,
 };
 
+use crate::app::SidebarDragItem;
 use crate::components::text_input::TextInput;
-use crate::models::{AiProvider, ChatMessage, ChatRole, format_relative_time};
+use crate::models::{
+    AiContextAttachment, AiProvider, AiReasoningLevel, AttachmentKind, ChatMessage, ChatRole,
+    format_relative_time, truncate_attachment_name,
+};
 use crate::ui::anim;
 use crate::ui::assets::{icon, provider_color_image};
 use crate::ui::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
 use crate::ui::theme::{
-    ACCENT_ERROR, ACCENT_WARNING, AI_ACCENT_BLUE, AI_ACCENT_FAST, AI_CODE_BG, AI_CODE_HEADER_BG,
-    AI_COMPOSER_BG, AI_COMPOSER_BG_FOCUSED, AI_COMPOSER_BORDER, AI_COMPOSER_BORDER_FOCUSED,
-    AI_DOCK_CARD_BG, AI_DOCK_CARD_BG_FOCUSED, AI_DOCK_CARD_BORDER, AI_DOCK_CARD_BORDER_FOCUSED,
-    AI_DOCK_GHOST_HOVER, AI_DOCK_SEND_IDLE_BG, AI_DOCK_SEND_IDLE_HOVER, AI_DOCK_SEND_READY_BG,
-    AI_DOCK_SEND_READY_FG, AI_DOCK_SEND_READY_HOVER, AI_DOCK_TRAY_BG, AI_DOCK_TRAY_BORDER,
-    AI_DOCK_TRAY_HOVER, AI_INLINE_CODE_BG, AI_POPOVER_BG, AI_SURFACE_ACTIVE, AI_SURFACE_ELEVATED,
-    AI_SURFACE_HOVER, BG_CODE, FONT_MONO, N50, SYNTAX_COMMAND, TEXT_PRIMARY, TEXT_SECONDARY,
-    TEXT_TERTIARY, TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT, color, color_alpha, composer_shadow,
-    popover_shadow, provider_accent_color, radius_pill,
+    ACCENT_ERROR, ACCENT_WARNING, AI_ACCENT_BLUE, AI_ACCENT_FAST, AI_CODE_BG, AI_CODE_HEADER_BG, AI_COMPOSER_BG,
+    AI_COMPOSER_BG_FOCUSED, AI_COMPOSER_BORDER, AI_COMPOSER_BORDER_FOCUSED, AI_DOCK_CARD_BG,
+    AI_DOCK_CARD_BG_FOCUSED, AI_DOCK_CARD_BORDER, AI_DOCK_CARD_BORDER_FOCUSED, AI_DOCK_GHOST_HOVER,
+    AI_DOCK_SEND_IDLE_BG, AI_DOCK_SEND_IDLE_HOVER, AI_DOCK_SEND_READY_BG, AI_DOCK_SEND_READY_FG,
+    AI_DOCK_SEND_READY_HOVER, AI_DOCK_TRAY_BG, AI_DOCK_TRAY_BORDER, AI_DOCK_TRAY_HOVER,
+    AI_INLINE_CODE_BG, AI_POPOVER_BG, AI_SURFACE_ACTIVE, AI_SURFACE_ELEVATED, AI_SURFACE_HOVER,
+    BG_CODE, FONT_MONO, N50, SYNTAX_COMMAND, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY,
+    TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT, color, color_alpha, composer_shadow, popover_shadow,
+    provider_accent_color, radius_pill,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AiDockPopover {
     ToolsMenu,
+    ProjectFilePicker,
+    ReasoningPicker,
     ModelPicker,
+}
+
+pub const REASONING_SLIDER_WIDTH_PX: f32 = 236.0;
+pub const REASONING_SLIDER_HEIGHT_PX: f32 = 28.0;
+pub const REASONING_THUMB_SIZE_PX: f32 = 30.0;
+
+pub fn reasoning_slider_frac_from_x(mouse_x: f32, track_x: f32, track_w: f32) -> f32 {
+    if track_w <= 1.0 {
+        return 1.0 / 3.0;
+    }
+    let pad = REASONING_THUMB_SIZE_PX * 0.5;
+    let usable = (track_w - REASONING_THUMB_SIZE_PX).max(1.0);
+    ((mouse_x - (track_x + pad)) / usable).clamp(0.0, 1.0)
+}
+
+pub fn reasoning_level_from_slider_x(
+    mouse_x: f32,
+    track_x: f32,
+    track_w: f32,
+) -> AiReasoningLevel {
+    if track_w <= 1.0 {
+        return AiReasoningLevel::Medium;
+    }
+    let t = reasoning_slider_frac_from_x(mouse_x, track_x, track_w);
+    let idx = (t * 3.0).round() as usize;
+    AiReasoningLevel::from_index(idx)
+}
+
+fn reasoning_level_fraction(level: AiReasoningLevel) -> f32 {
+    level.index() as f32 / 3.0
 }
 
 pub const MODEL_PICKER_ROW_HEIGHT_PX: f32 = 32.0;
@@ -61,9 +103,21 @@ pub struct AiComposerState {
     pub active_file: String,
     pub selection_lines: Option<(usize, usize)>,
     pub diagnostics_count: usize,
+    pub show_diagnostics: bool,
     pub attach_file: bool,
     pub attach_diagnostics: bool,
-    pub fast_mode: bool,
+    pub reasoning_level: AiReasoningLevel,
+    pub reasoning_prev_frac: f32,
+    pub reasoning_drag_frac: Option<f32>,
+    pub dragging_reasoning_slider: bool,
+    pub reasoning_anim_seq: u64,
+    pub reasoning_slider_bounds: Rc<Cell<[f32; 2]>>,
+    pub attachments: Vec<AiContextAttachment>,
+    pub project_files: Vec<String>,
+    pub dock_bounds: Rc<Cell<Bounds<Pixels>>>,
+    pub is_drag_over: bool,
+    pub drag_over_count: usize,
+    pub drag_blur_image: Option<Arc<RenderImage>>,
     pub popover: Option<AiDockPopover>,
     pub provider: AiProvider,
     pub provider_label: &'static str,
@@ -82,14 +136,319 @@ pub struct AiComposerState {
     pub voice_active_here: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AiGlowMode {
+    Inactive,
+    Loading,
+    Voice {
+        level: f32,
+        live_transcribing: bool,
+    },
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct AiGlowAnimState {
+    pub phase: f32,
+    pub visibility: f32,
+    pub smoothed_level: f32,
+    pub peak_level: f32,
+    pub last_frame: Option<Instant>,
+}
+
+impl AiGlowAnimState {
+    /// Advances animation state for the current frame.
+    /// Returns `true` if another animation frame should be requested.
+    pub fn step(&mut self, mode: AiGlowMode, now: Instant) -> bool {
+        let dt = match self.last_frame {
+            Some(prev) => now.saturating_duration_since(prev).as_secs_f32().clamp(1.0 / 240.0, 0.05),
+            None => 1.0 / 60.0,
+        };
+        self.last_frame = Some(now);
+
+        match mode {
+            AiGlowMode::Inactive => {
+                let alpha = 1.0 - (-dt * 6.5).exp();
+                self.visibility += (0.0 - self.visibility) * alpha;
+                self.smoothed_level *= (-dt * 6.0).exp();
+                self.peak_level *= (-dt * 5.0).exp();
+                self.phase = (self.phase + dt * 0.35).rem_euclid(1000.0);
+                if self.visibility < 0.005 {
+                    self.visibility = 0.0;
+                    self.smoothed_level = 0.0;
+                    self.peak_level = 0.0;
+                    self.last_frame = None;
+                    return false;
+                }
+                true
+            }
+            AiGlowMode::Loading => {
+                let vis_alpha = 1.0 - (-dt * 8.5).exp();
+                self.visibility += (1.0 - self.visibility) * vis_alpha;
+                self.phase = (self.phase + dt * 0.42).rem_euclid(1000.0);
+                let target = 0.32 + 0.14 * (self.phase * 1.4).sin();
+                let lvl_alpha = 1.0 - (-dt * 5.5).exp();
+                self.smoothed_level += (target - self.smoothed_level) * lvl_alpha;
+                self.peak_level = self.peak_level * (-dt * 2.6).exp();
+                if self.smoothed_level > self.peak_level {
+                    self.peak_level = self.smoothed_level;
+                }
+                true
+            }
+            AiGlowMode::Voice {
+                level,
+                live_transcribing,
+            } => {
+                let vis_alpha = 1.0 - (-dt * 8.5).exp();
+                self.visibility += (1.0 - self.visibility) * vis_alpha;
+                let boosted = level.clamp(0.0, 1.0).powf(0.62);
+                let target = if live_transcribing {
+                    boosted.max(0.18)
+                } else {
+                    boosted
+                };
+                let rate = if target > self.smoothed_level {
+                    22.0
+                } else {
+                    7.5
+                };
+                let lvl_alpha = 1.0 - (-dt * rate).exp();
+                self.smoothed_level += (target - self.smoothed_level) * lvl_alpha;
+                let decayed_peak = self.peak_level * (-dt * 3.2).exp();
+                self.peak_level = target.max(decayed_peak);
+                self.phase = (self.phase + dt * (0.35 + self.smoothed_level * 1.15)).rem_euclid(1000.0);
+                true
+            }
+        }
+    }
+}
+
+pub fn resolve_ai_glow_mode(is_busy: bool, voice_state: VoiceInputState) -> AiGlowMode {
+    match voice_state {
+        VoiceInputState::Recording {
+            level,
+            live_transcribing,
+            ..
+        } => AiGlowMode::Voice {
+            level,
+            live_transcribing,
+        },
+        VoiceInputState::Transcribing => AiGlowMode::Loading,
+        VoiceInputState::Idle => {
+            if is_busy {
+                AiGlowMode::Loading
+            } else {
+                AiGlowMode::Inactive
+            }
+        }
+    }
+}
+
+/// Cyclic 5-stop iridescent aura palette matching the reference glow:
+/// magenta → violet → cyan → cobalt → coral → magenta.
+pub fn sample_aura_color(t: f32) -> Hsla {
+    const STOPS: [(f32, f32, f32); 5] = [
+        (1.000, 0.165, 0.522), // #ff2a85 magenta
+        (0.576, 0.200, 0.918), // #9333ea violet
+        (0.133, 0.827, 0.933), // #22d3ee cyan
+        (0.231, 0.510, 0.965), // #3b82f6 cobalt
+        (1.000, 0.420, 0.290), // #ff6b4a coral
+    ];
+    let n = STOPS.len();
+    let wrapped = t.rem_euclid(1.0) * (n as f32);
+    let idx = (wrapped.floor() as usize) % n;
+    let next_idx = (idx + 1) % n;
+    let frac = wrapped.fract();
+    // Smoothstep interpolation avoids hard seams at palette stops.
+    let s = frac * frac * (3.0 - 2.0 * frac);
+    let a = STOPS[idx];
+    let b = STOPS[next_idx];
+    let r = a.0 + (b.0 - a.0) * s;
+    let g = a.1 + (b.1 - a.1) * s;
+    let bl = a.2 + (b.2 - a.2) * s;
+    gpui::Rgba {
+        r,
+        g,
+        b: bl,
+        a: 1.0,
+    }
+    .into()
+}
+
+/// Animated luminous multi-stop gradient glowing border rising from the bottom
+/// edge below the AI chatbox. Click-through (non-occluding) and stops scheduling
+/// frames when completely faded out.
+pub fn render_ai_bottom_glow(
+    mode: AiGlowMode,
+    glow_state: Rc<RefCell<AiGlowAnimState>>,
+    live_recorder: Option<Arc<crate::services::voice::AudioRecorder>>,
+) -> Div {
+    div().absolute().inset_0().size_full().child(
+        canvas(
+            |_, _, _| {},
+            move |bounds, (), window, _| {
+                let effective_mode = match mode {
+                    AiGlowMode::Voice {
+                        level,
+                        live_transcribing,
+                    } => {
+                        let live_level = live_recorder
+                            .as_ref()
+                            .map(|rec| rec.level())
+                            .unwrap_or(level);
+                        AiGlowMode::Voice {
+                            level: live_level,
+                            live_transcribing,
+                        }
+                    }
+                    other => other,
+                };
+
+                let (vis, lvl, peak, phase, keep_animating) = {
+                    let mut st = glow_state.borrow_mut();
+                    let keep = st.step(effective_mode, Instant::now());
+                    (st.visibility, st.smoothed_level, st.peak_level, st.phase, keep)
+                };
+
+                if keep_animating {
+                    window.request_animation_frame();
+                }
+
+                if vis <= 0.001 {
+                    return;
+                }
+
+                let w = f32::from(bounds.size.width);
+                let h = f32::from(bounds.size.height);
+                if w < 16.0 || h < 16.0 {
+                    return;
+                }
+
+                window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                    let energy = (lvl * 0.7 + peak * 0.3).clamp(0.0, 1.0);
+
+                    // Layer 1: Wide multi-color aurora bloom across the full window bottom.
+                    // Pods sit just below the bottom edge so only the soft feathered aura rises up.
+                    const BLOOM_COUNT: usize = 8;
+                    let seg_w = w / (BLOOM_COUNT as f32);
+                    for i in 0..BLOOM_COUNT {
+                        let u = (i as f32 + 0.5) / (BLOOM_COUNT as f32);
+                        let wave = 0.5 + 0.5 * (phase * 1.65 + u * std::f32::consts::TAU).sin();
+                        let col = sample_aura_color(u * 0.95 - phase * 0.22);
+                        let bloom_alpha = ((0.36 + 0.42 * energy) + 0.14 * wave) * vis;
+                        let blur = 62.0 + 54.0 * energy + 28.0 * wave;
+                        let spread = 16.0 + 22.0 * energy + 8.0 * wave;
+                        let pill_w = seg_w * 1.48;
+                        let pill_h = 20.0 + 18.0 * energy;
+                        let center_x = f32::from(bounds.left()) + u * w;
+                        let shadow_bounds = Bounds::new(
+                            point(
+                                px(center_x - pill_w * 0.5),
+                                bounds.bottom() + px(4.0 - 4.0 * wave * energy),
+                            ),
+                            size(px(pill_w), px(pill_h)),
+                        );
+                        window.paint_shadows(
+                            shadow_bounds,
+                            Corners::all(px(pill_h * 0.5)),
+                            &[BoxShadow {
+                                color: col.opacity(bloom_alpha.clamp(0.0, 0.94)),
+                                offset: point(px(0.0), px(-10.0 - 16.0 * energy)),
+                                blur_radius: px(blur),
+                                spread_radius: px(spread),
+                            }],
+                        );
+                    }
+
+                    // Layer 2: Pure smooth upward-fading multi-stop gradient washes (zero hard line).
+                    const SEGMENTS: usize = 24;
+                    let outer_h = ((56.0 + 76.0 * energy) * vis).max(6.0);
+                    let inner_h = ((22.0 + 34.0 * energy) * vis).max(4.0);
+                    let dx = w / (SEGMENTS as f32);
+
+                    for i in 0..SEGMENTS {
+                        let u0 = (i as f32) / (SEGMENTS as f32);
+                        let u1 = ((i + 1) as f32) / (SEGMENTS as f32);
+                        let um = 0.5 * (u0 + u1);
+                        let x0 = f32::from(bounds.left()) + u0 * w;
+                        let sw = dx + 0.8;
+                        let cm = sample_aura_color(um * 0.95 - phase * 0.22);
+                        let wave = 0.5 + 0.5 * (phase * 2.0 + um * std::f32::consts::TAU).sin();
+
+                        let outer_alpha = ((0.28 + 0.34 * energy) + 0.08 * wave) * vis;
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(x0), bounds.bottom() - px(outer_h)),
+                                size(px(sw), px(outer_h)),
+                            ),
+                            linear_gradient(
+                                0.0,
+                                linear_color_stop(cm.opacity(outer_alpha.clamp(0.0, 0.85)), 0.0),
+                                linear_color_stop(cm.opacity(0.0), 1.0),
+                            ),
+                        ));
+
+                        let inner_alpha = (0.44 + 0.36 * energy) * vis;
+                        window.paint_quad(fill(
+                            Bounds::new(
+                                point(px(x0), bounds.bottom() - px(inner_h)),
+                                size(px(sw), px(inner_h)),
+                            ),
+                            linear_gradient(
+                                0.0,
+                                linear_color_stop(cm.opacity(inner_alpha.clamp(0.0, 0.92)), 0.0),
+                                linear_color_stop(cm.opacity(0.0), 1.0),
+                            ),
+                        ));
+                    }
+
+                    // Layer 3: Soft bottom-left & bottom-right outer corner aura (zero hard side line).
+                    let side_h = ((120.0 + 135.0 * energy) * vis).min(h * 0.65);
+                    let left_col = sample_aura_color(0.0 - phase * 0.22);
+                    let right_col = sample_aura_color(0.95 - phase * 0.22);
+
+                    for (is_left, col) in [(true, left_col), (false, right_col)] {
+                        let x_glow = if is_left {
+                            bounds.left() - px(20.0)
+                        } else {
+                            bounds.right() + px(6.0)
+                        };
+                        window.paint_shadows(
+                            Bounds::new(
+                                point(x_glow, bounds.bottom() - px(side_h * 0.78)),
+                                size(px(14.0), px(side_h * 0.84)),
+                            ),
+                            Corners::all(px(7.0)),
+                            &[BoxShadow {
+                                color: col.opacity(((0.40 + 0.34 * energy) * vis).clamp(0.0, 0.9)),
+                                offset: point(px(if is_left { 10.0 } else { -10.0 }), px(-4.0)),
+                                blur_radius: px(46.0 + 38.0 * energy),
+                                spread_radius: px(6.0 + 10.0 * energy),
+                            }],
+                        );
+                    }
+                });
+            },
+        )
+        .size_full(),
+    )
+}
+
 pub struct AiDockActions {
     pub on_submit_prompt: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_stop: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_popover: Rc<dyn Fn(AiDockPopover, &mut Window, &mut App)>,
+    pub on_open_popover: Rc<dyn Fn(AiDockPopover, &mut Window, &mut App)>,
     pub on_close_popover: Rc<dyn Fn(&mut Window, &mut App)>,
-    pub on_toggle_fast_mode: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_begin_reasoning_slider_drag: Rc<dyn Fn(f32, &mut Window, &mut App)>,
+    pub on_drag_reasoning_slider: Rc<dyn Fn(f32, &mut Window, &mut App)>,
+    pub on_end_reasoning_slider_drag: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_attach_file: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_attach_diagnostics: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_pick_context_files: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_toggle_project_file_context: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    pub on_remove_attachment: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    pub on_drop_sidebar_file: Rc<dyn Fn(String, &mut Window, &mut App)>,
+    pub on_drop_external_files: Rc<dyn Fn(Vec<PathBuf>, &mut Window, &mut App)>,
     pub on_clear_selection: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_quick_prompt: Rc<dyn Fn(String, &mut Window, &mut App)>,
     pub on_select_provider: Rc<dyn Fn(AiProvider, &mut Window, &mut App)>,
@@ -98,6 +457,15 @@ pub struct AiDockActions {
     pub on_open_ai_settings: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_open_ai_debug: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_voice: Rc<dyn Fn(&mut Window, &mut App)>,
+}
+
+fn popover_anim_key(pop: AiDockPopover) -> usize {
+    match pop {
+        AiDockPopover::ToolsMenu => 0,
+        AiDockPopover::ProjectFilePicker => 1,
+        AiDockPopover::ReasoningPicker => 2,
+        AiDockPopover::ModelPicker => 3,
+    }
 }
 
 /// Floating bottom AI composer rendered over the LaTeX code editor.
@@ -122,14 +490,11 @@ pub fn render_floating_ai_dock(
         .gap(px(8.0))
         // Popovers anchored cleanly above the composer card.
         .when_some(state.popover, |col, pop| {
-            let pop_key = match pop {
-                AiDockPopover::ToolsMenu => 0usize,
-                AiDockPopover::ModelPicker => 1usize,
-            };
+            let pop_key = popover_anim_key(pop);
             col.child(anim::pop_up_fade(
                 ("dock-pop-anim", pop_key),
-                150,
-                8.0,
+                170,
+                10.0,
                 render_composer_popover("dock", pop, state, &actions),
             ))
         })
@@ -230,27 +595,29 @@ fn render_live_streaming_pill(state: &AiComposerState, actions: &AiDockActions) 
                 .items_center()
                 .gap(px(6.0))
                 .flex_shrink_0()
-                .child(
-                    div()
-                        .id("ai-stream-dbg-btn")
-                        .px(px(9.0))
-                        .py(px(2.5))
-                        .rounded(radius_pill())
-                        .bg(color(AI_SURFACE_ELEVATED))
-                        .border_1()
-                        .border_color(color(AI_COMPOSER_BORDER))
-                        .cursor_pointer()
-                        .hover(|s| s.bg(color(AI_SURFACE_HOVER)))
-                        .active(|s| s.bg(color(AI_SURFACE_ACTIVE)).opacity(0.85))
-                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                            cx.stop_propagation();
-                            on_debug(w, cx);
-                        })
-                        .text_size(px(10.5))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(color(TEXT_SECONDARY))
-                        .child("Debug"),
-                )
+                .when(state.show_diagnostics, |row| {
+                    row.child(
+                        div()
+                            .id("ai-stream-dbg-btn")
+                            .px(px(9.0))
+                            .py(px(2.5))
+                            .rounded(radius_pill())
+                            .bg(color(AI_SURFACE_ELEVATED))
+                            .border_1()
+                            .border_color(color(AI_COMPOSER_BORDER))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(AI_SURFACE_HOVER)))
+                            .active(|s| s.bg(color(AI_SURFACE_ACTIVE)).opacity(0.85))
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cx.stop_propagation();
+                                on_debug(w, cx);
+                            })
+                            .text_size(px(10.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(TEXT_SECONDARY))
+                            .child("Debug"),
+                    )
+                })
                 .child(
                     div()
                         .id("ai-dock-stop-pill")
@@ -416,8 +783,9 @@ fn render_composer_card(
     let focus_outer = input_focus.clone();
     let focus_send_empty = input_focus.clone();
     let on_toggle_tools = actions.on_toggle_popover.clone();
+    let on_toggle_reasoning = actions.on_toggle_popover.clone();
     let on_toggle_models = actions.on_toggle_popover.clone();
-    let on_toggle_fast = actions.on_toggle_fast_mode.clone();
+    let on_toggle_file_picker = actions.on_toggle_popover.clone();
     let on_toggle_file = actions.on_toggle_attach_file.clone();
     let on_toggle_diag = actions.on_toggle_attach_diagnostics.clone();
     let on_clear_sel = actions.on_clear_selection.clone();
@@ -425,15 +793,23 @@ fn render_composer_card(
     let on_stop = actions.on_stop.clone();
     let on_debug = actions.on_open_ai_debug.clone();
     let on_toggle_voice = actions.on_toggle_voice.clone();
-    let _ = &on_debug;
     let on_settings = actions.on_open_ai_settings.clone();
+    let on_drop_sidebar = actions.on_drop_sidebar_file.clone();
+    let on_drop_external = actions.on_drop_external_files.clone();
+    let on_remove_att = actions.on_remove_attachment.clone();
+    let dock_bounds_cell = state.dock_bounds.clone();
 
     let has_api_key = state.has_api_key;
     let is_busy = state.is_busy;
     let tools_open = state.popover == Some(AiDockPopover::ToolsMenu);
+    let file_picker_open = state.popover == Some(AiDockPopover::ProjectFilePicker);
+    let reasoning_open = state.popover == Some(AiDockPopover::ReasoningPicker);
     let model_open = state.popover == Some(AiDockPopover::ModelPicker);
     let (model_primary, model_secondary) =
         format_model_selector_parts(state.provider_label, &state.active_model_id);
+    let can_send = has_text || !state.attachments.is_empty();
+    let active_file_short = truncate_attachment_name(&state.active_file, 26);
+    let att_count = state.attachments.len();
 
     let diag_active = state.attach_diagnostics;
     let diag_count = state.diagnostics_count;
@@ -459,6 +835,8 @@ fn render_composer_card(
         .relative()
         .w_full()
         .pt(px(38.0))
+        .flex()
+        .flex_col()
         // Child 1 (painted behind): Tucked upper context tray
         .child(
             div()
@@ -484,7 +862,7 @@ fn render_composer_card(
                 .items_center()
                 .justify_between()
                 .gap(px(8.0))
-                // Left context buttons: active file, diagnostics, optional selection pill
+                // Left context buttons: active file, diagnostics, context file picker, optional selection pill
                 .child(
                     div()
                         .flex()
@@ -524,37 +902,80 @@ fn render_composer_card(
                                             .text_color(color(file_fg))
                                             .overflow_hidden()
                                             .whitespace_nowrap()
-                                            .child(state.active_file.clone()),
+                                            .child(active_file_short),
+                                    ),
+                            )
+                        })
+                        .when(state.show_diagnostics, |row| {
+                            let on_td = on_toggle_diag.clone();
+                            row.child(
+                                div()
+                                    .id((id_prefix, 102u64))
+                                    .h(px(26.0))
+                                    .px(px(8.0))
+                                    .rounded(px(8.0))
+                                    .flex()
+                                    .flex_row()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .hover(|s| s.bg(color(AI_DOCK_TRAY_HOVER)))
+                                    .active(|s| s.opacity(0.8))
+                                    .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                        cx.stop_propagation();
+                                        on_td(w, cx);
+                                    })
+                                    .child(icon(diag_icon, 13.5, color(diag_color)))
+                                    .child(
+                                        div()
+                                            .text_size(px(12.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(color(diag_color))
+                                            .whitespace_nowrap()
+                                            .child(diag_label),
                                     ),
                             )
                         })
                         .child({
-                            let on_td = on_toggle_diag.clone();
+                            let ctx_fg = if file_picker_open || att_count > 0 {
+                                TOOLS_TEXT
+                            } else {
+                                TEXT_TERTIARY
+                            };
                             div()
-                                .id((id_prefix, 102u64))
+                                .id((id_prefix, 105u64))
                                 .h(px(26.0))
                                 .px(px(8.0))
                                 .rounded(px(8.0))
+                                .when(file_picker_open, |d| d.bg(color(AI_DOCK_TRAY_HOVER)))
                                 .flex()
                                 .flex_row()
                                 .items_center()
-                                .gap(px(6.0))
+                                .gap(px(5.0))
                                 .cursor_pointer()
                                 .flex_shrink_0()
                                 .hover(|s| s.bg(color(AI_DOCK_TRAY_HOVER)))
                                 .active(|s| s.opacity(0.8))
                                 .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                     cx.stop_propagation();
-                                    on_td(w, cx);
+                                    on_toggle_file_picker(AiDockPopover::ProjectFilePicker, w, cx);
                                 })
-                                .child(icon(diag_icon, 13.5, color(diag_color)))
+                                .child(icon("plus", 12.0, color(ctx_fg)))
                                 .child(
                                     div()
-                                        .text_size(px(12.5))
+                                        .text_size(px(12.0))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(color(diag_color))
+                                        .text_color(color(ctx_fg))
                                         .whitespace_nowrap()
-                                        .child(diag_label),
+                                        .child(if att_count > 0 {
+                                            format!(
+                                                "{att_count} {}",
+                                                if att_count == 1 { "file" } else { "files" }
+                                            )
+                                        } else {
+                                            "Context".to_string()
+                                        }),
                                 )
                         })
                         .when_some(state.selection_lines, |row, (s_line, e_line)| {
@@ -597,38 +1018,40 @@ fn render_composer_card(
                             )
                         }),
                 )
-                // Right optional telemetry pill
-                .when_some(state.telemetry_pill.as_ref(), |tray, pill| {
-                    let on_dbg = on_debug.clone();
-                    let pill_col = if state.has_error {
-                        ACCENT_ERROR
-                    } else if state.slow_warning {
-                        ACCENT_WARNING
-                    } else {
-                        TEXT_TERTIARY
-                    };
-                    tray.child(
-                        div()
-                            .id((id_prefix, 104u64))
-                            .h(px(24.0))
-                            .px(px(7.0))
-                            .rounded(px(7.0))
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .cursor_pointer()
-                            .hover(|s| s.bg(color(AI_DOCK_TRAY_HOVER)))
-                            .active(|s| s.opacity(0.8))
-                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                cx.stop_propagation();
-                                on_dbg(w, cx);
-                            })
-                            .text_size(px(11.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(color(pill_col))
-                            .whitespace_nowrap()
-                            .child(pill.clone()),
-                    )
+                // Right optional telemetry pill (hidden when diagnostics setting is off)
+                .when(state.show_diagnostics, |tray| {
+                    tray.when_some(state.telemetry_pill.as_ref(), |tray, pill| {
+                        let on_dbg = on_debug.clone();
+                        let pill_col = if state.has_error {
+                            ACCENT_ERROR
+                        } else if state.slow_warning {
+                            ACCENT_WARNING
+                        } else {
+                            TEXT_TERTIARY
+                        };
+                        tray.child(
+                            div()
+                                .id((id_prefix, 104u64))
+                                .h(px(24.0))
+                                .px(px(7.0))
+                                .rounded(px(7.0))
+                                .flex()
+                                .items_center()
+                                .flex_shrink_0()
+                                .cursor_pointer()
+                                .hover(|s| s.bg(color(AI_DOCK_TRAY_HOVER)))
+                                .active(|s| s.opacity(0.8))
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cx.stop_propagation();
+                                    on_dbg(w, cx);
+                                })
+                                .text_size(px(11.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(pill_col))
+                                .whitespace_nowrap()
+                                .child(pill.clone()),
+                        )
+                    })
                 }),
         )
         // Child 2 (painted in front): Main elevated composer card
@@ -649,7 +1072,18 @@ fn render_composer_card(
                     AI_DOCK_CARD_BORDER
                 }))
                 .shadow(composer_shadow(is_focused))
+                .overflow_hidden()
                 .occlude()
+                .on_drop::<SidebarDragItem>(move |item, w, cx| {
+                    if let SidebarDragItem::File(rel) = item {
+                        cx.stop_propagation();
+                        on_drop_sidebar(rel.clone(), w, cx);
+                    }
+                })
+                .on_drop::<gpui::ExternalPaths>(move |paths, w, cx| {
+                    cx.stop_propagation();
+                    on_drop_external(paths.paths().to_vec(), w, cx);
+                })
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
                     window.focus(&focus_outer);
@@ -665,12 +1099,47 @@ fn render_composer_card(
                 .pb(px(10.0))
                 .flex()
                 .flex_col()
-                .gap(px(16.0))
+                .gap(px(12.0))
+                // Bounds tracker for AI-dock-only drag blur overlay
+                .child(
+                    canvas(
+                        move |bounds, _, _| {
+                            dock_bounds_cell.set(bounds);
+                        },
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .inset_0()
+                    .size_full(),
+                )
+                // Row 0: Attached files preview strip (images show thumbnails, PDFs/docs show icon cards)
+                .when(!state.attachments.is_empty(), |card| {
+                    card.child(
+                        div()
+                            .w_full()
+                            .px(px(4.0))
+                            .flex()
+                            .flex_row()
+                            .flex_wrap()
+                            .items_center()
+                            .gap(px(8.0))
+                            .children(state.attachments.iter().enumerate().map(|(i, att)| {
+                                render_attachment_tile(
+                                    id_prefix,
+                                    i,
+                                    att,
+                                    on_remove_att.clone(),
+                                )
+                            })),
+                    )
+                })
                 // Row 1: Prompt input
                 .child(
                     div()
                         .w_full()
                         .min_w_0()
+                        .flex()
+                        .flex_col()
                         .overflow_hidden()
                         .px(px(6.0))
                         .min_h(px(24.0))
@@ -689,7 +1158,7 @@ fn render_composer_card(
                         .items_center()
                         .justify_between()
                         .gap(px(8.0))
-                        // Left controls: +, Fast mode / Reason mode
+                        // Left controls: + tools button only (Fast/Reason removed)
                         .child(
                             div()
                                 .flex()
@@ -733,58 +1202,9 @@ fn render_composer_card(
                                                 TEXT_PRIMARY
                                             }),
                                         )),
-                                )
-                                .child(
-                                    div()
-                                        .id((id_prefix, 2u64))
-                                        .h(px(30.0))
-                                        .px(px(8.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(9.0))
-                                        .when(!state.fast_mode, |d| {
-                                            d.bg(color(TOOLS_BG))
-                                                .border_1()
-                                                .border_color(color(TOOLS_BG_HOVER))
-                                        })
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .hover(|s| {
-                                            s.bg(color(if state.fast_mode {
-                                                AI_DOCK_GHOST_HOVER
-                                            } else {
-                                                TOOLS_BG_HOVER
-                                            }))
-                                        })
-                                        .active(|s| s.opacity(0.78))
-                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                            cx.stop_propagation();
-                                            on_toggle_fast(w, cx);
-                                        })
-                                        .child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .font_weight(if state.fast_mode {
-                                                    FontWeight::NORMAL
-                                                } else {
-                                                    FontWeight::MEDIUM
-                                                })
-                                                .text_color(color(if state.fast_mode {
-                                                    TEXT_SECONDARY
-                                                } else {
-                                                    TOOLS_TEXT
-                                                }))
-                                                .whitespace_nowrap()
-                                                .child(if state.fast_mode {
-                                                    "Fast mode"
-                                                } else {
-                                                    "Reason mode"
-                                                }),
-                                        ),
                                 ),
                         )
-                        // Right controls: Model selector, AI Debug waveform, Brand Send/Stop circle
+                        // Right controls: Reasoning level slider icon, Model selector, Voice mic, Send/Stop circle
                         .child(
                             div()
                                 .flex()
@@ -792,6 +1212,47 @@ fn render_composer_card(
                                 .items_center()
                                 .gap(px(6.0))
                                 .flex_shrink_0()
+                                .child(
+                                    div()
+                                        .id((id_prefix, 6u64))
+                                        .size(px(30.0))
+                                        .flex_shrink_0()
+                                        .rounded(px(9.0))
+                                        .when(reasoning_open, |d| {
+                                            d.bg(color(TOOLS_BG))
+                                                .border_1()
+                                                .border_color(color(TOOLS_BG_HOVER))
+                                        })
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| {
+                                            s.bg(color(if reasoning_open {
+                                                TOOLS_BG_HOVER
+                                            } else {
+                                                AI_DOCK_GHOST_HOVER
+                                            }))
+                                        })
+                                        .active(|s| s.opacity(0.78))
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            on_toggle_reasoning(
+                                                AiDockPopover::ReasoningPicker,
+                                                w,
+                                                cx,
+                                            );
+                                        })
+                                        .child(icon(
+                                            "reasoning_sliders",
+                                            15.0,
+                                            color(if reasoning_open {
+                                                TOOLS_TEXT
+                                            } else {
+                                                TEXT_SECONDARY
+                                            }),
+                                        )),
+                                )
                                 .child(
                                     div()
                                         .id((id_prefix, 3u64))
@@ -1032,12 +1493,12 @@ fn render_composer_card(
                                         .id((id_prefix, 5u64))
                                         .size(px(34.0))
                                         .rounded(radius_pill())
-                                        .bg(color(if is_busy || has_text {
+                                        .bg(color(if is_busy || can_send {
                                             AI_DOCK_SEND_READY_BG
                                         } else {
                                             AI_DOCK_SEND_IDLE_BG
                                         }))
-                                        .when(!is_busy && !has_text, |d| {
+                                        .when(!is_busy && !can_send, |d| {
                                             d.border_1().border_color(color_alpha(0xade8f02b))
                                         })
                                         .flex()
@@ -1045,7 +1506,7 @@ fn render_composer_card(
                                         .justify_center()
                                         .cursor_pointer()
                                         .hover(|s| {
-                                            s.bg(color(if is_busy || has_text {
+                                            s.bg(color(if is_busy || can_send {
                                                 AI_DOCK_SEND_READY_HOVER
                                             } else {
                                                 AI_DOCK_SEND_IDLE_HOVER
@@ -1056,7 +1517,7 @@ fn render_composer_card(
                                             cx.stop_propagation();
                                             if is_busy {
                                                 on_stop(w, cx);
-                                            } else if has_text {
+                                            } else if can_send {
                                                 on_submit(w, cx);
                                             } else {
                                                 window_focus(&focus_send_empty, w);
@@ -1077,7 +1538,7 @@ fn render_composer_card(
                                             icon(
                                                 "arrow_up",
                                                 16.0,
-                                                if has_text {
+                                                if can_send {
                                                     color(AI_DOCK_SEND_READY_FG)
                                                 } else {
                                                     color_alpha(0xade8f0cc)
@@ -1087,8 +1548,189 @@ fn render_composer_card(
                                         }),
                                 ),
                         ),
-                ),
+                )
+                // AI-dock-only blurred drop overlay (shown only while dragging over the composer)
+                .when(state.is_drag_over, |card| {
+                    let blur_opt = state.drag_blur_image.clone();
+                    let label = if state.drag_over_count > 1 {
+                        format!("Drop {} files as context", state.drag_over_count)
+                    } else {
+                        "Drop to attach as context".to_string()
+                    };
+                    let overlay = div()
+                        .absolute()
+                        .inset_0()
+                        .size_full()
+                        .rounded(px(22.0))
+                        .overflow_hidden()
+                        .border_2()
+                        .border_color(color_alpha(0xade8f0cc))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(if let Some(blur_img) = blur_opt {
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .child(
+                                    canvas(
+                                        |_, _, _| {},
+                                        move |bounds, (), window, _| {
+                                            let _ = window.paint_image(
+                                                bounds,
+                                                Corners::all(px(22.0)),
+                                                blur_img.clone(),
+                                                0,
+                                                false,
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                )
+                                .child(div().absolute().inset_0().bg(color_alpha(0x11131888)))
+                        } else {
+                            div()
+                                .absolute()
+                                .inset_0()
+                                .size_full()
+                                .bg(color_alpha(0x111318dc))
+                        })
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(10.0))
+                                .child(icon("drop_files", 30.0, color(TOOLS_TEXT)))
+                                .child(
+                                    div()
+                                        .text_size(px(13.5))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color(TEXT_PRIMARY))
+                                        .child(label),
+                                ),
+                        );
+                    card.child(anim::fade_in(
+                        gpui::SharedString::from(format!("{id_prefix}-dock-drag-blur-anim")),
+                        130,
+                        overlay,
+                    ))
+                }),
         )
+}
+
+fn render_attachment_tile(
+    id_prefix: &'static str,
+    index: usize,
+    att: &AiContextAttachment,
+    on_remove: Rc<dyn Fn(String, &mut Window, &mut App)>,
+) -> gpui::Stateful<Div> {
+    let rem_id = att.id.clone();
+    let remove_btn = div()
+        .id((id_prefix, 600u64 + index as u64))
+        .absolute()
+        .top(px(4.0))
+        .right(px(4.0))
+        .size(px(18.0))
+        .rounded(radius_pill())
+        .bg(color_alpha(0x0b0c0ed9))
+        .border_1()
+        .border_color(color_alpha(0xffffff26))
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_pointer()
+        .hover(|s| s.bg(color_alpha(0x0b0c0eff)))
+        .active(|s| s.opacity(0.75))
+        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            cx.stop_propagation();
+            on_remove(rem_id.clone(), w, cx);
+        })
+        .child(icon("close", 9.0, color(TEXT_PRIMARY)));
+
+    match att.kind {
+        AttachmentKind::Image => div()
+            .id((id_prefix, 500u64 + index as u64))
+            .relative()
+            .size(px(64.0))
+            .flex_shrink_0()
+            .rounded(px(12.0))
+            .overflow_hidden()
+            .bg(color(AI_SURFACE_ELEVATED))
+            .border_1()
+            .border_color(color(AI_COMPOSER_BORDER))
+            .child(
+                img(att.path.clone())
+                    .size(px(64.0))
+                    .object_fit(ObjectFit::Cover),
+            )
+            .child(remove_btn),
+        kind => {
+            let (icon_name, badge_bg, icon_fg) = match kind {
+                AttachmentKind::Pdf => ("file_pdf", 0x3b1b1d, 0xff6b6b),
+                AttachmentKind::Latex => ("file_tex", 0x0d2638, TOOLS_TEXT),
+                AttachmentKind::Document => ("file_doc", 0x1c2536, 0x7cb7ff),
+                AttachmentKind::Other | AttachmentKind::Image => ("file_doc", 0x24262b, TEXT_SECONDARY),
+            };
+            let truncated = truncate_attachment_name(&att.display_name, 16);
+            let badge = kind.badge_label(&att.display_name);
+            div()
+                .id((id_prefix, 500u64 + index as u64))
+                .relative()
+                .h(px(64.0))
+                .max_w(px(168.0))
+                .pl(px(10.0))
+                .pr(px(24.0))
+                .flex_shrink_0()
+                .rounded(px(12.0))
+                .bg(color(AI_SURFACE_ELEVATED))
+                .border_1()
+                .border_color(color(AI_COMPOSER_BORDER))
+                .flex()
+                .flex_row()
+                .items_center()
+                .gap(px(9.0))
+                .child(
+                    div()
+                        .size(px(34.0))
+                        .flex_shrink_0()
+                        .rounded(px(9.0))
+                        .bg(color(badge_bg))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(icon(icon_name, 18.0, color(icon_fg))),
+                )
+                .child(
+                    div()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(1.5))
+                        .child(
+                            div()
+                                .text_size(px(12.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(TEXT_PRIMARY))
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .whitespace_nowrap()
+                                .child(truncated),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(10.0))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(TEXT_TERTIARY))
+                                .whitespace_nowrap()
+                                .child(badge),
+                        ),
+                )
+                .child(remove_btn)
+        }
+    }
 }
 
 #[inline]
@@ -1108,6 +1750,8 @@ fn render_composer_popover(
         AiDockPopover::ToolsMenu => {
             let on_tf = actions.on_toggle_attach_file.clone();
             let on_td = actions.on_toggle_attach_diagnostics.clone();
+            let on_pick_ext = actions.on_pick_context_files.clone();
+            let on_open_proj_picker = actions.on_open_popover.clone();
             let on_cs = actions.on_clear_selection.clone();
             let on_qp1 = actions.on_quick_prompt.clone();
             let on_qp2 = actions.on_quick_prompt.clone();
@@ -1115,6 +1759,7 @@ fn render_composer_popover(
             let on_qp4 = actions.on_quick_prompt.clone();
             let on_dbg = actions.on_open_ai_debug.clone();
             let on_close_cs = actions.on_close_popover.clone();
+            let on_close_pick = actions.on_close_popover.clone();
 
             div()
                 .w_full()
@@ -1123,7 +1768,7 @@ fn render_composer_popover(
                 .justify_start()
                 .child(
                     div()
-                        .w(px(268.0))
+                        .w(px(276.0))
                         .py(px(4.0))
                         .rounded(px(12.0))
                         .bg(color(AI_POPOVER_BG))
@@ -1150,16 +1795,35 @@ fn render_composer_popover(
                                 .child(popover_toggle_row(
                                     (id_prefix, "pop-ctx-file"),
                                     "file_tex",
-                                    &format!("Include {}", state.active_file),
+                                    &format!("Include {}", truncate_attachment_name(&state.active_file, 22)),
                                     state.attach_file,
                                     on_tf,
                                 ))
-                                .child(popover_toggle_row(
-                                    (id_prefix, "pop-ctx-diag"),
-                                    "warning",
-                                    &format!("Include diagnostics ({})", state.diagnostics_count),
-                                    state.attach_diagnostics,
-                                    on_td,
+                                .when(state.show_diagnostics, |col| {
+                                    col.child(popover_toggle_row(
+                                        (id_prefix, "pop-ctx-diag"),
+                                        "warning",
+                                        &format!("Include diagnostics ({})", state.diagnostics_count),
+                                        state.attach_diagnostics,
+                                        on_td,
+                                    ))
+                                })
+                                .child(popover_action_row(
+                                    (id_prefix, "pop-ctx-pick-proj"),
+                                    "folder",
+                                    "Select project files…",
+                                    Rc::new(move |w, cx| {
+                                        on_open_proj_picker(AiDockPopover::ProjectFilePicker, w, cx);
+                                    }),
+                                ))
+                                .child(popover_action_row(
+                                    (id_prefix, "pop-ctx-pick-ext"),
+                                    "plus",
+                                    "Attach files from computer…",
+                                    Rc::new(move |w, cx| {
+                                        on_close_pick(w, cx);
+                                        on_pick_ext(w, cx);
+                                    }),
                                 ))
                                 .when_some(state.selection_lines, |col, (s_line, e_line)| {
                                     let label = if s_line == e_line {
@@ -1219,22 +1883,388 @@ fn render_composer_popover(
                                     }),
                                 )),
                         )
-                        .child(popover_divider())
+                        .when(state.show_diagnostics, |menu| {
+                            menu.child(popover_divider()).child(
+                                div()
+                                    .px(px(4.0))
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(popover_action_row(
+                                        (id_prefix, "pop-open-dbg"),
+                                        "waveform",
+                                        "Open AI Stream Debugger",
+                                        Rc::new(move |w, cx| {
+                                            on_close(w, cx);
+                                            on_dbg(w, cx);
+                                        }),
+                                    )),
+                            )
+                        }),
+                )
+        }
+        AiDockPopover::ProjectFilePicker => {
+            let on_toggle_proj = actions.on_toggle_project_file_context.clone();
+            let on_pick_ext = actions.on_pick_context_files.clone();
+            let on_close_ext = actions.on_close_popover.clone();
+            let files = &state.project_files;
+            let list_h = (files.len().clamp(1, 6) as f32) * 32.0 + 4.0;
+
+            let rows = div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .children(files.iter().enumerate().map(|(i, rel)| {
+                    let is_checked = state
+                        .attachments
+                        .iter()
+                        .any(|a| a.project_rel_path.as_deref() == Some(rel.as_str()));
+                    let (kind, _) = AttachmentKind::from_path(std::path::Path::new(rel));
+                    let ic = match kind {
+                        AttachmentKind::Image => "file_image",
+                        AttachmentKind::Pdf => "file_pdf",
+                        AttachmentKind::Latex => "file_tex",
+                        AttachmentKind::Document | AttachmentKind::Other => "file_doc",
+                    };
+                    let cb = on_toggle_proj.clone();
+                    let rel_owned = rel.clone();
+                    div()
+                        .id((id_prefix, 700u64 + i as u64))
+                        .w_full()
+                        .h(px(30.0))
+                        .flex_shrink_0()
+                        .px(px(8.0))
+                        .rounded(px(8.0))
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(AI_SURFACE_HOVER)))
+                        .active(|s| s.bg(color(AI_SURFACE_ACTIVE)).opacity(0.85))
+                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                            cx.stop_propagation();
+                            cb(rel_owned.clone(), w, cx);
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .flex()
+                                .flex_row()
+                                .items_center()
+                                .gap(px(6.0))
+                                .child(icon(ic, 14.0, color(TEXT_SECONDARY)))
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .text_size(px(12.0))
+                                        .text_color(color(TEXT_PRIMARY))
+                                        .overflow_hidden()
+                                        .text_ellipsis()
+                                        .whitespace_nowrap()
+                                        .child(truncate_attachment_name(rel, 28)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .size(px(16.0))
+                                .flex_shrink_0()
+                                .rounded(px(5.0))
+                                .bg(color(if is_checked {
+                                    TOOLS_TEXT
+                                } else {
+                                    AI_SURFACE_ELEVATED
+                                }))
+                                .border_1()
+                                .border_color(color(if is_checked {
+                                    TOOLS_TEXT
+                                } else {
+                                    AI_COMPOSER_BORDER
+                                }))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(is_checked, |d| d.child(icon("check", 11.0, color(TOOLS_BG)))),
+                        )
+                }));
+
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_start()
+                .child(
+                    div()
+                        .w(px(284.0))
+                        .py(px(4.0))
+                        .rounded(px(12.0))
+                        .bg(color(AI_POPOVER_BG))
+                        .border_1()
+                        .border_color(color(AI_COMPOSER_BORDER))
+                        .shadow(popover_shadow())
+                        .overflow_hidden()
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_scroll_wheel(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .flex()
+                        .flex_col()
                         .child(
                             div()
                                 .px(px(4.0))
                                 .flex()
                                 .flex_col()
                                 .gap(px(2.0))
+                                .child(popover_section_label("Project Context Files"))
+                                .child(
+                                    div()
+                                        .id((id_prefix, 790u64))
+                                        .w_full()
+                                        .max_h(px(list_h))
+                                        .overflow_y_scroll()
+                                        .child(rows),
+                                ),
+                        )
+                        .child(popover_divider())
+                        .child(
+                            div()
+                                .px(px(4.0))
                                 .child(popover_action_row(
-                                    (id_prefix, "pop-open-dbg"),
-                                    "waveform",
-                                    "Open AI Stream Debugger",
+                                    (id_prefix, "pop-proj-pick-ext"),
+                                    "plus",
+                                    "Attach from computer…",
                                     Rc::new(move |w, cx| {
-                                        on_close(w, cx);
-                                        on_dbg(w, cx);
+                                        on_close_ext(w, cx);
+                                        on_pick_ext(w, cx);
                                     }),
                                 )),
+                        ),
+                )
+        }
+        AiDockPopover::ReasoningPicker => {
+            let on_open_models = actions.on_open_popover.clone();
+            let on_begin_drag = actions.on_begin_reasoning_slider_drag.clone();
+            let on_drag_move = actions.on_drag_reasoning_slider.clone();
+            let on_drag_end = actions.on_end_reasoning_slider_drag.clone();
+            let is_dragging = state.dragging_reasoning_slider;
+            let slider_bounds = state.reasoning_slider_bounds.clone();
+            let (model_primary, model_secondary) =
+                format_model_selector_parts(state.provider_label, &state.active_model_id);
+            let model_display = if model_secondary.is_empty() {
+                model_primary
+            } else {
+                format!("{model_primary} {model_secondary}")
+            };
+
+            let from_frac = state.reasoning_prev_frac;
+            let to_frac = reasoning_level_fraction(state.reasoning_level);
+            let drag_frac = state.reasoning_drag_frac;
+            let anim_id = (id_prefix, 850u64.wrapping_add(state.reasoning_anim_seq));
+            let travel = (REASONING_SLIDER_WIDTH_PX - REASONING_THUMB_SIZE_PX).max(0.0);
+            let cur_level = state.reasoning_level;
+
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .justify_end()
+                .child(
+                    div()
+                        .mr(px(48.0))
+                        .w(px(268.0))
+                        .px(px(16.0))
+                        .py(px(14.0))
+                        .rounded(px(18.0))
+                        .bg(color(0x25272b))
+                        .border_1()
+                        .border_color(color(AI_COMPOSER_BORDER))
+                        .shadow(popover_shadow())
+                        .occlude()
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .on_scroll_wheel(|_, _, cx| {
+                            cx.stop_propagation();
+                        })
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(14.0))
+                        // Header: Reasoning level title + clickable model link
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .items_center()
+                                .gap(px(3.0))
+                                .child(
+                                    div()
+                                        .text_size(px(16.0))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(color(0x7cc4ff))
+                                        .child(cur_level.label()),
+                                )
+                                .child(
+                                    div()
+                                        .id((id_prefix, 840u64))
+                                        .px(px(6.0))
+                                        .py(px(1.5))
+                                        .rounded(px(6.0))
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(color(AI_SURFACE_HOVER)))
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            on_open_models(AiDockPopover::ModelPicker, w, cx);
+                                        })
+                                        .flex()
+                                        .flex_row()
+                                        .items_center()
+                                        .gap(px(3.0))
+                                        .child(
+                                            div()
+                                                .text_size(px(12.5))
+                                                .text_color(color(TEXT_SECONDARY))
+                                                .child(model_display),
+                                        )
+                                        .child(icon("chevron_right", 11.0, color(TEXT_TERTIARY))),
+                                ),
+                        )
+                        // Interactive 4-stop pill slider matching reference screenshot
+                        .child(
+                            div()
+                                .id((id_prefix, 845u64))
+                                .relative()
+                                .w(px(REASONING_SLIDER_WIDTH_PX))
+                                .h(px(REASONING_THUMB_SIZE_PX))
+                                .flex()
+                                .items_center()
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                                    cx.stop_propagation();
+                                    on_begin_drag(f32::from(ev.position.x), w, cx);
+                                })
+                                .child(
+                                    canvas(
+                                        move |bounds, _, _| {
+                                            slider_bounds.set([
+                                                f32::from(bounds.left()),
+                                                f32::from(bounds.size.width),
+                                            ]);
+                                        },
+                                        move |_, (), window, _| {
+                                            if is_dragging {
+                                                let move_cb = on_drag_move.clone();
+                                                window.on_mouse_event::<gpui::MouseMoveEvent>(
+                                                    move |ev, _, window, cx| {
+                                                        move_cb(f32::from(ev.position.x), window, cx);
+                                                    },
+                                                );
+                                                let end_cb = on_drag_end.clone();
+                                                window.on_mouse_event::<gpui::MouseUpEvent>(
+                                                    move |_, _, window, cx| {
+                                                        end_cb(window, cx);
+                                                    },
+                                                );
+                                            }
+                                        },
+                                    )
+                                    .absolute()
+                                    .inset_0()
+                                    .size_full(),
+                                )
+                                // Rounded capsule track
+                                .child(
+                                    div()
+                                        .relative()
+                                        .w_full()
+                                        .h(px(REASONING_SLIDER_HEIGHT_PX))
+                                        .rounded(radius_pill())
+                                        .bg(color(0x3a3c42))
+                                        .overflow_hidden()
+                                        // Animated or 1:1 dragged blue fill
+                                        .child(if let Some(df) = drag_frac {
+                                            let w = REASONING_THUMB_SIZE_PX * 0.5
+                                                + df * travel
+                                                + 4.0;
+                                            div()
+                                                .h_full()
+                                                .w(px(w))
+                                                .rounded(radius_pill())
+                                                .bg(color(0x0a84ff))
+                                                .into_any_element()
+                                        } else {
+                                            div()
+                                                .h_full()
+                                                .rounded(radius_pill())
+                                                .bg(color(0x0a84ff))
+                                                .with_animation(
+                                                    (anim_id.0, anim_id.1.wrapping_add(10_000)),
+                                                    Animation::new(Duration::from_millis(140))
+                                                        .with_easing(ease_out_quint()),
+                                                    move |this, t| {
+                                                        let frac = anim::lerp(from_frac, to_frac, t);
+                                                        let w = REASONING_THUMB_SIZE_PX * 0.5
+                                                            + frac * travel
+                                                            + 4.0;
+                                                        this.w(px(w))
+                                                    },
+                                                )
+                                                .into_any_element()
+                                        })
+                                        // 4 discrete stop dots inside the track
+                                        .children((0..4usize).map(|idx| {
+                                            let dot_x = REASONING_THUMB_SIZE_PX * 0.5
+                                                + (idx as f32 / 3.0) * travel
+                                                - 2.0;
+                                            div()
+                                                .absolute()
+                                                .left(px(dot_x))
+                                                .top(px((REASONING_SLIDER_HEIGHT_PX - 4.0) * 0.5))
+                                                .size(px(4.0))
+                                                .rounded(radius_pill())
+                                                .bg(if idx <= cur_level.index() {
+                                                    color_alpha(0xffffff80)
+                                                } else {
+                                                    color_alpha(0xffffff48)
+                                                })
+                                        })),
+                                )
+                                // Crisp white sliding circular thumb
+                                .child(if let Some(df) = drag_frac {
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .left(px(df * travel))
+                                        .size(px(REASONING_THUMB_SIZE_PX))
+                                        .rounded(radius_pill())
+                                        .bg(color(0xffffff))
+                                        .shadow(popover_shadow())
+                                        .into_any_element()
+                                } else {
+                                    div()
+                                        .absolute()
+                                        .top_0()
+                                        .size(px(REASONING_THUMB_SIZE_PX))
+                                        .rounded(radius_pill())
+                                        .bg(color(0xffffff))
+                                        .shadow(popover_shadow())
+                                        .with_animation(
+                                            anim_id,
+                                            Animation::new(Duration::from_millis(140))
+                                                .with_easing(ease_out_quint()),
+                                            move |this, t| {
+                                                let frac = anim::lerp(from_frac, to_frac, t);
+                                                this.left(px(frac * travel))
+                                            },
+                                        )
+                                        .into_any_element()
+                                }),
                         ),
                 )
         }
@@ -2102,8 +3132,10 @@ pub fn render_chat_tab_view(
     let scroller_for_btn = scroller.clone();
 
     div()
+        .relative()
         .size_full()
         .bg(color(BG_CODE))
+        .overflow_hidden()
         .flex()
         .flex_col()
         // 1. Thread Header Bar
@@ -2268,14 +3300,10 @@ pub fn render_chat_tab_view(
                                         .text_size(px(12.5))
                                         .text_color(color(TEXT_TERTIARY))
                                         .child(format!(
-                                            "{} · {} · {} mode",
+                                            "{} · {} · {} reasoning",
                                             composer_state.provider_label,
                                             badge_for_msgs,
-                                            if composer_state.fast_mode {
-                                                "Fast"
-                                            } else {
-                                                "Reason"
-                                            }
+                                            composer_state.reasoning_level.label()
                                         ))
                                         .into_any_element()
                                 } else {
@@ -2564,15 +3592,17 @@ pub fn render_chat_tab_view(
                                                                 regen_cb(idx, w, cx);
                                                             }),
                                                         ))
-                                                        .child(msg_action_btn(
-                                                            ("chat-asst-dbg", idx),
-                                                            "waveform",
-                                                            "Debug",
-                                                            false,
-                                                            Rc::new(move |w, cx| {
-                                                                dbg_cb(w, cx);
-                                                            }),
-                                                        )),
+                                                        .when(composer_state.show_diagnostics, |row| {
+                                                            row.child(msg_action_btn(
+                                                                ("chat-asst-dbg", idx),
+                                                                "waveform",
+                                                                "Debug",
+                                                                false,
+                                                                Rc::new(move |w, cx| {
+                                                                    dbg_cb(w, cx);
+                                                                }),
+                                                            ))
+                                                        }),
                                                 )
                                         };
                                         anim::slide_up_fade(
@@ -2699,15 +3729,12 @@ pub fn render_chat_tab_view(
                 .items_center()
                 .gap(px(8.0))
                 .when_some(composer_state.popover, |col, pop| {
-                    let pop_key = match pop {
-                        AiDockPopover::ToolsMenu => 0usize,
-                        AiDockPopover::ModelPicker => 1usize,
-                    };
+                    let pop_key = popover_anim_key(pop);
                     col.child(
                         div().w_full().max_w(px(720.0)).child(anim::pop_up_fade(
                             ("chat-pop-anim", pop_key),
-                            150,
-                            8.0,
+                            170,
+                            10.0,
                             render_composer_popover("chat", pop, composer_state, &actions.dock),
                         )),
                     )
@@ -2930,5 +3957,86 @@ Done.";
         assert_eq!(model_picker_list_height(5), 168.0);
         assert_eq!(model_picker_list_height(6), 168.0);
         assert_eq!(model_picker_list_height(20), 168.0);
+    }
+
+    #[test]
+    fn reasoning_level_from_slider_x_snaps_to_four_stops() {
+        let track_x = 100.0;
+        let track_w = REASONING_SLIDER_WIDTH_PX;
+        assert_eq!(reasoning_level_from_slider_x(90.0, track_x, track_w), AiReasoningLevel::Low);
+        assert_eq!(reasoning_level_from_slider_x(115.0, track_x, track_w), AiReasoningLevel::Low);
+        assert_eq!(reasoning_level_from_slider_x(184.0, track_x, track_w), AiReasoningLevel::Medium);
+        assert_eq!(reasoning_level_from_slider_x(252.0, track_x, track_w), AiReasoningLevel::High);
+        assert_eq!(reasoning_level_from_slider_x(321.0, track_x, track_w), AiReasoningLevel::ExtraHigh);
+        assert_eq!(reasoning_level_from_slider_x(400.0, track_x, track_w), AiReasoningLevel::ExtraHigh);
+        assert_eq!(reasoning_slider_frac_from_x(0.0, track_x, track_w), 0.0);
+        assert_eq!(reasoning_slider_frac_from_x(500.0, track_x, track_w), 1.0);
+        let mid = reasoning_slider_frac_from_x(100.0 + track_w * 0.5, track_x, track_w);
+        assert!((mid - 0.5).abs() < 1e-4);
+    }
+
+    #[test]
+    fn sample_aura_color_wraps_smoothly_with_valid_hsla() {
+        let c0 = sample_aura_color(0.0);
+        let c1 = sample_aura_color(1.0);
+        let c_neg = sample_aura_color(-1.0);
+        assert!((c0.h - c1.h).abs() < 1e-4);
+        assert!((c0.s - c1.s).abs() < 1e-4);
+        assert!((c0.l - c1.l).abs() < 1e-4);
+        assert!((c0.l - c_neg.l).abs() < 1e-4);
+        for i in 0..=40 {
+            let c = sample_aura_color(i as f32 / 40.0);
+            assert!(c.h.is_finite() && (0.0..=1.0).contains(&c.h));
+            assert!(c.s.is_finite() && (0.0..=1.0).contains(&c.s));
+            assert!(c.l.is_finite() && (0.0..=1.0).contains(&c.l));
+            assert!((c.a - 1.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn ai_glow_anim_state_handles_idle_loading_voice_reactivity_and_fadeout() {
+        let mut st = AiGlowAnimState::default();
+        let mut now = Instant::now();
+        let dt = Duration::from_millis(16);
+
+        // Inactive from rest immediately stops animating.
+        assert!(!st.step(AiGlowMode::Inactive, now));
+        assert_eq!(st.visibility, 0.0);
+
+        // Loading ramps visibility up cleanly.
+        for _ in 0..20 {
+            now += dt;
+            assert!(st.step(AiGlowMode::Loading, now));
+        }
+        assert!(st.visibility > 0.85);
+        assert!(st.smoothed_level > 0.15);
+
+        // Voice mode reacts quickly to louder levels.
+        let before = st.smoothed_level;
+        for _ in 0..10 {
+            now += dt;
+            assert!(st.step(
+                AiGlowMode::Voice {
+                    level: 0.95,
+                    live_transcribing: false,
+                },
+                now,
+            ));
+        }
+        assert!(st.smoothed_level > before + 0.3);
+        assert!(st.peak_level >= st.smoothed_level);
+
+        // Returning to Inactive fades down to 0 and stops requesting frames.
+        let mut settled = false;
+        for _ in 0..150 {
+            now += dt;
+            if !st.step(AiGlowMode::Inactive, now) {
+                settled = true;
+                break;
+            }
+        }
+        assert!(settled);
+        assert_eq!(st.visibility, 0.0);
+        assert!(st.last_frame.is_none());
     }
 }

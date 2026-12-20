@@ -67,10 +67,18 @@ pub fn render_workspace(
      -> AiDockActions {
         let e_stop = app_entity.clone();
         let e_pop = app_entity.clone();
+        let e_open_pop = app_entity.clone();
         let e_close = app_entity.clone();
-        let e_fast = app_entity.clone();
+        let e_reason_drag = app_entity.clone();
+        let e_reason_move = app_entity.clone();
+        let e_reason_end = app_entity.clone();
         let e_file = app_entity.clone();
         let e_diag = app_entity.clone();
+        let e_pick_ctx = app_entity.clone();
+        let e_toggle_proj = app_entity.clone();
+        let e_rem_att = app_entity.clone();
+        let e_drop_sb = app_entity.clone();
+        let e_drop_ext = app_entity.clone();
         let e_clear_sel = app_entity.clone();
         let e_prov = app_entity.clone();
         let e_sel = app_entity.clone();
@@ -103,6 +111,20 @@ pub fn render_workspace(
                     cx.notify();
                 });
             }),
+            on_open_popover: Rc::new(move |pop, _, cx| {
+                e_open_pop.update(cx, |this, cx| {
+                    let opened_model_picker =
+                        pop == crate::components::ai_dock::AiDockPopover::ModelPicker;
+                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
+                        w.ai_dock_popover = Some(pop);
+                    }
+                    if opened_model_picker {
+                        this.smooth_scrolls.get("ai-model-picker-scroll").reset();
+                        this.ensure_composer_models_loaded(cx);
+                    }
+                    cx.notify();
+                });
+            }),
             on_close_popover: Rc::new(move |_, cx| {
                 e_close.update(cx, |this, cx| {
                     if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
@@ -111,18 +133,19 @@ pub fn render_workspace(
                     cx.notify();
                 });
             }),
-            on_toggle_fast_mode: Rc::new(move |_, cx| {
-                e_fast.update(cx, |this, cx| {
-                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen {
-                        w.ai_fast_mode = !w.ai_fast_mode;
-                        let label = if w.ai_fast_mode {
-                            "Fast mode (low latency)"
-                        } else {
-                            "Reason mode (deeper thinking)"
-                        };
-                        this.show_toast(label, cx);
-                    }
-                    cx.notify();
+            on_begin_reasoning_slider_drag: Rc::new(move |mouse_x, _, cx| {
+                e_reason_drag.update(cx, |this, cx| {
+                    this.begin_reasoning_slider_drag(mouse_x, cx);
+                });
+            }),
+            on_drag_reasoning_slider: Rc::new(move |mouse_x, _, cx| {
+                e_reason_move.update(cx, |this, cx| {
+                    this.drag_reasoning_slider(mouse_x, cx);
+                });
+            }),
+            on_end_reasoning_slider_drag: Rc::new(move |_, cx| {
+                e_reason_end.update(cx, |this, cx| {
+                    this.end_reasoning_slider_drag(cx);
                 });
             }),
             on_toggle_attach_file: Rc::new(move |_, cx| {
@@ -139,6 +162,34 @@ pub fn render_workspace(
                         w.ai_attach_diagnostics = !w.ai_attach_diagnostics;
                     }
                     cx.notify();
+                });
+            }),
+            on_pick_context_files: Rc::new(move |_, cx| {
+                e_pick_ctx.update(cx, |this, cx| {
+                    this.pick_ai_context_files(cx);
+                });
+            }),
+            on_toggle_project_file_context: Rc::new(move |rel, _, cx| {
+                e_toggle_proj.update(cx, |this, cx| {
+                    this.toggle_project_file_ai_context(rel, cx);
+                });
+            }),
+            on_remove_attachment: Rc::new(move |id, _, cx| {
+                e_rem_att.update(cx, |this, cx| {
+                    this.remove_ai_attachment(id, cx);
+                });
+            }),
+            on_drop_sidebar_file: Rc::new(move |rel, _, cx| {
+                e_drop_sb.update(cx, |this, cx| {
+                    this.clear_ai_dock_drag_hover(cx);
+                    this.attach_project_file_to_ai(rel, cx);
+                });
+            }),
+            on_drop_external_files: Rc::new(move |paths, _, cx| {
+                e_drop_ext.update(cx, |this, cx| {
+                    this.clear_external_drag_overlay(cx);
+                    this.clear_ai_dock_drag_hover(cx);
+                    this.attach_external_files_to_ai(&paths, cx);
                 });
             }),
             on_clear_selection: Rc::new(move |_, cx| {
@@ -224,6 +275,7 @@ pub fn render_workspace(
                         div()
                             .relative()
                             .flex_1()
+                            .min_h_0()
                             .w_full()
                             .overflow_hidden()
                             .child(if let Some(chat_id) = match &active_tab_item {
@@ -555,6 +607,7 @@ pub fn render_workspace(
                         &ws.comment_search_input,
                         &ws.comment_draft_input,
                         true,
+                        app.settings.show_diagnostics,
                         &ws.compile_result.diagnostics,
                         &ai_debug_state,
                         app.smooth_scrolls.get("tools-body"),

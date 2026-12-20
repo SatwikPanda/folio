@@ -1526,6 +1526,48 @@ pub fn capture_blurred_window_backdrop(sigma: f32, darken_alpha: f32) -> Option<
     blur_captured_window_backdrop(raw, sigma, darken_alpha)
 }
 
+/// Crops `rect_phys = [x0, y0, x1, y1]` (clamped to window bounds) from a raw window capture,
+/// downsamples, applies a smooth Gaussian blur, and darkens it slightly for local glass overlays.
+pub fn crop_and_blur_window_region(
+    raw: RawWindowCapture,
+    rect_phys: [usize; 4],
+    sigma: f32,
+    darken_alpha: f32,
+) -> Option<Arc<RenderImage>> {
+    if raw.width < 16 || raw.height < 16 || raw.bgra.len() < raw.width.saturating_mul(raw.height).saturating_mul(4) {
+        return None;
+    }
+    let x0 = rect_phys[0].min(raw.width);
+    let y0 = rect_phys[1].min(raw.height);
+    let x1 = rect_phys[2].min(raw.width);
+    let y1 = rect_phys[3].min(raw.height);
+    if x1 <= x0 || y1 <= y0 {
+        return None;
+    }
+    let cw = x1 - x0;
+    let ch = y1 - y0;
+    if cw < 16 || ch < 16 {
+        return None;
+    }
+    let src_stride = raw.width * 4;
+    let dst_stride = cw * 4;
+    let mut bgra = vec![0u8; dst_stride * ch];
+    for row in 0..ch {
+        let src_off = (y0 + row) * src_stride + x0 * 4;
+        let dst_off = row * dst_stride;
+        bgra[dst_off..dst_off + dst_stride].copy_from_slice(&raw.bgra[src_off..src_off + dst_stride]);
+    }
+    blur_captured_window_backdrop(
+        RawWindowCapture {
+            width: cw,
+            height: ch,
+            bgra,
+        },
+        sigma,
+        darken_alpha,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1577,6 +1619,35 @@ mod tests {
         let right_val = blurred_step[mid_row + (w / 2 + 4) * 4];
         assert!(left_val < boundary_val && boundary_val < right_val);
         assert!(left_val > 0 && right_val < 255);
+    }
+
+    #[test]
+    fn crop_and_blur_window_region_clamps_bounds_and_produces_image() {
+        let (w, h) = (128usize, 96usize);
+        let mut bgra = vec![120u8; w * h * 4];
+        for i in (0..bgra.len()).step_by(4) {
+            bgra[i + 3] = 255;
+        }
+        let raw = RawWindowCapture {
+            width: w,
+            height: h,
+            bgra,
+        };
+        // Intentionally extend past window right/bottom edges to verify clamping.
+        let img = crop_and_blur_window_region(raw, [20, 16, 200, 150], 2.5, 0.35);
+        assert!(img.is_some());
+        let img = img.unwrap();
+        let sz = img.size(0);
+        assert_eq!(sz.width.0, ((128 - 20) / 2) as i32);
+        assert_eq!(sz.height.0, ((96 - 16) / 2) as i32);
+
+        // Degenerate or tiny rect returns None cleanly.
+        let empty = RawWindowCapture {
+            width: 64,
+            height: 64,
+            bgra: vec![100u8; 64 * 64 * 4],
+        };
+        assert!(crop_and_blur_window_region(empty, [10, 10, 15, 15], 2.0, 0.2).is_none());
     }
 
     #[test]

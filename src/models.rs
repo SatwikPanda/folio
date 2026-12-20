@@ -369,6 +369,137 @@ impl AiProvider {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum AiReasoningLevel {
+    Low,
+    #[default]
+    Medium,
+    High,
+    ExtraHigh,
+}
+
+impl AiReasoningLevel {
+    pub fn all() -> [Self; 4] {
+        [Self::Low, Self::Medium, Self::High, Self::ExtraHigh]
+    }
+
+    pub fn index(self) -> usize {
+        match self {
+            Self::Low => 0,
+            Self::Medium => 1,
+            Self::High => 2,
+            Self::ExtraHigh => 3,
+        }
+    }
+
+    pub fn from_index(idx: usize) -> Self {
+        match idx {
+            0 => Self::Low,
+            1 => Self::Medium,
+            2 => Self::High,
+            _ => Self::ExtraHigh,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Low => "Low",
+            Self::Medium => "Medium",
+            Self::High => "High",
+            Self::ExtraHigh => "Extra High",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentKind {
+    Image,
+    Pdf,
+    Latex,
+    Document,
+    Other,
+}
+
+impl AttachmentKind {
+    pub fn from_path(path: &std::path::Path) -> (Self, &'static str) {
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_default();
+        match ext.as_str() {
+            "png" => (Self::Image, "image/png"),
+            "jpg" | "jpeg" => (Self::Image, "image/jpeg"),
+            "webp" => (Self::Image, "image/webp"),
+            "gif" => (Self::Image, "image/gif"),
+            "bmp" => (Self::Image, "image/bmp"),
+            "pdf" => (Self::Pdf, "application/pdf"),
+            "tex" | "bib" | "sty" | "cls" => (Self::Latex, "text/plain"),
+            "txt" | "md" | "csv" | "json" | "yaml" | "yml" | "toml" | "xml" | "py" | "rs"
+            | "js" | "ts" | "html" | "css" | "c" | "cpp" | "h" | "java" | "sh" | "ps1" => {
+                (Self::Document, "text/plain")
+            }
+            _ => (Self::Other, "application/octet-stream"),
+        }
+    }
+
+    pub fn badge_label(self, name: &str) -> String {
+        match self {
+            Self::Image => "IMG".to_string(),
+            Self::Pdf => "PDF".to_string(),
+            Self::Latex => std::path::Path::new(name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_uppercase())
+                .unwrap_or_else(|| "TEX".to_string()),
+            Self::Document | Self::Other => std::path::Path::new(name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|s| s.to_ascii_uppercase())
+                .filter(|s| !s.is_empty() && s.len() <= 5)
+                .unwrap_or_else(|| "FILE".to_string()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AiContextAttachment {
+    pub id: String,
+    pub display_name: String,
+    pub path: std::path::PathBuf,
+    pub project_rel_path: Option<String>,
+    pub kind: AttachmentKind,
+    pub mime_type: String,
+}
+
+pub fn truncate_attachment_name(name: &str, max_chars: usize) -> String {
+    let char_count = name.chars().count();
+    if char_count <= max_chars || max_chars < 5 {
+        return name.to_string();
+    }
+    let ext_part = match name.rfind('.') {
+        Some(dot) if dot > 0 && dot + 1 < name.len() => {
+            let ext = &name[dot..];
+            if ext.chars().count() <= 8 {
+                Some((&name[..dot], ext))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    };
+    if let Some((stem, ext)) = ext_part {
+        let ext_len = ext.chars().count();
+        let avail = max_chars.saturating_sub(ext_len + 1);
+        if avail >= 3 {
+            let prefix: String = stem.chars().take(avail).collect();
+            return format!("{prefix}…{ext}");
+        }
+    }
+    let prefix: String = name.chars().take(max_chars - 1).collect();
+    format!("{prefix}…")
+}
+
 fn default_true() -> bool {
     true
 }
@@ -383,6 +514,8 @@ pub struct AppSettings {
     pub default_word_wrap: bool,
     #[serde(default = "default_true")]
     pub editor_progressive_blur: bool,
+    #[serde(default = "default_true")]
+    pub show_diagnostics: bool,
 
     // AI settings (API keys are NEVER stored in AppSettings / settings.json)
     pub ai_provider: AiProvider,
@@ -407,6 +540,7 @@ impl Default for AppSettings {
             default_preview_layout: PreviewLayout::Segmented,
             default_word_wrap: false,
             editor_progressive_blur: true,
+            show_diagnostics: true,
             ai_provider: AiProvider::Gemini,
             ai_model: String::new(),
             ai_base_url: String::new(),
@@ -517,4 +651,53 @@ pub fn is_image_file(name: &str) -> bool {
         || lower.ends_with(".jpg")
         || lower.ends_with(".jpeg")
         || lower.ends_with(".webp")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn truncate_attachment_name_preserves_extension() {
+        assert_eq!(truncate_attachment_name("short.pdf", 20), "short.pdf");
+        let truncated = truncate_attachment_name("very_long_research_paper_2026.pdf", 18);
+        assert!(truncated.ends_with(".pdf"), "got {truncated}");
+        assert!(truncated.contains('…'), "got {truncated}");
+        assert!(truncated.chars().count() <= 18, "got {truncated}");
+
+        let no_ext = truncate_attachment_name("abcdefghijklmnopqrstuvwxyz", 12);
+        assert_eq!(no_ext, "abcdefghijk…");
+    }
+
+    #[test]
+    fn attachment_kind_classifies_common_types() {
+        assert_eq!(
+            AttachmentKind::from_path(std::path::Path::new("fig.PNG")),
+            (AttachmentKind::Image, "image/png")
+        );
+        assert_eq!(
+            AttachmentKind::from_path(std::path::Path::new("paper.pdf")),
+            (AttachmentKind::Pdf, "application/pdf")
+        );
+        assert_eq!(
+            AttachmentKind::from_path(std::path::Path::new("main.tex")),
+            (AttachmentKind::Latex, "text/plain")
+        );
+        assert_eq!(
+            AttachmentKind::from_path(std::path::Path::new("notes.md")),
+            (AttachmentKind::Document, "text/plain")
+        );
+        assert_eq!(
+            AttachmentKind::from_path(std::path::Path::new("archive.bin")),
+            (AttachmentKind::Other, "application/octet-stream")
+        );
+    }
+
+    #[test]
+    fn reasoning_level_roundtrips_indices() {
+        for level in AiReasoningLevel::all() {
+            assert_eq!(AiReasoningLevel::from_index(level.index()), level);
+        }
+        assert_eq!(AiReasoningLevel::from_index(99), AiReasoningLevel::ExtraHigh);
+    }
 }

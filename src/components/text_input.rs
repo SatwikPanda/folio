@@ -2,7 +2,7 @@ use std::borrow::Cow;
 use std::ops::Range;
 
 use gpui::{
-    App, AvailableSpace, Bounds, ClipboardItem, ContentMask, CursorStyle, ElementId,
+    App, AvailableSpace, Bounds, ClipboardItem, ContentMask, Corners, CursorStyle, ElementId,
     ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
     GlobalElementId, Hsla, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
     MouseUpEvent, PaintQuad, Pixels, Point, ScrollWheelEvent, ShapedLine, SharedString, Style,
@@ -88,6 +88,9 @@ pub struct TextInput {
     last_wrapped: Vec<WrappedLineEntry>,
     last_line_height: Pixels,
     last_bounds: Option<Bounds<Pixels>>,
+    last_content_height: Pixels,
+    scrollbar_dragging: bool,
+    scrollbar_drag_grab_y: f32,
     is_selecting: bool,
     scroll_x: Pixels,
     scroll_y: Pixels,
@@ -113,6 +116,9 @@ impl TextInput {
             last_wrapped: Vec::new(),
             last_line_height: px(20.0),
             last_bounds: None,
+            last_content_height: px(0.0),
+            scrollbar_dragging: false,
+            scrollbar_drag_grab_y: 0.0,
             is_selecting: false,
             scroll_x: px(0.0),
             scroll_y: px(0.0),
@@ -375,6 +381,27 @@ impl TextInput {
     ) {
         cx.stop_propagation();
         window.focus(&self.focus_handle);
+        if self.max_lines > 1
+            && let Some(bounds) = self.last_bounds
+            && let Some((thumb_y, thumb_h)) = compute_scrollbar_geometry(
+                f32::from(bounds.size.height),
+                f32::from(self.last_content_height),
+                f32::from(self.scroll_y),
+            )
+            && event.position.x >= bounds.right() - px(10.0)
+        {
+            let local_y = f32::from(event.position.y - bounds.top());
+            self.scrollbar_dragging = true;
+            self.is_selecting = false;
+            if local_y >= thumb_y && local_y <= thumb_y + thumb_h {
+                self.scrollbar_drag_grab_y = local_y - thumb_y;
+            } else {
+                self.scrollbar_drag_grab_y = thumb_h * 0.5;
+                self.update_scroll_from_scrollbar_y(local_y, bounds, thumb_h);
+            }
+            cx.notify();
+            return;
+        }
         self.is_selecting = true;
         if event.modifiers.shift {
             self.select_to(self.index_for_mouse_position(event.position), cx);
@@ -383,16 +410,32 @@ impl TextInput {
         }
     }
 
+    fn update_scroll_from_scrollbar_y(
+        &mut self,
+        local_y: f32,
+        bounds: Bounds<Pixels>,
+        thumb_h: f32,
+    ) {
+        let viewport_h = f32::from(bounds.size.height);
+        let content_h = f32::from(self.last_content_height);
+        let max_scroll = (content_h - viewport_h).max(0.0);
+        let track_h = (viewport_h - 4.0).max(16.0);
+        let usable = (track_h - thumb_h).max(1.0);
+        let desired_thumb_top = (local_y - self.scrollbar_drag_grab_y - 2.0).clamp(0.0, usable);
+        self.scroll_y = px((desired_thumb_top / usable) * max_scroll);
+    }
+
     fn on_mouse_up(
         &mut self,
         _: &MouseUpEvent,
         _window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
-        if self.is_selecting {
+        if self.is_selecting || self.scrollbar_dragging {
             cx.stop_propagation();
         }
         self.is_selecting = false;
+        self.scrollbar_dragging = false;
     }
 
     fn on_mouse_move(
@@ -401,6 +444,19 @@ impl TextInput {
         _: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if self.scrollbar_dragging
+            && let Some(bounds) = self.last_bounds
+            && let Some((_, thumb_h)) = compute_scrollbar_geometry(
+                f32::from(bounds.size.height),
+                f32::from(self.last_content_height),
+                f32::from(self.scroll_y),
+            )
+        {
+            let local_y = f32::from(event.position.y - bounds.top());
+            self.update_scroll_from_scrollbar_y(local_y, bounds, thumb_h);
+            cx.notify();
+            return;
+        }
         if self.is_selecting {
             let target = self.index_for_mouse_position(event.position);
             if target != self.cursor_offset() {
@@ -743,6 +799,23 @@ fn wrapped_row_byte_ranges(line: &WrappedLine) -> Vec<Range<usize>> {
     ranges
 }
 
+pub(crate) fn compute_wrapped_row_selection_x(
+    row_start_x: f32,
+    sel_start_x: f32,
+    sel_end_x: f32,
+    row_end_x: f32,
+    extends_past_row: bool,
+    max_w: f32,
+) -> Option<(f32, f32)> {
+    let x0 = (sel_start_x - row_start_x).max(0.0);
+    let x1 = if extends_past_row {
+        ((row_end_x - row_start_x).max(0.0) + 6.0).min(max_w.max(0.0))
+    } else {
+        (sel_end_x - row_start_x).max(0.0).min(max_w.max(0.0))
+    };
+    if x1 > x0 { Some((x0, x1)) } else { None }
+}
+
 fn position_for_display_offset(
     entries: &[WrappedLineEntry],
     disp_offset: usize,
@@ -859,10 +932,27 @@ struct TextInputElement {
     input: Entity<TextInput>,
 }
 
+pub(crate) fn compute_scrollbar_geometry(
+    viewport_h: f32,
+    content_h: f32,
+    scroll_y: f32,
+) -> Option<(f32, f32)> {
+    if viewport_h <= 4.0 || content_h <= viewport_h + 1.0 {
+        return None;
+    }
+    let track_h = (viewport_h - 4.0).max(16.0);
+    let thumb_h = ((viewport_h / content_h) * track_h).clamp(20.0, track_h);
+    let max_scroll = (content_h - viewport_h).max(1.0);
+    let t = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = 2.0 + t * (track_h - thumb_h);
+    Some((thumb_y, thumb_h))
+}
+
 struct PrepaintState {
     single_line: Option<ShapedLine>,
     wrapped_lines: Vec<WrappedLineEntry>,
     line_height: Pixels,
+    total_height: Pixels,
     cursor: Option<PaintQuad>,
     selections: Vec<PaintQuad>,
     scroll_x: Pixels,
@@ -895,7 +985,13 @@ impl Element for TextInputElement {
         window: &mut Window,
         cx: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
-        let max_lines = self.input.read(cx).max_lines;
+        let (max_lines, cached_bounds_w) = {
+            let input = self.input.read(cx);
+            (
+                input.max_lines,
+                input.last_bounds.map(|b| b.size.width).filter(|w| *w > px(40.0)),
+            )
+        };
         let mut style = Style::default();
         style.size.width = relative(1.).into();
         if max_lines <= 1 {
@@ -903,22 +999,55 @@ impl Element for TextInputElement {
             return (window.request_layout(style, [], cx), ());
         }
 
+        // Capture text style metrics BEFORE request_measured_layout: during Taffy's
+        // compute_layout pass window.text_style_stack is empty, so reading it inside
+        // the closure falls back to default 16px/phi line height.
+        let text_style = window.text_style();
+        let font = text_style.font();
+        let font_size = text_style.font_size.to_pixels(window.rem_size());
+        let line_height = window.line_height();
+        let max_h = line_height * (max_lines as f32);
+
+        // When we already know the rendered width from last paint, compute and set a
+        // DEFINITE height right here so Taffy's ComputeSize and PerformLayout passes
+        // agree identically — locking bottom-anchored composers strictly in place.
+        if let Some(w) = cached_bounds_w {
+            let wrap_width = (w - px(10.0)).max(px(40.0));
+            let (display_text, runs, _) = {
+                let input = self.input.read(cx);
+                build_display_and_runs(
+                    &input.content,
+                    &input.placeholder,
+                    input.masked,
+                    input.marked_range.as_ref(),
+                    input.text_color,
+                    input.placeholder_color,
+                    font,
+                )
+            };
+            let total_h = window
+                .text_system()
+                .shape_text(display_text, font_size, &runs, Some(wrap_width), None)
+                .map(|lines| {
+                    let sum = lines
+                        .iter()
+                        .fold(px(0.0), |acc, l| acc + l.size(line_height).height);
+                    sum.max(line_height)
+                })
+                .unwrap_or(line_height);
+            style.size.height = total_h.clamp(line_height, max_h).into();
+            return (window.request_layout(style, [], cx), ());
+        }
+
         let input_entity = self.input.clone();
         let layout_id = window.request_measured_layout(
             style,
             move |known_dimensions, available_space, window, cx| {
-                let text_style = window.text_style();
-                let font_size = text_style.font_size.to_pixels(window.rem_size());
-                let line_height = window.line_height();
-                let max_h = line_height * (max_lines as f32);
-
-                let wrap_width = known_dimensions
-                    .width
-                    .or(match available_space.width {
-                        AvailableSpace::Definite(w) => Some(w),
-                        _ => None,
-                    })
-                    .map(|w| (w - px(2.0)).max(px(40.0)));
+                let resolved_w = known_dimensions.width.or(match available_space.width {
+                    AvailableSpace::Definite(w) => Some(w),
+                    _ => None,
+                });
+                let wrap_width = resolved_w.map(|w| (w - px(10.0)).max(px(40.0)));
 
                 let (display_text, runs, _) = {
                     let input = input_entity.read(cx);
@@ -929,7 +1058,7 @@ impl Element for TextInputElement {
                         input.marked_range.as_ref(),
                         input.text_color,
                         input.placeholder_color,
-                        text_style.font(),
+                        font.clone(),
                     )
                 };
 
@@ -937,19 +1066,15 @@ impl Element for TextInputElement {
                     .text_system()
                     .shape_text(display_text, font_size, &runs, wrap_width, None)
                     .map(|lines| {
-                        let sum = lines.iter().fold(px(0.0), |acc, l| acc + l.size(line_height).height);
+                        let sum = lines
+                            .iter()
+                            .fold(px(0.0), |acc, l| acc + l.size(line_height).height);
                         sum.max(line_height)
                     })
                     .unwrap_or(line_height);
 
                 let clamped_h = total_h.clamp(line_height, max_h);
-                let out_w = known_dimensions
-                    .width
-                    .or(match available_space.width {
-                        AvailableSpace::Definite(w) => Some(w),
-                        _ => None,
-                    })
-                    .unwrap_or(px(200.0));
+                let out_w = resolved_w.unwrap_or(px(200.0));
                 size(out_w, clamped_h)
             },
         );
@@ -988,7 +1113,7 @@ impl Element for TextInputElement {
         );
 
         if max_lines > 1 {
-            let wrap_width = (bounds.size.width - px(2.0)).max(px(40.0));
+            let wrap_width = (bounds.size.width - px(10.0)).max(px(40.0));
             let shaped_lines = window
                 .text_system()
                 .shape_text(display_text, font_size, &runs, Some(wrap_width), None)
@@ -1060,29 +1185,30 @@ impl Element for TextInputElement {
                         if sel_s < sel_e && sel_s <= abs_e {
                             let local_s = sel_s.saturating_sub(entry.para_start).min(rr.end);
                             let local_e = sel_e.saturating_sub(entry.para_start).min(rr.end);
-                            let x0 = entry
-                                .line
-                                .position_for_index(local_s, line_height)
-                                .map(|p| p.x)
-                                .unwrap_or(px(0.0));
-                            let x1 = if sel_e > abs_e {
-                                bounds.size.width
-                            } else {
-                                entry
-                                    .line
-                                    .position_for_index(local_e, line_height)
-                                    .map(|p| p.x)
-                                    .unwrap_or(bounds.size.width)
-                            };
-                            let ry = bounds.top()
-                                + entry.y_offset
-                                + line_height * (r_idx as f32)
-                                - next_scroll_y;
-                            if x1 > x0 {
+                            let row_start_x =
+                                f32::from(entry.line.unwrapped_layout.x_for_index(rr.start));
+                            let row_end_x =
+                                f32::from(entry.line.unwrapped_layout.x_for_index(rr.end));
+                            let sel_start_x =
+                                f32::from(entry.line.unwrapped_layout.x_for_index(local_s));
+                            let sel_end_x =
+                                f32::from(entry.line.unwrapped_layout.x_for_index(local_e));
+                            if let Some((x0, x1)) = compute_wrapped_row_selection_x(
+                                row_start_x,
+                                sel_start_x,
+                                sel_end_x,
+                                row_end_x,
+                                sel_e > abs_e,
+                                f32::from(bounds.size.width),
+                            ) {
+                                let ry = bounds.top()
+                                    + entry.y_offset
+                                    + line_height * (r_idx as f32)
+                                    - next_scroll_y;
                                 selections.push(fill(
                                     Bounds::new(
-                                        point(bounds.left() + x0, ry),
-                                        size(x1 - x0, line_height),
+                                        point(bounds.left() + px(x0), ry),
+                                        size(px(x1 - x0), line_height),
                                     ),
                                     color_alpha(0x3f79ba66),
                                 ));
@@ -1097,6 +1223,7 @@ impl Element for TextInputElement {
                 single_line: None,
                 wrapped_lines: entries,
                 line_height,
+                total_height: total_h,
                 cursor: cursor_quad,
                 selections,
                 scroll_x: px(0.0),
@@ -1172,6 +1299,7 @@ impl Element for TextInputElement {
             single_line: Some(shaped),
             wrapped_lines: Vec::new(),
             line_height,
+            total_height: line_height,
             cursor: cursor_quad,
             selections,
             scroll_x: next_scroll_x,
@@ -1189,7 +1317,21 @@ impl Element for TextInputElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let focus_handle = self.input.read(cx).focus_handle.clone();
+        let (focus_handle, max_lines, sb_dragging, prev_w) = {
+            let input = self.input.read(cx);
+            (
+                input.focus_handle.clone(),
+                input.max_lines,
+                input.scrollbar_dragging,
+                input.last_bounds.map(|b| b.size.width),
+            )
+        };
+        if max_lines > 1
+            && let Some(pw) = prev_w
+            && (pw - bounds.size.width).abs() > px(1.0)
+        {
+            window.request_animation_frame();
+        }
         window.handle_input(
             &focus_handle,
             ElementInputHandler::new(bounds, self.input.clone()),
@@ -1224,6 +1366,37 @@ impl Element for TextInputElement {
             if is_focused && let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);
             }
+            if max_lines > 1
+                && let Some((thumb_y, thumb_h)) = compute_scrollbar_geometry(
+                    f32::from(bounds.size.height),
+                    f32::from(prepaint.total_height),
+                    f32::from(prepaint.scroll_y),
+                )
+            {
+                let bar_x = bounds.right() - px(5.0);
+                window.paint_quad(gpui::PaintQuad {
+                    bounds: Bounds::new(
+                        point(bar_x, bounds.top() + px(2.0)),
+                        size(px(4.0), (bounds.size.height - px(4.0)).max(px(16.0))),
+                    ),
+                    corner_radii: Corners::all(px(2.0)),
+                    background: color_alpha(0xffffff18).into(),
+                    border_widths: Default::default(),
+                    border_color: Default::default(),
+                    border_style: Default::default(),
+                });
+                window.paint_quad(gpui::PaintQuad {
+                    bounds: Bounds::new(
+                        point(bar_x, bounds.top() + px(thumb_y)),
+                        size(px(4.0), px(thumb_h)),
+                    ),
+                    corner_radii: Corners::all(px(2.0)),
+                    background: color_alpha(if sb_dragging { 0xffffff99 } else { 0xffffff5c }).into(),
+                    border_widths: Default::default(),
+                    border_color: Default::default(),
+                    border_style: Default::default(),
+                });
+            }
         });
 
         let single = prepaint.single_line.take();
@@ -1232,6 +1405,7 @@ impl Element for TextInputElement {
             input.last_layout = single;
             input.last_wrapped = wrapped;
             input.last_line_height = lh;
+            input.last_content_height = prepaint.total_height;
             input.last_bounds = Some(bounds);
             input.scroll_x = prepaint.scroll_x;
             input.scroll_y = prepaint.scroll_y;
@@ -1252,12 +1426,16 @@ impl TextInput {
         cx: &mut gpui::Context<Self>,
     ) -> gpui::AnyElement {
         let lh = (self.font_size * 1.4).round();
+        let max_lines = self.max_lines;
         div()
             .key_context("PrismTextInput")
             .track_focus(&self.focus_handle)
             .cursor(CursorStyle::IBeam)
             .w_full()
             .min_w_0()
+            .flex()
+            .flex_col()
+            .when(max_lines > 1, |d| d.max_h(px(lh * (max_lines as f32))))
             .overflow_hidden()
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::backspace_word))
@@ -1326,5 +1504,44 @@ mod tests {
         assert_eq!(content_offset_to_display_offset(s, 13, false), 13);
         assert_eq!(display_offset_to_content_offset(s, 6, false), 6);
         assert_eq!(display_offset_to_content_offset(s, 99, false), s.len());
+    }
+
+    #[test]
+    fn wrapped_row_selection_highlights_every_selected_row() {
+        // Simulates a 4-row wrapped paragraph where selection spans backward from row 3
+        // (ending at x=680 on unwrapped line) back to row 0 (starting at x=40).
+        let row_bounds: [(f32, f32); 4] =
+            [(0.0, 200.0), (200.0, 400.0), (400.0, 600.0), (600.0, 750.0)];
+        let sel_abs: (f32, f32) = (40.0, 680.0);
+        let max_w: f32 = 240.0;
+
+        let mut spans = Vec::new();
+        for &(r_start, r_end) in &row_bounds {
+            let s = sel_abs.0.max(r_start);
+            let e = sel_abs.1.min(r_end);
+            let extends = sel_abs.1 > r_end;
+            let span = compute_wrapped_row_selection_x(r_start, s, e, r_end, extends, max_w);
+            spans.push(span);
+        }
+
+        assert_eq!(spans[0], Some((40.0, 206.0)));
+        assert_eq!(spans[1], Some((0.0, 206.0)));
+        assert_eq!(spans[2], Some((0.0, 206.0)));
+        assert_eq!(spans[3], Some((0.0, 80.0)));
+    }
+
+    #[test]
+    fn scrollbar_geometry_scales_and_clamps_thumb() {
+        assert_eq!(compute_scrollbar_geometry(120.0, 120.0, 0.0), None);
+        assert_eq!(compute_scrollbar_geometry(120.0, 80.0, 0.0), None);
+        let (y_top, h) = compute_scrollbar_geometry(120.0, 360.0, 0.0).unwrap();
+        assert!((y_top - 2.0).abs() < 1e-4);
+        assert!(h >= 20.0 && h < 116.0);
+        let (y_bot, h_bot) = compute_scrollbar_geometry(120.0, 360.0, 999.0).unwrap();
+        assert!((h - h_bot).abs() < 1e-4);
+        assert!((y_bot + h_bot - 118.0).abs() < 1e-4);
+        // Tiny minimum thumb clamping for very long prompts
+        let (_, h_min) = compute_scrollbar_geometry(100.0, 10_000.0, 50.0).unwrap();
+        assert_eq!(h_min, 20.0);
     }
 }

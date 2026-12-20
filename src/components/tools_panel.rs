@@ -108,22 +108,30 @@ pub fn render_tools_panel(
     comment_search_input: &Entity<TextInput>,
     comment_draft_input: &Entity<TextInput>,
     show_add_comment: bool,
+    show_ai_debug: bool,
     diagnostics: &[DiagnosticItem],
     ai_debug: &AiDebugViewState<'_>,
     scroller: SmoothScrollHandle,
     actions: ToolsPanelActions,
 ) -> Div {
     let on_select_tab = actions.on_select_tab;
-    let tab_items = [
+    let mut tab_items = vec![
         (ToolsTab::ProjectInfo, "Info"),
         (ToolsTab::AtsScore, "ATS"),
         (ToolsTab::Versions, "Versions"),
         (ToolsTab::Comments, "Comments"),
         (ToolsTab::Logs, "Logs"),
-        (ToolsTab::AiDebug, "AI Debug"),
     ];
+    if show_ai_debug {
+        tab_items.push((ToolsTab::AiDebug, "AI Debug"));
+    }
+    let effective_tab = if !show_ai_debug && active_tab == ToolsTab::AiDebug {
+        ToolsTab::ProjectInfo
+    } else {
+        active_tab
+    };
 
-    let body: Div = match active_tab {
+    let body: Div = match effective_tab {
         ToolsTab::ProjectInfo => render_project_info(stats),
         ToolsTab::AtsScore => render_ats_score(ats_report, ats_jd_input, actions.on_improve_ats_ai),
         ToolsTab::Versions => render_versions(
@@ -183,7 +191,7 @@ pub fn render_tools_panel(
                 .border_b_1()
                 .border_color(color(BORDER_DIVIDER))
                 .children(tab_items.into_iter().enumerate().map(|(idx, (tab, label))| {
-                    let is_active = tab == active_tab;
+                    let is_active = tab == effective_tab;
                     let cb = on_select_tab.clone();
                     div()
                         .id(("tools-tab", idx))
@@ -236,7 +244,7 @@ pub fn render_tools_panel(
                 "tools-body",
                 scroller,
                 div().w_full().child(anim::slide_up_fade(
-                    ("tools-body-anim", active_tab as usize),
+                    ("tools-body-anim", effective_tab as usize),
                     160,
                     8.0,
                     body,
@@ -1773,9 +1781,9 @@ fn render_ai_debug(
                         .text_size(px(11.0))
                         .text_color(color(TEXT_SECONDARY))
                         .child(format!(
-                            "{} ({})",
+                            "{} ({} reasoning)",
                             tr.model,
-                            if tr.fast_mode { "Fast mode" } else { "Reason mode" }
+                            tr.reasoning_level.label()
                         )),
                 )
                 // Segmented waterfall bar

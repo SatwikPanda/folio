@@ -3,9 +3,10 @@ use std::sync::{Arc, Mutex};
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 
-use crate::models::{AiProvider, ChatRole};
+use crate::models::{AiProvider, AiReasoningLevel, ChatRole};
 
 const MAX_DOC_CONTEXT_BYTES: usize = 48_000;
+const MAX_ATTACHMENT_TEXT_BYTES: usize = 24_000;
 const MAX_CHUNK_LOG_ENTRIES: usize = 64;
 const MAX_RAW_EXCERPT_BYTES: usize = 4096;
 const MAX_STREAM_PREVIEW_BYTES: usize = 2048;
@@ -79,6 +80,47 @@ pub struct AiDocumentContext {
 }
 
 #[derive(Debug, Clone)]
+pub enum AiAttachmentContent {
+    Text(String),
+    Binary {
+        mime_type: String,
+        base64_data: String,
+    },
+}
+
+#[derive(Debug, Clone)]
+pub struct AiRequestAttachment {
+    pub name: String,
+    pub content: AiAttachmentContent,
+}
+
+pub fn base64_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0usize;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        let n = ((b0 as u32) << 16) | ((b1 as u32) << 8) | (b2 as u32);
+        out.push(TABLE[((n >> 18) & 0x3f) as usize] as char);
+        out.push(TABLE[((n >> 12) & 0x3f) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[((n >> 6) & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(n & 0x3f) as usize] as char);
+        } else {
+            out.push('=');
+        }
+        i += 3;
+    }
+    out
+}
+
+#[derive(Debug, Clone)]
 pub struct AiChatRequest {
     pub provider: AiProvider,
     pub base_url: String,
@@ -89,8 +131,8 @@ pub struct AiChatRequest {
     pub system_prompt: String,
     pub document_context: Option<AiDocumentContext>,
     pub history: Vec<(ChatRole, String)>,
-    /// When `true` ("Fast" mode), minimizes provider reasoning/thinking overhead for low TTFT.
-    pub fast_mode: bool,
+    pub reasoning_level: AiReasoningLevel,
+    pub attachments: Vec<AiRequestAttachment>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -147,7 +189,7 @@ pub struct AiDebugTrace {
     /// Full endpoint URL WITHOUT any API key or secret query params.
     pub endpoint_url: String,
     pub http_protocol: String,
-    pub fast_mode: bool,
+    pub reasoning_level: AiReasoningLevel,
     pub streaming: bool,
     pub request_bytes: usize,
     pub prompt_preview: String,
@@ -183,7 +225,7 @@ impl AiDebugTrace {
         model: impl Into<String>,
         endpoint_url: impl Into<String>,
         http_protocol: impl Into<String>,
-        fast_mode: bool,
+        reasoning_level: AiReasoningLevel,
         streaming: bool,
         prompt_preview: impl Into<String>,
         request_bytes: usize,
@@ -200,7 +242,7 @@ impl AiDebugTrace {
             model: model.into(),
             endpoint_url: endpoint_url.into(),
             http_protocol: http_protocol.into(),
-            fast_mode,
+            reasoning_level,
             streaming,
             request_bytes,
             prompt_preview: prompt_short,
@@ -331,10 +373,10 @@ impl AiDebugTrace {
         ));
         out.push_str(&format!("Source: {}\n", self.source));
         out.push_str(&format!(
-            "Provider: {} | Model: {} | Mode: {}\n",
+            "Provider: {} | Model: {} | Reasoning: {}\n",
             self.provider.label(),
             self.model,
-            if self.fast_mode { "Fast" } else { "Reason" }
+            self.reasoning_level.label()
         ));
         out.push_str(&format!(
             "Endpoint: {} ({}, streaming={})\n",
@@ -474,8 +516,33 @@ pub fn next_ai_trace_id() -> u64 {
     NEXT_TRACE_ID.fetch_add(1, Ordering::Relaxed)
 }
 
+fn redact_large_payload_fields(v: &mut Value) {
+    match v {
+        Value::Object(map) => {
+            for (k, val) in map.iter_mut() {
+                if matches!(k.as_str(), "data" | "url" | "file_data")
+                    && let Value::String(s) = val
+                    && s.len() > 256
+                {
+                    *s = format!("<base64 omitted ({} chars)>", s.len());
+                    continue;
+                }
+                redact_large_payload_fields(val);
+            }
+        }
+        Value::Array(arr) => {
+            for item in arr.iter_mut() {
+                redact_large_payload_fields(item);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn sanitize_payload_for_debug(payload: &Value) -> String {
-    let pretty = serde_json::to_string_pretty(payload).unwrap_or_default();
+    let mut cloned = payload.clone();
+    redact_large_payload_fields(&mut cloned);
+    let pretty = serde_json::to_string_pretty(&cloned).unwrap_or_default();
     truncate_utf8_prefix(&pretty, 3000).to_string()
 }
 
@@ -631,28 +698,55 @@ fn build_system_instruction(req: &AiChatRequest) -> String {
         sections.push(ctx);
     }
 
+    for att in &req.attachments {
+        if let AiAttachmentContent::Text(text) = &att.content {
+            let clipped = truncate_utf8_prefix(text, MAX_ATTACHMENT_TEXT_BYTES);
+            let mut block = format!("Attached context file: {}\n```\n{clipped}", att.name);
+            if clipped.len() < text.len() {
+                block.push_str("\n% ... (truncated)");
+            }
+            block.push_str("\n```");
+            sections.push(block);
+        }
+    }
+
     sections.join("\n\n")
 }
 
-fn apply_fast_gemini_thinking_config(model: &str, fast_mode: bool, gen_cfg: &mut Value) {
+fn apply_gemini_thinking_config(model: &str, level: AiReasoningLevel, gen_cfg: &mut Value) {
     let lower = model.trim().to_ascii_lowercase();
     if lower.starts_with("gemini-2.5-") {
-        let budget = if fast_mode {
-            if lower.contains("pro") { 128 } else { 0 }
-        } else {
-            1024
+        let budget = match level {
+            AiReasoningLevel::Low => {
+                if lower.contains("pro") {
+                    128
+                } else {
+                    0
+                }
+            }
+            AiReasoningLevel::Medium => 1024,
+            AiReasoningLevel::High => 4096,
+            AiReasoningLevel::ExtraHigh => 12288,
         };
         gen_cfg["thinkingConfig"] = json!({ "thinkingBudget": budget });
-    } else if lower.starts_with("gemini-3") && !fast_mode {
-        gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "medium" });
+    } else if lower.starts_with("gemini-3") || lower.starts_with("gemini-4") {
+        // Note: Do NOT send `thinkingConfig: { "thinkingLevel": "low" }` on Gemini 3/4 Low;
+        // live wire diagnostics showed Google's v1beta backend stalls/times out (WinHTTP 12002)
+        // when `thinkingLevel: "low"` is forced, whereas omitting it streams HTTP 200 quickly.
+        match level {
+            AiReasoningLevel::Low => {}
+            AiReasoningLevel::Medium => {
+                gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "medium" });
+            }
+            AiReasoningLevel::High | AiReasoningLevel::ExtraHigh => {
+                gen_cfg["thinkingConfig"] = json!({ "thinkingLevel": "high" });
+            }
+        }
     }
-    // Note: Do NOT send `thinkingConfig: { "thinkingLevel": "low" }` on Gemini 4 / Fast mode;
-    // live wire diagnostics showed Google's v1beta backend stalls/times out (WinHTTP 12002)
-    // when `thinkingLevel: "low"` is forced, whereas omitting it streams HTTP 200 in 0.5-2.5s.
 }
 
 pub fn build_gemini_request_body_ex(req: &AiChatRequest, json_mode: bool) -> Value {
-    let contents: Vec<Value> = req
+    let mut contents: Vec<Value> = req
         .history
         .iter()
         .filter(|(_, text)| !text.trim().is_empty())
@@ -668,6 +762,31 @@ pub fn build_gemini_request_body_ex(req: &AiChatRequest, json_mode: bool) -> Val
         })
         .collect();
 
+    let binary_atts: Vec<(&str, &str, &str)> = req
+        .attachments
+        .iter()
+        .filter_map(|att| match &att.content {
+            AiAttachmentContent::Binary {
+                mime_type,
+                base64_data,
+            } => Some((att.name.as_str(), mime_type.as_str(), base64_data.as_str())),
+            AiAttachmentContent::Text(_) => None,
+        })
+        .collect();
+    if !binary_atts.is_empty()
+        && let Some(last_user) = contents.iter_mut().rev().find(|c| c["role"] == "user")
+        && let Some(parts) = last_user["parts"].as_array_mut()
+    {
+        for (_name, mime_type, base64_data) in binary_atts {
+            parts.push(json!({
+                "inline_data": {
+                    "mime_type": mime_type,
+                    "data": base64_data
+                }
+            }));
+        }
+    }
+
     let sys_text = build_system_instruction(req);
     let mut gen_cfg = json!({
         "temperature": req.temperature.clamp(0.0, 2.0)
@@ -675,7 +794,7 @@ pub fn build_gemini_request_body_ex(req: &AiChatRequest, json_mode: bool) -> Val
     if let Some(max_tok) = req.max_tokens {
         gen_cfg["maxOutputTokens"] = json!(max_tok);
     }
-    apply_fast_gemini_thinking_config(&req.model, req.fast_mode, &mut gen_cfg);
+    apply_gemini_thinking_config(&req.model, req.reasoning_level, &mut gen_cfg);
     if json_mode {
         gen_cfg["responseMimeType"] = json!("application/json");
     }
@@ -731,16 +850,54 @@ pub fn build_openai_request_body_ex(req: &AiChatRequest, model: &str, json_mode:
         }));
     }
 
+    let binary_atts: Vec<(&str, &str, &str)> = req
+        .attachments
+        .iter()
+        .filter_map(|att| match &att.content {
+            AiAttachmentContent::Binary {
+                mime_type,
+                base64_data,
+            } => Some((att.name.as_str(), mime_type.as_str(), base64_data.as_str())),
+            AiAttachmentContent::Text(_) => None,
+        })
+        .collect();
+    if !binary_atts.is_empty()
+        && let Some(last_user) = messages.iter_mut().rev().find(|m| m["role"] == "user")
+    {
+        let text = last_user["content"].as_str().unwrap_or_default().to_string();
+        let mut content_blocks = vec![json!({ "type": "text", "text": text })];
+        for (name, mime_type, base64_data) in binary_atts {
+            if mime_type.starts_with("image/") {
+                content_blocks.push(json!({
+                    "type": "image_url",
+                    "image_url": {
+                        "url": format!("data:{mime_type};base64,{base64_data}")
+                    }
+                }));
+            } else if mime_type == "application/pdf" {
+                content_blocks.push(json!({
+                    "type": "file",
+                    "file": {
+                        "filename": name,
+                        "file_data": format!("data:{mime_type};base64,{base64_data}")
+                    }
+                }));
+            }
+        }
+        last_user["content"] = Value::Array(content_blocks);
+    }
+
     let mut body = json!({
         "model": model,
         "messages": messages,
     });
     if is_openai_reasoning_model(model) {
-        if req.fast_mode {
-            body["reasoning_effort"] = json!("low");
-        } else {
-            body["reasoning_effort"] = json!("medium");
-        }
+        let effort = match req.reasoning_level {
+            AiReasoningLevel::Low => "low",
+            AiReasoningLevel::Medium => "medium",
+            AiReasoningLevel::High | AiReasoningLevel::ExtraHigh => "high",
+        };
+        body["reasoning_effort"] = json!(effort);
         if let Some(max_tok) = req.max_tokens {
             body["max_completion_tokens"] = json!(max_tok);
         }
@@ -785,9 +942,52 @@ pub fn build_anthropic_request_body(req: &AiChatRequest, model: &str) -> Value {
         normalized.push((api_role, trimmed.to_string()));
     }
 
+    let binary_atts: Vec<(&str, &str, &str)> = req
+        .attachments
+        .iter()
+        .filter_map(|att| match &att.content {
+            AiAttachmentContent::Binary {
+                mime_type,
+                base64_data,
+            } => Some((att.name.as_str(), mime_type.as_str(), base64_data.as_str())),
+            AiAttachmentContent::Text(_) => None,
+        })
+        .collect();
+
+    let last_user_idx = normalized.iter().rposition(|(role, _)| *role == "user");
     let messages: Vec<Value> = normalized
         .into_iter()
-        .map(|(role, content)| json!({ "role": role, "content": content }))
+        .enumerate()
+        .map(|(idx, (role, content))| {
+            if !binary_atts.is_empty() && Some(idx) == last_user_idx {
+                let mut blocks: Vec<Value> = Vec::with_capacity(binary_atts.len() + 1);
+                for (_name, mime_type, base64_data) in &binary_atts {
+                    if mime_type.starts_with("image/") {
+                        blocks.push(json!({
+                            "type": "image",
+                            "source": {
+                                "type": "base64",
+                                "media_type": mime_type,
+                                "data": base64_data
+                            }
+                        }));
+                    } else if *mime_type == "application/pdf" {
+                        blocks.push(json!({
+                            "type": "document",
+                            "source": {
+                                "type": "base64",
+                                "media_type": "application/pdf",
+                                "data": base64_data
+                            }
+                        }));
+                    }
+                }
+                blocks.push(json!({ "type": "text", "text": content }));
+                json!({ "role": role, "content": blocks })
+            } else {
+                json!({ "role": role, "content": content })
+            }
+        })
         .collect();
 
     let mut body = json!({
@@ -1227,7 +1427,7 @@ fn execute_streaming_ai_request(
         } else {
             "HTTP/2".to_string()
         };
-        t.fast_mode = req.fast_mode;
+        t.reasoning_level = req.reasoning_level;
         t.streaming = true;
         t.request_bytes = body_bytes.len();
         t.request_payload_sanitized = sanitized_payload;
@@ -1535,7 +1735,8 @@ pub fn probe_model_stream_benchmark(
         system_prompt: String::new(),
         document_context: None,
         history: vec![(ChatRole::User, "Reply with OK in one word.".to_string())],
-        fast_mode: true,
+        reasoning_level: AiReasoningLevel::Low,
+        attachments: Vec::new(),
     };
     let trace = Arc::new(Mutex::new(AiDebugTrace::new(
         next_ai_trace_id(),
@@ -1544,7 +1745,7 @@ pub fn probe_model_stream_benchmark(
         model,
         "",
         if prefer_http1 { "HTTP/1.1" } else { "HTTP/2" },
-        true,
+        AiReasoningLevel::Low,
         true,
         "Reply with OK in one word.",
         0,
@@ -1958,7 +2159,8 @@ pub fn test_ai_connection(
         system_prompt: String::new(),
         document_context: None,
         history: vec![(ChatRole::User, "Reply with OK.".to_string())],
-        fast_mode: true,
+        reasoning_level: AiReasoningLevel::Low,
+        attachments: Vec::new(),
     };
     let (parsed, full_path, headers) =
         resolve_endpoint_and_headers(provider, base_url, &clean_model, api_key)?;
@@ -2518,7 +2720,8 @@ mod tests {
                 (ChatRole::Assistant, "Looks clear.".to_string()),
                 (ChatRole::User, "Improve flow".to_string()),
             ],
-            fast_mode: true,
+            reasoning_level: AiReasoningLevel::Low,
+            attachments: Vec::new(),
         };
 
         let body = build_gemini_request_body(&req);
@@ -2549,7 +2752,8 @@ mod tests {
             system_prompt: "".to_string(),
             document_context: None,
             history: vec![(ChatRole::User, "Hi".to_string())],
-            fast_mode: true,
+            reasoning_level: AiReasoningLevel::Low,
+            attachments: Vec::new(),
         };
         let oa = build_openai_request_body(&req, "deepseek/deepseek-chat");
         assert_eq!(oa["model"], "deepseek/deepseek-chat");
@@ -2716,7 +2920,8 @@ mod tests {
                 (ChatRole::User, "Part 1".to_string()),
                 (ChatRole::User, "Part 2".to_string()),
             ],
-            fast_mode: true,
+            reasoning_level: AiReasoningLevel::Low,
+            attachments: Vec::new(),
         };
         let o3 = build_openai_request_body(&req, "o3-mini");
         assert!(o3.get("temperature").is_none());
@@ -2793,7 +2998,8 @@ mod tests {
             system_prompt: String::new(),
             document_context: None,
             history: vec![(ChatRole::User, "Fix typo".to_string())],
-            fast_mode: true,
+            reasoning_level: AiReasoningLevel::Low,
+            attachments: Vec::new(),
         };
         let body = build_gemini_request_body_ex(&req, true);
         assert_eq!(body["generationConfig"]["responseMimeType"], "application/json");
@@ -2818,7 +3024,8 @@ mod tests {
                 selection_context: Some((3, 3, r"\item Helped with API.".to_string())),
             }),
             history: vec![(ChatRole::User, "Polish selection".to_string())],
-            fast_mode: true,
+            reasoning_level: AiReasoningLevel::Low,
+            attachments: Vec::new(),
         };
         let payload = build_gemini_request_body_ex(&req, true);
         let sanitized = sanitize_payload_for_debug(&payload);
@@ -2832,7 +3039,7 @@ mod tests {
             "gemini-3.5-flash-lite",
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:streamGenerateContent?alt=sse",
             "HTTP/2",
-            true,
+            AiReasoningLevel::Low,
             true,
             "Polish selection",
             128,
@@ -2852,17 +3059,112 @@ mod tests {
         assert!(report.contains("TTFT"));
         assert!(trace.status_summary(920).contains("0.9s"));
 
-        // Reason mode uses higher thinking budget / medium level.
+        // Higher reasoning levels map to higher Gemini 2.5 thinking budgets.
         let mut reason_req = req.clone();
-        reason_req.fast_mode = false;
+        reason_req.reasoning_level = AiReasoningLevel::Medium;
         reason_req.model = "gemini-2.5-flash".to_string();
         let reason_body = build_gemini_request_body_ex(&reason_req, false);
         assert_eq!(reason_body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 1024);
+
+        reason_req.reasoning_level = AiReasoningLevel::High;
+        let high_body = build_gemini_request_body_ex(&reason_req, false);
+        assert_eq!(high_body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 4096);
+
+        reason_req.reasoning_level = AiReasoningLevel::ExtraHigh;
+        let xhigh_body = build_gemini_request_body_ex(&reason_req, false);
+        assert_eq!(xhigh_body["generationConfig"]["thinkingConfig"]["thinkingBudget"], 12288);
 
         let token = AiCancelToken::new();
         assert!(!token.is_cancelled());
         token.cancel();
         assert!(token.is_cancelled());
+    }
+
+    #[test]
+    fn base64_encode_matches_rfc4648_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn multimodal_attachments_serialize_for_all_providers() {
+        let req = AiChatRequest {
+            provider: AiProvider::Gemini,
+            base_url: AiProvider::Gemini.default_base_url().to_string(),
+            api_key: None,
+            model: "gemini-3-flash-preview".to_string(),
+            temperature: 0.3,
+            max_tokens: None,
+            system_prompt: String::new(),
+            document_context: None,
+            history: vec![(ChatRole::User, "Summarize attachments".to_string())],
+            reasoning_level: AiReasoningLevel::High,
+            attachments: vec![
+                AiRequestAttachment {
+                    name: "notes.txt".to_string(),
+                    content: AiAttachmentContent::Text("Important note".to_string()),
+                },
+                AiRequestAttachment {
+                    name: "chart.png".to_string(),
+                    content: AiAttachmentContent::Binary {
+                        mime_type: "image/png".to_string(),
+                        base64_data: "QUJD".to_string(),
+                    },
+                },
+                AiRequestAttachment {
+                    name: "spec.pdf".to_string(),
+                    content: AiAttachmentContent::Binary {
+                        mime_type: "application/pdf".to_string(),
+                        base64_data: "UERG".to_string(),
+                    },
+                },
+            ],
+        };
+
+        let gem = build_gemini_request_body(&req);
+        assert!(
+            gem["systemInstruction"]["parts"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("Important note")
+        );
+        assert_eq!(gem["generationConfig"]["thinkingConfig"]["thinkingLevel"], "high");
+        let gem_parts = gem["contents"][0]["parts"].as_array().unwrap();
+        assert_eq!(gem_parts.len(), 3);
+        assert_eq!(gem_parts[1]["inline_data"]["mime_type"], "image/png");
+        assert_eq!(gem_parts[2]["inline_data"]["mime_type"], "application/pdf");
+
+        let oa = build_openai_request_body(&req, "gpt-5");
+        assert_eq!(oa["reasoning_effort"], "high");
+        let oa_blocks = oa["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(oa_blocks[0]["type"], "text");
+        assert_eq!(oa_blocks[1]["type"], "image_url");
+        assert_eq!(oa_blocks[2]["type"], "file");
+
+        let ant = build_anthropic_request_body(&req, "claude-sonnet-4-20250514");
+        let ant_blocks = ant["messages"][0]["content"].as_array().unwrap();
+        assert_eq!(ant_blocks[0]["type"], "image");
+        assert_eq!(ant_blocks[1]["type"], "document");
+        assert_eq!(ant_blocks[2]["type"], "text");
+
+        // Sanitizer redacts huge base64 blobs
+        let big = "A".repeat(400);
+        let red_req = AiChatRequest {
+            attachments: vec![AiRequestAttachment {
+                name: "big.png".to_string(),
+                content: AiAttachmentContent::Binary {
+                    mime_type: "image/png".to_string(),
+                    base64_data: big.clone(),
+                },
+            }],
+            ..req
+        };
+        let sanitized = sanitize_payload_for_debug(&build_gemini_request_body(&red_req));
+        assert!(!sanitized.contains(&big));
+        assert!(sanitized.contains("base64 omitted"));
     }
 
     #[test]
@@ -3030,7 +3332,8 @@ mod tests {
                 ChatRole::User,
                 "Rewrite the single bullet point to start with a strong action verb like Engineered.".to_string(),
             )],
-            fast_mode: true,
+            reasoning_level: AiReasoningLevel::Low,
+            attachments: Vec::new(),
         };
 
         let mut ttft_ms: Option<u64> = None;

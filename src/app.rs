@@ -15,10 +15,11 @@ use gpui::{
 use uuid::Uuid;
 
 use crate::services::ai::{
-    AiCancelToken, AiChatRequest, AiDebugTrace, AiDocumentContext, AiModelBenchmarkRow,
-    AiRequestPhase, DiscoveredModel, fetch_available_models, next_ai_trace_id, parse_http_url,
-    probe_model_stream_benchmark, send_ai_chat_streaming_traced,
-    send_ai_latex_edit_streaming_traced, test_ai_connection, validate_model_name,
+    AiAttachmentContent, AiCancelToken, AiChatRequest, AiDebugTrace, AiDocumentContext,
+    AiModelBenchmarkRow, AiRequestAttachment, AiRequestPhase, DiscoveredModel, base64_encode,
+    fetch_available_models, next_ai_trace_id, parse_http_url, probe_model_stream_benchmark,
+    send_ai_chat_streaming_traced, send_ai_latex_edit_streaming_traced, test_ai_connection,
+    validate_model_name,
 };
 use crate::components::ai_dock::{AiComposerState, AiDockPopover, AiModelOption};
 use crate::ui::anim;
@@ -45,10 +46,10 @@ use crate::latex::diff::{
 use crate::latex::parser::{DocBlock, compute_stats, lint_latex, parse_outline};
 use crate::latex::source_sync::{build_safe_latex_replacement, find_editable_latex_range};
 use crate::models::{
-    AiProvider, AppSettings, ChatMessage, ChatRole, ChatThread, CommentFilter, CommentItem,
-    DiagnosticItem, DiagnosticSeverity, DocumentStats, OpenTab, OutlineEntry, PageSize,
-    PreviewLayout, ProjectData, ProjectSummary, SidebarTab, SortField, TexEngine, ToolsTab,
-    ViewMode, ZoomLevel, is_image_file,
+    AiContextAttachment, AiProvider, AiReasoningLevel, AppSettings, AttachmentKind, ChatMessage,
+    ChatRole, ChatThread, CommentFilter, CommentItem, DiagnosticItem, DiagnosticSeverity,
+    DocumentStats, OpenTab, OutlineEntry, PageSize, PreviewLayout, ProjectData, ProjectSummary,
+    SidebarTab, SortField, TexEngine, ToolsTab, ViewMode, ZoomLevel, is_image_file,
 };
 use crate::services::storage::LocalStorage;
 use crate::ui::theme::{
@@ -322,7 +323,19 @@ pub struct WorkspaceState {
     pub ai_streaming_chat_preview: String,
     pub ai_request_started_at: Option<Instant>,
     pub ai_cancel_token: Option<AiCancelToken>,
-    pub ai_fast_mode: bool,
+    pub ai_reasoning_level: AiReasoningLevel,
+    pub ai_reasoning_prev_frac: f32,
+    pub ai_reasoning_drag_frac: Option<f32>,
+    pub ai_reasoning_anim_seq: u64,
+    pub ai_reasoning_slider_bounds: Rc<Cell<[f32; 2]>>,
+    pub dragging_reasoning_slider: bool,
+    pub ai_attached_files: Vec<AiContextAttachment>,
+    pub ai_dock_bounds: Rc<Cell<gpui::Bounds<gpui::Pixels>>>,
+    pub ai_dock_drag_hover: bool,
+    pub ai_dock_drag_count: usize,
+    pub ai_dock_drag_blur: Option<Arc<RenderImage>>,
+    pub _ai_dock_drag_blur_task: Option<Task<()>>,
+    pub _ai_attach_picker_task: Option<Task<()>>,
     pub ai_attach_file: bool,
     pub ai_attach_diagnostics: bool,
     pub ai_dock_popover: Option<AiDockPopover>,
@@ -381,6 +394,7 @@ pub struct WorkspaceState {
     pub _ai_edit_task: Option<Task<()>>,
     pub voice_state: crate::components::ai_dock::VoiceInputState,
     pub voice_target_is_chat_tab: bool,
+    pub ai_glow_state: Rc<RefCell<crate::components::ai_dock::AiGlowAnimState>>,
     pub voice_recorder: Option<Arc<crate::services::voice::AudioRecorder>>,
     pub voice_live_stop: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub voice_live_session: Option<Arc<std::sync::Mutex<LiveVoiceSession>>>,
@@ -1161,7 +1175,11 @@ impl PrismApp {
         }
         let wrap_default = self.settings.default_word_wrap;
         let blur_default = self.settings.editor_progressive_blur;
+        let show_diag = self.settings.show_diagnostics;
         if let AppScreen::Workspace(w) = &mut self.screen {
+            if !show_diag && w.tools_tab == ToolsTab::AiDebug {
+                w.tools_tab = ToolsTab::ProjectInfo;
+            }
             w.editor.update(cx, |ed, cx| {
                 ed.set_word_wrap(wrap_default, cx);
                 ed.set_progressive_blur_enabled(blur_default, cx);
@@ -1901,7 +1919,19 @@ impl PrismApp {
             ai_streaming_chat_preview: String::new(),
             ai_request_started_at: None,
             ai_cancel_token: None,
-            ai_fast_mode: true,
+            ai_reasoning_level: AiReasoningLevel::Medium,
+            ai_reasoning_prev_frac: 1.0 / 3.0,
+            ai_reasoning_drag_frac: None,
+            ai_reasoning_anim_seq: 0,
+            ai_reasoning_slider_bounds: Rc::new(Cell::new([0.0, 0.0])),
+            dragging_reasoning_slider: false,
+            ai_attached_files: Vec::new(),
+            ai_dock_bounds: Rc::new(Cell::new(gpui::Bounds::default())),
+            ai_dock_drag_hover: false,
+            ai_dock_drag_count: 0,
+            ai_dock_drag_blur: None,
+            _ai_dock_drag_blur_task: None,
+            _ai_attach_picker_task: None,
             ai_attach_file: true,
             ai_attach_diagnostics: true,
             ai_dock_popover: None,
@@ -1973,6 +2003,7 @@ impl PrismApp {
             _ai_edit_task: None,
             voice_state: crate::components::ai_dock::VoiceInputState::Idle,
             voice_target_is_chat_tab: false,
+            ai_glow_state: Rc::new(RefCell::new(Default::default())),
             voice_recorder: None,
             voice_live_stop: None,
             voice_live_session: None,
@@ -2592,17 +2623,316 @@ impl PrismApp {
     }
 
     pub fn submit_dock_prompt(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        let prompt = match &self.screen {
-            AppScreen::Workspace(w) => w.dock_input.read(cx).text().trim().to_string(),
+        let (prompt, has_atts) = match &self.screen {
+            AppScreen::Workspace(w) => (
+                w.dock_input.read(cx).text().trim().to_string(),
+                !w.ai_attached_files.is_empty(),
+            ),
             _ => return,
         };
-        if prompt.is_empty() {
+        if prompt.is_empty() && !has_atts {
             return;
         }
+        let effective_prompt = if prompt.is_empty() {
+            "Use the attached files as context and propose helpful edits.".to_string()
+        } else {
+            prompt
+        };
         if let AppScreen::Workspace(w) = &mut self.screen {
             w.dock_input.update(cx, |ti, cx| ti.clear(cx));
         }
-        self.submit_inline_latex_edit(&prompt, None, cx);
+        self.submit_inline_latex_edit(&effective_prompt, None, cx);
+    }
+
+    pub fn begin_reasoning_slider_drag(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let [track_x, track_w] = w.ai_reasoning_slider_bounds.get();
+        let frac = crate::components::ai_dock::reasoning_slider_frac_from_x(
+            mouse_x, track_x, track_w,
+        );
+        w.dragging_reasoning_slider = true;
+        w.ai_reasoning_drag_frac = Some(frac);
+        w.ai_reasoning_level = AiReasoningLevel::from_index((frac * 3.0).round() as usize);
+        cx.notify();
+    }
+
+    pub fn drag_reasoning_slider(&mut self, mouse_x: f32, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        if !w.dragging_reasoning_slider {
+            return;
+        }
+        let [track_x, track_w] = w.ai_reasoning_slider_bounds.get();
+        let frac = crate::components::ai_dock::reasoning_slider_frac_from_x(
+            mouse_x, track_x, track_w,
+        );
+        w.ai_reasoning_drag_frac = Some(frac);
+        w.ai_reasoning_level = AiReasoningLevel::from_index((frac * 3.0).round() as usize);
+        cx.notify();
+    }
+
+    pub fn end_reasoning_slider_drag(&mut self, cx: &mut Context<Self>) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        if !w.dragging_reasoning_slider {
+            return;
+        }
+        w.dragging_reasoning_slider = false;
+        w.ai_reasoning_prev_frac = w
+            .ai_reasoning_drag_frac
+            .take()
+            .unwrap_or_else(|| w.ai_reasoning_level.index() as f32 / 3.0);
+        w.ai_reasoning_anim_seq = w.ai_reasoning_anim_seq.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn pick_ai_context_files(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Select files for AI context".into()),
+        });
+        let task = cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                this.attach_external_files_to_ai(&paths, cx);
+            });
+        });
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w._ai_attach_picker_task = Some(task);
+        }
+    }
+
+    pub fn attach_external_files_to_ai(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
+        const MAX_AI_ATTACHMENTS: usize = 12;
+        let mut added = 0usize;
+        let mut skipped_limit = false;
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            for p in paths {
+                if !p.is_file() {
+                    continue;
+                }
+                if w.ai_attached_files.len() >= MAX_AI_ATTACHMENTS {
+                    skipped_limit = true;
+                    break;
+                }
+                let id = format!("ext:{}", p.to_string_lossy().to_ascii_lowercase());
+                if w.ai_attached_files.iter().any(|a| a.id == id) {
+                    continue;
+                }
+                let display_name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("attachment")
+                    .to_string();
+                let (kind, mime) = AttachmentKind::from_path(p);
+                w.ai_attached_files.push(AiContextAttachment {
+                    id,
+                    display_name,
+                    path: p.clone(),
+                    project_rel_path: None,
+                    kind,
+                    mime_type: mime.to_string(),
+                });
+                added += 1;
+            }
+        }
+        if added > 0 {
+            let msg = if added == 1 {
+                "Attached 1 file as AI context".to_string()
+            } else {
+                format!("Attached {added} files as AI context")
+            };
+            self.show_toast(msg, cx);
+            cx.notify();
+        } else if skipped_limit {
+            self.show_toast("Maximum 12 context files attached", cx);
+        }
+    }
+
+    pub fn attach_project_file_to_ai(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        const MAX_AI_ATTACHMENTS: usize = 12;
+        let pid = match &self.screen {
+            AppScreen::Workspace(w) => w.project.summary.id.clone(),
+            _ => return,
+        };
+        let full_path = self.storage.project_dir(&pid).join(&rel_path);
+        let mut added = false;
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            let id = format!("proj:{rel_path}");
+            if w.ai_attached_files.iter().any(|a| a.id == id) {
+                return;
+            }
+            if w.ai_attached_files.len() >= MAX_AI_ATTACHMENTS {
+                self.show_toast("Maximum 12 context files attached", cx);
+                return;
+            }
+            let display_name = std::path::Path::new(&rel_path)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(&rel_path)
+                .to_string();
+            let (kind, mime) = AttachmentKind::from_path(&full_path);
+            w.ai_attached_files.push(AiContextAttachment {
+                id,
+                display_name,
+                path: full_path,
+                project_rel_path: Some(rel_path),
+                kind,
+                mime_type: mime.to_string(),
+            });
+            added = true;
+        }
+        if added {
+            self.show_toast("Added project file to AI context", cx);
+            cx.notify();
+        }
+    }
+
+    pub fn toggle_project_file_ai_context(&mut self, rel_path: String, cx: &mut Context<Self>) {
+        let already = match &self.screen {
+            AppScreen::Workspace(w) => w
+                .ai_attached_files
+                .iter()
+                .any(|a| a.project_rel_path.as_deref() == Some(rel_path.as_str())),
+            _ => return,
+        };
+        if already {
+            self.remove_ai_attachment(format!("proj:{rel_path}"), cx);
+        } else {
+            self.attach_project_file_to_ai(rel_path, cx);
+        }
+    }
+
+    pub fn remove_ai_attachment(&mut self, id: String, cx: &mut Context<Self>) {
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w.ai_attached_files.retain(|a| a.id != id);
+        }
+        cx.notify();
+    }
+
+    fn load_ai_request_attachments(w: &WorkspaceState) -> Vec<AiRequestAttachment> {
+        const MAX_BINARY_BYTES: u64 = 10 * 1024 * 1024;
+        let mut out = Vec::with_capacity(w.ai_attached_files.len());
+        for att in &w.ai_attached_files {
+            match att.kind {
+                AttachmentKind::Image | AttachmentKind::Pdf => {
+                    if let Ok(meta) = std::fs::metadata(&att.path)
+                        && meta.len() <= MAX_BINARY_BYTES
+                        && let Ok(bytes) = std::fs::read(&att.path)
+                    {
+                        out.push(AiRequestAttachment {
+                            name: att.display_name.clone(),
+                            content: AiAttachmentContent::Binary {
+                                mime_type: att.mime_type.clone(),
+                                base64_data: base64_encode(&bytes),
+                            },
+                        });
+                    }
+                }
+                AttachmentKind::Latex | AttachmentKind::Document | AttachmentKind::Other => {
+                    let text_opt = att
+                        .project_rel_path
+                        .as_ref()
+                        .and_then(|rel| w.file_buffers.get(rel).cloned())
+                        .or_else(|| std::fs::read_to_string(&att.path).ok());
+                    if let Some(text) = text_opt {
+                        out.push(AiRequestAttachment {
+                            name: att.display_name.clone(),
+                            content: AiAttachmentContent::Text(text),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn start_ai_dock_drag_hover(
+        &mut self,
+        file_count: usize,
+        scale_factor: f32,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        if w.ai_dock_drag_hover {
+            if w.ai_dock_drag_count != file_count {
+                w.ai_dock_drag_count = file_count;
+                cx.notify();
+            }
+            return;
+        }
+        let b = w.ai_dock_bounds.get();
+        w.ai_dock_drag_hover = true;
+        w.ai_dock_drag_count = file_count;
+        if let Some(old) = w.ai_dock_drag_blur.take() {
+            self.pending_dropped_images.push(old);
+        }
+        let sf = scale_factor.max(1.0);
+        let x0 = (f32::from(b.left()).max(0.0) * sf).round() as usize;
+        let y0 = (f32::from(b.top()).max(0.0) * sf).round() as usize;
+        let x1 = (f32::from(b.right()).max(0.0) * sf).round() as usize;
+        let y1 = (f32::from(b.bottom()).max(0.0) * sf).round() as usize;
+        if x1 > x0 + 16
+            && y1 > y0 + 16
+            && let Some(raw) = crate::render::blur::capture_raw_window_backdrop()
+        {
+            let task = cx.spawn(async move |this, cx| {
+                let blurred = cx
+                    .background_executor()
+                    .spawn(async move {
+                        crate::render::blur::crop_and_blur_window_region(
+                            raw,
+                            [x0, y0, x1, y1],
+                            5.0,
+                            0.28,
+                        )
+                    })
+                    .await;
+                let _ = this.update(cx, |this, cx| {
+                    if let AppScreen::Workspace(w) = &mut this.screen
+                        && w.ai_dock_drag_hover
+                    {
+                        if let Some(old) = w.ai_dock_drag_blur.take() {
+                            this.pending_dropped_images.push(old);
+                        }
+                        w.ai_dock_drag_blur = blurred;
+                        cx.notify();
+                    } else if let Some(img) = blurred {
+                        this.pending_dropped_images.push(img);
+                    }
+                });
+            });
+            w._ai_dock_drag_blur_task = Some(task);
+        }
+        cx.notify();
+    }
+
+    pub fn clear_ai_dock_drag_hover(&mut self, cx: &mut Context<Self>) {
+        let old = if let AppScreen::Workspace(w) = &mut self.screen {
+            if !w.ai_dock_drag_hover && w.ai_dock_drag_blur.is_none() {
+                return;
+            }
+            w.ai_dock_drag_hover = false;
+            w.ai_dock_drag_count = 0;
+            w._ai_dock_drag_blur_task = None;
+            w.ai_dock_drag_blur.take()
+        } else {
+            return;
+        };
+        if let Some(img) = old {
+            self.pending_dropped_images.push(img);
+        }
+        cx.notify();
     }
 
     fn resolve_target_tex_file(w: &mut WorkspaceState, storage: &LocalStorage) -> String {
@@ -2804,7 +3134,7 @@ impl PrismApp {
                 text
             };
 
-            let diags = if w.ai_attach_diagnostics {
+            let diags = if settings.show_diagnostics && w.ai_attach_diagnostics {
                 w.compile_result
                     .diagnostics
                     .iter()
@@ -2828,7 +3158,9 @@ impl PrismApp {
             } else {
                 None
             };
-            let fast_mode = w.ai_fast_mode;
+            let reasoning_level = w.ai_reasoning_level;
+            let attachments = Self::load_ai_request_attachments(w);
+            w.ai_attached_files.clear();
             let started_at = Instant::now();
             let cancel_token = AiCancelToken::new();
             let trace_id = next_ai_trace_id();
@@ -2839,7 +3171,7 @@ impl PrismApp {
                 model.clone(),
                 "",
                 "HTTP/2",
-                fast_mode,
+                reasoning_level,
                 true,
                 trimmed,
                 0,
@@ -2864,7 +3196,8 @@ impl PrismApp {
                 system_prompt: settings.ai_system_prompt,
                 document_context: doc_ctx,
                 history: vec![(ChatRole::User, trimmed.to_string())],
-                fast_mode,
+                reasoning_level,
+                attachments,
             };
             (
                 w.project.summary.id.clone(),
@@ -3030,6 +3363,9 @@ impl PrismApp {
     }
 
     pub fn open_ai_debug_tab(&mut self, cx: &mut Context<Self>) {
+        if !self.settings.show_diagnostics {
+            return;
+        }
         if let AppScreen::Workspace(w) = &mut self.screen {
             w.tools_open = true;
             w.tools_tab = ToolsTab::AiDebug;
@@ -3512,7 +3848,9 @@ impl PrismApp {
                 .and_then(|t| t.lock().ok())
                 .is_some_and(|t| t.ttft_ms.is_none())
         };
-        let (telemetry_pill, has_error) = if let Some(first) = ws.ai_debug_traces.first()
+        let (telemetry_pill, has_error) = if !self.settings.show_diagnostics {
+            (None, false)
+        } else if let Some(first) = ws.ai_debug_traces.first()
             && let Ok(t) = first.lock()
         {
             if t.phase.is_active() {
@@ -3549,9 +3887,21 @@ impl PrismApp {
             active_file: active_file.to_string(),
             selection_lines,
             diagnostics_count: ws.compile_result.diagnostics.len(),
+            show_diagnostics: self.settings.show_diagnostics,
             attach_file: ws.ai_attach_file,
             attach_diagnostics: ws.ai_attach_diagnostics,
-            fast_mode: ws.ai_fast_mode,
+            reasoning_level: ws.ai_reasoning_level,
+            reasoning_prev_frac: ws.ai_reasoning_prev_frac,
+            reasoning_drag_frac: ws.ai_reasoning_drag_frac,
+            dragging_reasoning_slider: ws.dragging_reasoning_slider,
+            reasoning_anim_seq: ws.ai_reasoning_anim_seq,
+            reasoning_slider_bounds: ws.ai_reasoning_slider_bounds.clone(),
+            attachments: ws.ai_attached_files.clone(),
+            project_files: ws.project.files.clone(),
+            dock_bounds: ws.ai_dock_bounds.clone(),
+            is_drag_over: ws.ai_dock_drag_hover,
+            drag_over_count: ws.ai_dock_drag_count,
+            drag_blur_image: ws.ai_dock_drag_blur.clone(),
             popover: ws.ai_dock_popover,
             provider: self.settings.ai_provider,
             provider_label: self.settings.ai_provider.short_label(),
@@ -4131,7 +4481,7 @@ impl PrismApp {
             self.show_toast("Configure an API key in Settings -> Models first", cx);
             return;
         }
-        let (project_id, fast_mode, started_at, cancel_token, trace) = {
+        let (project_id, reasoning_level, started_at, cancel_token, trace) = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
             };
@@ -4148,7 +4498,7 @@ impl PrismApp {
                 model.clone(),
                 "",
                 "HTTP/2",
-                w.ai_fast_mode,
+                w.ai_reasoning_level,
                 true,
                 "Reply with a single short sentence confirming streaming works.",
                 0,
@@ -4160,7 +4510,13 @@ impl PrismApp {
             w.ai_debug_test_busy = true;
             w.ai_request_started_at = Some(started_at);
             w.ai_cancel_token = Some(cancel_token.clone());
-            (w.project.summary.id.clone(), w.ai_fast_mode, started_at, cancel_token, trace)
+            (
+                w.project.summary.id.clone(),
+                w.ai_reasoning_level,
+                started_at,
+                cancel_token,
+                trace,
+            )
         };
         cx.notify();
 
@@ -4177,7 +4533,8 @@ impl PrismApp {
                 ChatRole::User,
                 "Reply with a single short sentence confirming streaming works.".to_string(),
             )],
-            fast_mode,
+            reasoning_level,
+            attachments: Vec::new(),
         };
         let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let done_bg = done.clone();
@@ -5013,7 +5370,7 @@ impl PrismApp {
                 .get(&target_file)
                 .cloned()
                 .unwrap_or_else(|| w.editor.read(cx).text().to_string());
-            let diags = if w.ai_attach_diagnostics {
+            let diags = if settings.show_diagnostics && w.ai_attach_diagnostics {
                 w.compile_result
                     .diagnostics
                     .iter()
@@ -5024,7 +5381,7 @@ impl PrismApp {
             };
             let selection_context = w.editor.read(cx).selected_line_context();
             let document_context = if w.ai_attach_file
-                || w.ai_attach_diagnostics
+                || (settings.show_diagnostics && w.ai_attach_diagnostics)
                 || selection_context.is_some()
             {
                 Some(AiDocumentContext {
@@ -5051,7 +5408,7 @@ impl PrismApp {
                 model.clone(),
                 "",
                 "HTTP/2",
-                w.ai_fast_mode,
+                w.ai_reasoning_level,
                 true,
                 &last_prompt,
                 0,
@@ -5066,7 +5423,9 @@ impl PrismApp {
             w.ai_streaming_chat_preview.clear();
             let pid = w.project.summary.id.clone();
             let base_revision = w.edit_revision;
-            let fast_mode = w.ai_fast_mode;
+            let reasoning_level = w.ai_reasoning_level;
+            let attachments = Self::load_ai_request_attachments(w);
+            w.ai_attached_files.clear();
             let req = AiChatRequest {
                 provider,
                 base_url,
@@ -5077,7 +5436,8 @@ impl PrismApp {
                 system_prompt: settings.ai_system_prompt,
                 document_context,
                 history,
-                fast_mode,
+                reasoning_level,
+                attachments,
             };
             (
                 pid,
@@ -6238,6 +6598,10 @@ impl PrismApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(&self.screen, AppScreen::Workspace(w) if w.dragging_reasoning_slider) {
+            self.drag_reasoning_slider(f32::from(event.position.x), cx);
+            return;
+        }
         if let AppScreen::Workspace(w) = &self.screen
             && w.dragging_zoom_slider
         {
@@ -6314,9 +6678,18 @@ impl PrismApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let finished_drag = if let AppScreen::Workspace(w) = &mut self.screen {
+        let had_dock_drag_hover = if let AppScreen::Workspace(w) = &mut self.screen {
             w.dragging_splitter = None;
             w.dragging_zoom_slider = false;
+            w.ai_dock_drag_hover
+        } else {
+            false
+        };
+        self.end_reasoning_slider_drag(cx);
+        if had_dock_drag_hover {
+            self.clear_ai_dock_drag_hover(cx);
+        }
+        let finished_drag = if let AppScreen::Workspace(w) = &mut self.screen {
             if let Some(drag) = w.pdf_selection_drag.as_ref() {
                 let win_w = f32::from(window.bounds().size.width);
                 if let Some(hit) =
@@ -7032,7 +7405,7 @@ impl PrismApp {
         }
     }
 
-    fn clear_external_drag_overlay(&mut self, cx: &mut Context<Self>) {
+    pub fn clear_external_drag_overlay(&mut self, cx: &mut Context<Self>) {
         if !self.external_drag_active && self.external_drag_backdrop_blur.is_none() {
             return;
         }
@@ -7050,8 +7423,14 @@ impl PrismApp {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let was_dock_hover = matches!(&self.screen, AppScreen::Workspace(w) if w.ai_dock_drag_hover);
         self.clear_external_drag_overlay(cx);
+        self.clear_ai_dock_drag_hover(cx);
         if paths.is_empty() {
+            return;
+        }
+        if was_dock_hover {
+            self.attach_external_files_to_ai(paths, cx);
             return;
         }
         let owned_paths = paths.to_vec();
@@ -7326,6 +7705,17 @@ impl PrismApp {
 
         let modal_el = render_modal(self, cx);
         let settings_el = render_settings_modal(self, window_width, window_height, cx);
+        let window_glow_el = match &self.screen {
+            AppScreen::Workspace(ws) => {
+                let is_busy = ws.ai_dock_busy || ws.ai_pending_chat_id.is_some();
+                Some(crate::components::ai_dock::render_ai_bottom_glow(
+                    crate::components::ai_dock::resolve_ai_glow_mode(is_busy, ws.voice_state),
+                    ws.ai_glow_state.clone(),
+                    ws.voice_recorder.clone(),
+                ))
+            }
+            AppScreen::Dashboard => None,
+        };
         let drop_overlay_el = render_external_drop_overlay(self, cx);
         let toast_text = self.toast.clone();
         let (light_top_right, controls_top, controls_right) = if self.settings_open {
@@ -7357,10 +7747,37 @@ impl PrismApp {
             .on_action(cx.listener(Self::on_zoom_in))
             .on_action(cx.listener(Self::on_zoom_out))
             .on_action(cx.listener(Self::on_toggle_fullscreen))
+            .on_drag_move::<SidebarDragItem>(cx.listener(
+                |this, ev: &gpui::DragMoveEvent<SidebarDragItem>, window, cx| {
+                    if let SidebarDragItem::File(_) = ev.drag(cx) {
+                        let over_dock = matches!(
+                            &this.screen,
+                            AppScreen::Workspace(w)
+                                if w.ai_dock_bounds.get().contains(&ev.event.position)
+                        );
+                        if over_dock {
+                            this.start_ai_dock_drag_hover(1, window.scale_factor(), cx);
+                        } else {
+                            this.clear_ai_dock_drag_hover(cx);
+                        }
+                    }
+                },
+            ))
             .on_drag_move::<gpui::ExternalPaths>(cx.listener(
-                |this, ev: &gpui::DragMoveEvent<gpui::ExternalPaths>, _, cx| {
+                |this, ev: &gpui::DragMoveEvent<gpui::ExternalPaths>, window, cx| {
                     let n = ev.drag(cx).paths().len();
-                    this.start_external_drag_overlay(n, cx);
+                    let over_dock = matches!(
+                        &this.screen,
+                        AppScreen::Workspace(w)
+                            if w.ai_dock_bounds.get().contains(&ev.event.position)
+                    );
+                    if over_dock {
+                        this.clear_external_drag_overlay(cx);
+                        this.start_ai_dock_drag_hover(n, window.scale_factor(), cx);
+                    } else {
+                        this.clear_ai_dock_drag_hover(cx);
+                        this.start_external_drag_overlay(n, cx);
+                    }
                 },
             ))
             .on_drop::<gpui::ExternalPaths>(cx.listener(
@@ -7385,10 +7802,35 @@ impl PrismApp {
                 180,
                 main_view,
             ))
+            .when_some(window_glow_el, |d, glow_el| d.child(glow_el))
             .when_some(overlay, |d, ov| d.child(ov))
             .when_some(modal_el, |d, m| d.child(m))
             .when_some(settings_el, |d, s| d.child(s))
             .when_some(drop_overlay_el, |d, drop_el| d.child(drop_el))
+            .when(
+                matches!(&self.screen, AppScreen::Workspace(w) if w.ai_dock_drag_hover),
+                |d| {
+                    let e = cx.entity().clone();
+                    d.child(
+                        gpui::canvas(
+                            |_, _, _| {},
+                            move |_, (), window, _| {
+                                let e_exit = e.clone();
+                                window.on_mouse_event::<gpui::FileDropEvent>(move |ev, _, _, cx| {
+                                    if matches!(ev, gpui::FileDropEvent::Exited) {
+                                        e_exit.update(cx, |this, cx| {
+                                            this.clear_ai_dock_drag_hover(cx);
+                                        });
+                                    }
+                                });
+                            },
+                        )
+                        .absolute()
+                        .inset_0()
+                        .size_full(),
+                    )
+                },
+            )
             .when_some(toast_text, |d, msg| {
                 let toast_el = div()
                     .absolute()
@@ -7553,6 +7995,20 @@ fn render_external_drop_overlay(app: &PrismApp, cx: &mut Context<PrismApp>) -> O
             .flex()
             .items_center()
             .justify_center()
+            .on_drag_move::<gpui::ExternalPaths>(cx.listener(
+                |this, ev: &gpui::DragMoveEvent<gpui::ExternalPaths>, window, cx| {
+                    let n = ev.drag(cx).paths().len();
+                    let over_dock = matches!(
+                        &this.screen,
+                        AppScreen::Workspace(w)
+                            if w.ai_dock_bounds.get().contains(&ev.event.position)
+                    );
+                    if over_dock {
+                        this.clear_external_drag_overlay(cx);
+                        this.start_ai_dock_drag_hover(n, window.scale_factor(), cx);
+                    }
+                },
+            ))
             .on_drop::<gpui::ExternalPaths>(cx.listener(
                 |this, paths: &gpui::ExternalPaths, window, cx| {
                     cx.stop_propagation();

@@ -69,7 +69,7 @@ impl SettingsTab {
     fn search_keywords(self) -> &'static str {
         match self {
             Self::General => {
-                "general app defaults tex engine pdflatex xelatex lualatex page size letter a4 a3 a5 legal layout segmented continuous word wrap progressive blur fade editor storage local data directory"
+                "general app defaults tex engine pdflatex xelatex lualatex page size letter a4 a3 a5 legal layout segmented continuous word wrap progressive blur fade editor diagnostics ai debug stream debugger storage local data directory"
             }
             Self::Models => {
                 "models ai provider gemini openai openrouter groq deepseek anthropic claude ollama local api key endpoint base url verify test connection temperature max output tokens context system prompt"
@@ -116,6 +116,7 @@ struct SearchFlags {
     engine: bool,
     wrap: bool,
     blur: bool,
+    diagnostics: bool,
     page_size: bool,
     storage: bool,
     // Models
@@ -154,6 +155,10 @@ impl SearchFlags {
             wrap: contains_ci("word wrap alt+z editor lines automatic", q),
             blur: contains_ci(
                 "editor progressive blur fade top bottom bars visual",
+                q,
+            ),
+            diagnostics: contains_ci(
+                "diagnostics ai debug issues compiler stream debugger",
                 q,
             ),
             page_size: contains_ci(
@@ -209,7 +214,7 @@ impl SearchFlags {
     }
 
     fn any_general_editor(&self) -> bool {
-        self.engine || self.wrap || self.blur || self.page_size
+        self.engine || self.wrap || self.blur || self.diagnostics || self.page_size
     }
 
     fn any_general(&self) -> bool {
@@ -1266,6 +1271,7 @@ fn render_search_results(
             flags.engine,
             flags.wrap,
             flags.blur,
+            flags.diagnostics,
             flags.page_size,
             cx,
         ));
@@ -1323,7 +1329,7 @@ fn render_general_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
         .gap(px(26.0))
         .child(render_general_preview_layout_section(app, cx))
         .child(render_general_editor_section(
-            app, true, true, true, true, cx,
+            app, true, true, true, true, true, cx,
         ))
         .child(render_general_storage_section(app))
 }
@@ -1447,6 +1453,7 @@ fn render_general_editor_section(
     show_engine: bool,
     show_wrap: bool,
     show_blur: bool,
+    show_diagnostics: bool,
     show_page_size: bool,
     cx: &mut Context<PrismApp>,
 ) -> Div {
@@ -1531,6 +1538,29 @@ fn render_general_editor_section(
                             cx.notify();
                         }),
                     ),
+                ),
+            ),
+        );
+    }
+
+    if show_diagnostics {
+        rows.push(
+            grouped_row(false).child(
+                row_header_between(
+                    "Diagnostics & AI Debug",
+                    "Show diagnostics controls in the AI dock and the AI Debug tab in Tools.",
+                )
+                .child(
+                    toggle_switch("set-diagnostics-toggle", app.settings.show_diagnostics)
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.settings.show_diagnostics = !this.settings.show_diagnostics;
+                                this.persist_settings_live(cx);
+                                cx.notify();
+                            }),
+                        ),
                 ),
             ),
         );
