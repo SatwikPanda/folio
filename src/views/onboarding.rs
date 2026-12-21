@@ -15,7 +15,7 @@ use crate::components::text_input::TextInput;
 use crate::models::{AiProvider, AppSettings, PageSize, PreviewLayout, TexEngine};
 use crate::render::video_player::{VideoAmbientColors, VideoPlayer};
 use crate::ui::anim;
-use crate::ui::assets::{icon, provider_color_image};
+use crate::ui::assets::{folio_logo_image, icon, provider_color_image};
 use crate::ui::morph_text::MorphingText;
 use crate::ui::squircle::{
     Spring1D, SquircleButtonStyle, paint_squircle_button_styled, paint_squircle_tile,
@@ -23,8 +23,8 @@ use crate::ui::squircle::{
 };
 use crate::ui::theme::{
     BRAND_BLUE, FONT_MONO, N50, N200, N300, N700, N750, ONBOARDING_BG, ONBOARDING_CARD_BG,
-    ONBOARDING_CARD_BORDER, ONBOARDING_CARD_HOVER, ONBOARDING_MUTED, ONBOARDING_STAGE_BG,
-    TEXT_PRIMARY, color, color_alpha, onboarding_card_shadow, radius_pill,
+    ONBOARDING_CARD_BORDER, ONBOARDING_CARD_HOVER, ONBOARDING_MUTED, TEXT_PRIMARY, color,
+    color_alpha, onboarding_card_shadow, radius_pill,
 };
 
 const H1_FONT_SIZE_PX: f32 = 44.0;
@@ -223,12 +223,10 @@ pub fn render_onboarding(
     // Pixel-locked video dimensions & position across ALL 4 steps.
     let video_h = (window_height - 320.0).clamp(240.0, 510.0);
     let video_w = (video_h * 1.6).min((window_width - 80.0).max(360.0));
-    let is_welcome = step == OnboardingStep::Welcome;
 
-    // Step 0 keeps the sharp video cleanly above the text (zero overlap, zero blur).
-    // Steps 1–3 overlap their H1 text cleanly over the transparent-faded blurred bottom.
+    // All 4 steps overlap their hero content cleanly over the transparent-faded blurred bottom.
     let body_top_margin = match step {
-        OnboardingStep::Welcome => 20.0,
+        OnboardingStep::Welcome => -((video_h * 0.30).clamp(84.0, 152.0)),
         OnboardingStep::Workspace => -((video_h * 0.36).clamp(100.0, 184.0)),
         OnboardingStep::AiSetup | OnboardingStep::Ready => -((video_h * 0.34).clamp(95.0, 174.0)),
     };
@@ -283,7 +281,7 @@ pub fn render_onboarding(
                 .items_center()
                 .justify_start()
                 // Pixel-locked looping launch video + live frame-colored ambient glow.
-                // Steps 1–3 swap in the full-frame blurred version whose bottom fades to alpha 0.
+                // All 4 steps render the full-frame blurred version whose bottom fades to alpha 0.
                 .child(render_video_hero_stage(
                     state.current_frame.clone(),
                     state.current_blurred_frame.clone(),
@@ -292,9 +290,8 @@ pub fn render_onboarding(
                     step.index(),
                     video_w,
                     video_h,
-                    !is_welcome,
                 ))
-                // Step body (spaced cleanly below video on Step 0; overlapped on Steps 1–3)
+                // Step body overlapped cleanly over the transparent-faded blurred bottom
                 .child(
                     div()
                         .relative()
@@ -319,55 +316,27 @@ pub fn render_onboarding(
 fn render_top_bar(step: OnboardingStep, cx: &mut Context<PrismApp>) -> Div {
     div()
         .relative()
-        .h(px(52.0))
+        .h(px(60.0))
         .w_full()
         .flex_shrink_0()
         .pl(px(24.0))
-        .pr(px(152.0))
-        .pt(px(4.0))
+        .pr(px(136.0))
         .flex()
         .flex_row()
         .items_center()
         .justify_between()
-        // Brand mark in a true GPU squircle + "Folio" wordmark
+        // Folio logomark + "Folio" wordmark
         .child(
             div()
                 .flex()
                 .flex_row()
                 .items_center()
-                .gap(px(10.0))
+                .gap(px(9.0))
                 .child(
-                    div()
-                        .relative()
-                        .size(px(28.0))
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(
-                            div().absolute().inset_0().child(
-                                canvas(
-                                    |_, _, _| {},
-                                    |bounds, (), window, _| {
-                                        paint_squircle_tile(
-                                            window,
-                                            bounds,
-                                            9.5,
-                                            color_alpha(0xffffff0f),
-                                            Some(color_alpha(0xffffff1c)),
-                                        );
-                                    },
-                                )
-                                .size_full(),
-                            ),
-                        )
-                        .child(
-                            div()
-                                .relative()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .child(icon("prism_logo", 16.0, color(TEXT_PRIMARY))),
-                        ),
+                    img(folio_logo_image(24.0))
+                        .size(px(24.0))
+                        .flex_shrink_0()
+                        .object_fit(ObjectFit::Contain),
                 )
                 .child(
                     div()
@@ -384,13 +353,16 @@ fn render_top_bar(step: OnboardingStep, cx: &mut Context<PrismApp>) -> Div {
                 .h_full()
                 .window_control_area(WindowControlArea::Drag),
         )
-        // Subtle Skip button on steps 0-2
+        // Subtle Skip button on steps 0-2 (matches 30px window control height & centerline)
         .when(step != OnboardingStep::Ready, |d| {
             d.child(
                 div()
                     .id("onb-skip-btn")
+                    .h(px(30.0))
                     .px(px(12.0))
-                    .py(px(6.0))
+                    .flex()
+                    .items_center()
+                    .justify_center()
                     .rounded(radius_pill())
                     .text_size(px(12.5))
                     .font_weight(FontWeight::MEDIUM)
@@ -423,13 +395,8 @@ fn render_video_hero_stage(
     step_idx: usize,
     video_w: f32,
     video_h: f32,
-    show_blur_veil: bool,
 ) -> Div {
-    let display_frame = if show_blur_veil {
-        blurred_frame.or(sharp_frame)
-    } else {
-        sharp_frame
-    };
+    let display_frame = blurred_frame.or(sharp_frame);
 
     div()
         .relative()
@@ -454,31 +421,18 @@ fn render_video_hero_stage(
                             return;
                         }
 
-                        // On Steps 1–3, skip bottom pods (4, 5, 6) and lift side pods upward so
+                        // Skip bottom pods (4, 5, 6) and lift side pods upward so
                         // nothing illuminates the transparent bottom edge.
-                        let anchors: [(f32, f32, f32, f32, f32); 8] = if show_blur_veil {
-                            [
-                                (0.14, 0.08, bw * 0.34, bh * 0.24, 0.30),
-                                (0.50, 0.06, bw * 0.38, bh * 0.22, 0.30),
-                                (0.86, 0.08, bw * 0.34, bh * 0.24, 0.30),
-                                (0.95, 0.30, bw * 0.20, bh * 0.34, 0.22),
-                                (0.86, 0.84, bw * 0.30, bh * 0.18, 0.0),
-                                (0.50, 0.88, bw * 0.34, bh * 0.16, 0.0),
-                                (0.14, 0.84, bw * 0.30, bh * 0.18, 0.0),
-                                (0.05, 0.30, bw * 0.20, bh * 0.34, 0.22),
-                            ]
-                        } else {
-                            [
-                                (0.14, 0.08, bw * 0.34, bh * 0.24, 0.30),
-                                (0.50, 0.06, bw * 0.38, bh * 0.22, 0.30),
-                                (0.86, 0.08, bw * 0.34, bh * 0.24, 0.30),
-                                (0.95, 0.44, bw * 0.20, bh * 0.46, 0.24),
-                                (0.86, 0.84, bw * 0.30, bh * 0.18, 0.24),
-                                (0.50, 0.88, bw * 0.34, bh * 0.16, 0.24),
-                                (0.14, 0.84, bw * 0.30, bh * 0.18, 0.24),
-                                (0.05, 0.44, bw * 0.20, bh * 0.46, 0.24),
-                            ]
-                        };
+                        let anchors: [(f32, f32, f32, f32, f32); 8] = [
+                            (0.14, 0.08, bw * 0.34, bh * 0.24, 0.30),
+                            (0.50, 0.06, bw * 0.38, bh * 0.22, 0.30),
+                            (0.86, 0.08, bw * 0.34, bh * 0.24, 0.30),
+                            (0.95, 0.30, bw * 0.20, bh * 0.34, 0.22),
+                            (0.86, 0.84, bw * 0.30, bh * 0.18, 0.0),
+                            (0.50, 0.88, bw * 0.34, bh * 0.16, 0.0),
+                            (0.14, 0.84, bw * 0.30, bh * 0.18, 0.0),
+                            (0.05, 0.30, bw * 0.20, bh * 0.34, 0.22),
+                        ];
 
                         for (idx, (ux, uy, pw, ph, alpha)) in anchors.into_iter().enumerate() {
                             if alpha <= 0.001 {
@@ -507,19 +461,12 @@ fn render_video_hero_stage(
                 .size_full(),
             ),
         )
-        // Video frame container — full 20px rounding & backing on sharp Step 0;
-        // completely transparent container on Steps 1–3 so bottom fades cleanly to alpha 0.
+        // Completely transparent container so the progressive blur bottom fades cleanly to alpha 0.
         .child(
             div()
                 .relative()
                 .size_full()
-                .map(|d| {
-                    if show_blur_veil {
-                        d.rounded_t(px(20.0))
-                    } else {
-                        d.rounded(px(20.0)).bg(color(ONBOARDING_STAGE_BG))
-                    }
-                })
+                .rounded_t(px(20.0))
                 .overflow_hidden()
                 .flex()
                 .items_center()
@@ -528,44 +475,13 @@ fn render_video_hero_stage(
                     Some(render_img) => d.child(
                         img(render_img)
                             .size_full()
-                            .map(|im| {
-                                if show_blur_veil {
-                                    im.rounded_t(px(20.0))
-                                } else {
-                                    im.rounded(px(20.0))
-                                }
-                            })
+                            .rounded_t(px(20.0))
                             .object_fit(ObjectFit::Cover),
                     ),
                     None => d.child(
-                        div()
-                            .relative()
-                            .size(px(56.0))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(
-                                div().absolute().inset_0().child(
-                                    canvas(
-                                        |_, _, _| {},
-                                        |bounds, (), window, _| {
-                                            paint_squircle_tile(
-                                                window,
-                                                bounds,
-                                                18.0,
-                                                color_alpha(0xffffff0a),
-                                                Some(color_alpha(0xffffff14)),
-                                            );
-                                        },
-                                    )
-                                    .size_full(),
-                                ),
-                            )
-                            .child(
-                                div()
-                                    .relative()
-                                    .child(icon("prism_logo", 28.0, color(ONBOARDING_MUTED))),
-                            ),
+                        img(folio_logo_image(36.0))
+                            .size(px(36.0))
+                            .object_fit(ObjectFit::Contain),
                     ),
                 }),
         )
@@ -582,6 +498,19 @@ fn render_welcome_body() -> Div {
         .flex_col()
         .items_center()
         .gap(px(14.0))
+        .child(
+            div()
+                .mb(px(4.0))
+                .size(px(64.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    img(folio_logo_image(64.0))
+                        .size(px(64.0))
+                        .object_fit(ObjectFit::Contain),
+                ),
+        )
         .child(render_two_tone_heading(
             "Welcome to Folio.",
             "Typeset at the speed of thought.",

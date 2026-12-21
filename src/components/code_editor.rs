@@ -5,11 +5,12 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use gpui::{
-    App, Bounds, ClipboardItem, Context, Corners, CursorStyle, ElementId, ElementInputHandler,
-    Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable, GlobalElementId, KeyBinding,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PaintQuad, Pixels, Point,
-    RenderImage, ScrollWheelEvent, ShapedLine, SharedString, Style, TextRun, UTF16Selection,
-    Window, actions, div, fill, font, point, prelude::*, px, relative, size,
+    App, Bounds, ClipboardItem, ContentMask, Context, Corners, CursorStyle, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, EventEmitter, FocusHandle, Focusable,
+    GlobalElementId, KeyBinding, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, PaintQuad, Pixels, Point, RenderImage, ScrollWheelEvent, ShapedLine,
+    SharedString, Style, TextRun, UTF16Selection, Window, actions, div, fill, font, point,
+    prelude::*, px, relative, size,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -2101,49 +2102,51 @@ impl Element for CodeEditorElement {
             cx,
         );
 
-        for q in prepaint.quads.drain(..) {
-            window.paint_quad(q);
-        }
-
-        let num_min_x = if prepaint.has_diff {
-            bounds.left() + px(15.0)
-        } else {
-            bounds.left() + px(4.0)
-        };
         let mut cached_shapes = Vec::with_capacity(prepaint.lines.len());
-        for pl in prepaint.lines.drain(..) {
-            if let Some(marker) = pl.diff_marker_shaped {
-                let _ = marker.paint(
-                    point(bounds.left() + px(6.0), pl.y + px(2.0)),
-                    lh,
-                    window,
-                    cx,
-                );
-            }
-            if let Some(line_num_shaped) = pl.line_num_shaped {
-                let num_w = line_num_shaped.width;
-                let num_x = (bounds.left() + px(gutter_w) - num_w).max(num_min_x);
-                let _ = line_num_shaped.paint(point(num_x, pl.y + px(2.0)), lh, window, cx);
+        window.with_content_mask(Some(ContentMask { bounds }), |window| {
+            for q in prepaint.quads.drain(..) {
+                window.paint_quad(q);
             }
 
-            let text_origin = point(bounds.left() + px(gutter_w + 12.0), pl.y);
-            if let Some(hint) = pl.hint_shaped {
-                let _ = hint.paint(text_origin + point(px(2.0), px(1.0)), lh, window, cx);
-            }
-            if let Some(code) = pl.code_shaped {
-                let _ = code.paint(text_origin, lh, window, cx);
-                if pl.is_buffer_row {
-                    cached_shapes.push((pl.display_idx, code));
+            let num_min_x = if prepaint.has_diff {
+                bounds.left() + px(15.0)
+            } else {
+                bounds.left() + px(4.0)
+            };
+            for pl in prepaint.lines.drain(..) {
+                if let Some(marker) = pl.diff_marker_shaped {
+                    let _ = marker.paint(
+                        point(bounds.left() + px(6.0), pl.y + px(2.0)),
+                        lh,
+                        window,
+                        cx,
+                    );
+                }
+                if let Some(line_num_shaped) = pl.line_num_shaped {
+                    let num_w = line_num_shaped.width;
+                    let num_x = (bounds.left() + px(gutter_w) - num_w).max(num_min_x);
+                    let _ = line_num_shaped.paint(point(num_x, pl.y + px(2.0)), lh, window, cx);
+                }
+
+                let text_origin = point(bounds.left() + px(gutter_w + 12.0), pl.y);
+                if let Some(hint) = pl.hint_shaped {
+                    let _ = hint.paint(text_origin + point(px(2.0), px(1.0)), lh, window, cx);
+                }
+                if let Some(code) = pl.code_shaped {
+                    let _ = code.paint(text_origin, lh, window, cx);
+                    if pl.is_buffer_row {
+                        cached_shapes.push((pl.display_idx, code));
+                    }
                 }
             }
-        }
 
-        if let Some(cursor) = prepaint.cursor.take() {
-            window.paint_quad(cursor);
-        }
-        if let Some(sb) = prepaint.scrollbar.take() {
-            window.paint_quad(sb);
-        }
+            if let Some(cursor) = prepaint.cursor.take() {
+                window.paint_quad(cursor);
+            }
+            if let Some(sb) = prepaint.scrollbar.take() {
+                window.paint_quad(sb);
+            }
+        });
 
         self.editor.update(cx, |ed, _| {
             ed.last_bounds = Some(bounds);
@@ -2494,6 +2497,7 @@ impl LatexCodeEditor {
             .cursor(CursorStyle::IBeam)
             .size_full()
             .bg(color(BG_CODE))
+            .rounded_b(px(15.0))
             .overflow_hidden()
             .on_action(cx.listener(Self::backspace))
             .on_action(cx.listener(Self::backspace_word))

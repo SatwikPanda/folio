@@ -10,7 +10,7 @@ use crate::ui::squircle::{
     SquircleButtonStyle, paint_squircle_button_styled, render_squircle_segmented_track,
 };
 use crate::ui::theme::{
-    BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N700, N900,
+    BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER, N50, N150, N700, N900,
     TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, menu_shadow, radius_pill,
 };
 
@@ -104,15 +104,13 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                 .flex_row()
                                 .items_center()
                                 .gap(px(10.0))
-                                // Settings gear button
+                                // Settings gear button (borderless darker surface matching List/Grid track)
                                 .child(
                                     div()
                                         .id("dash-settings-btn")
                                         .size(px(36.0))
                                         .rounded(radius_pill())
-                                        .bg(color(BG_APP))
-                                        .border_1()
-                                        .border_color(color(BORDER_INPUT))
+                                        .bg(color(0x0c0d0e))
                                         .flex()
                                         .items_center()
                                         .justify_center()
@@ -128,16 +126,14 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                         )
                                         .child(icon("settings", 16.0, color(TEXT_SECONDARY))),
                                 )
-                                // Search pill
+                                // Search pill (borderless darker surface matching List/Grid track)
                                 .child(
                                     div()
                                         .w(px(280.0))
                                         .h(px(38.0))
                                         .px(px(14.0))
                                         .rounded(radius_pill())
-                                        .bg(color(BG_APP))
-                                        .border_1()
-                                        .border_color(color(BORDER_INPUT))
+                                        .bg(color(0x0c0d0e))
                                         .flex()
                                         .flex_row()
                                         .items_center()
@@ -250,10 +246,13 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                         .id("dash-new-btn")
                                         .relative()
                                         .h(px(36.0))
-                                        .px(px(14.0))
+                                        .pl(px(12.0))
+                                        .pr(px(11.0))
+                                        .pt(px(0.5))
                                         .flex()
                                         .flex_row()
                                         .items_center()
+                                        .justify_center()
                                         .gap(px(6.0))
                                         .cursor_pointer()
                                         .hover(|s| s.opacity(0.92))
@@ -291,6 +290,7 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                             div()
                                                 .relative()
                                                 .text_size(px(13.0))
+                                                .line_height(px(13.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .text_color(color(N50))
                                                 .child("New"),

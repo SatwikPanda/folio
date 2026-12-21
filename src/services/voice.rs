@@ -358,15 +358,49 @@ pub fn parse_litert_response_text(json_str: &str) -> Result<String> {
 
 pub struct AudioRecorder {
     stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
     samples: Arc<Mutex<Vec<i16>>>,
-    started_at: Instant,
+    accumulated_secs: Mutex<f32>,
+    last_resumed_at: Mutex<Option<Instant>>,
     thread: Mutex<Option<JoinHandle<Result<()>>>>,
 }
 
 impl AudioRecorder {
     pub fn elapsed_secs(&self) -> f32 {
-        self.started_at.elapsed().as_secs_f32()
+        let acc = *self
+            .accumulated_secs
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let live = self
+            .last_resumed_at
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .map(|t| t.elapsed().as_secs_f32())
+            .unwrap_or(0.0);
+        acc + live
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused_flag.load(Ordering::Acquire)
+    }
+
+    /// Toggles pause/resume state and returns the new paused value.
+    pub fn toggle_pause(&self) -> bool {
+        let next_paused = !self.paused_flag.load(Ordering::Acquire);
+        if next_paused {
+            if let Ok(mut last) = self.last_resumed_at.lock()
+                && let Some(t) = last.take()
+                && let Ok(mut acc) = self.accumulated_secs.lock()
+            {
+                *acc += t.elapsed().as_secs_f32();
+            }
+            self.level_bits.store(0f32.to_bits(), Ordering::Relaxed);
+        } else if let Ok(mut last) = self.last_resumed_at.lock() {
+            *last = Some(Instant::now());
+        }
+        self.paused_flag.store(next_paused, Ordering::Release);
+        next_paused
     }
 
     pub fn level(&self) -> f32 {
@@ -385,24 +419,28 @@ impl AudioRecorder {
         #[cfg(target_os = "windows")]
         {
             let stop_flag = Arc::new(AtomicBool::new(false));
+            let paused_flag = Arc::new(AtomicBool::new(false));
             let level_bits = Arc::new(AtomicU32::new(0f32.to_bits()));
             let samples = Arc::new(Mutex::new(Vec::with_capacity(16_000 * 30)));
             let stop_bg = stop_flag.clone();
+            let paused_bg = paused_flag.clone();
             let level_bg = level_bits.clone();
             let samples_bg = samples.clone();
             let (ready_tx, ready_rx) = mpsc::channel::<Result<()>>();
 
             let thread = std::thread::Builder::new()
                 .name("prism-voice-rec".to_string())
-                .spawn(move || winmm_record_loop(stop_bg, level_bg, samples_bg, ready_tx))
+                .spawn(move || winmm_record_loop(stop_bg, paused_bg, level_bg, samples_bg, ready_tx))
                 .context("Failed to spawn microphone recording thread")?;
 
             match ready_rx.recv() {
                 Ok(Ok(())) => Ok(Self {
                     stop_flag,
+                    paused_flag,
                     level_bits,
                     samples,
-                    started_at: Instant::now(),
+                    accumulated_secs: Mutex::new(0.0),
+                    last_resumed_at: Mutex::new(Some(Instant::now())),
                     thread: Mutex::new(Some(thread)),
                 }),
                 Ok(Err(e)) => {
@@ -464,6 +502,7 @@ impl Drop for AudioRecorder {
 #[cfg(target_os = "windows")]
 fn winmm_record_loop(
     stop_flag: Arc<AtomicBool>,
+    paused_flag: Arc<AtomicBool>,
     level_bits: Arc<AtomicU32>,
     samples: Arc<Mutex<Vec<i16>>>,
     ready_tx: mpsc::Sender<Result<()>>,
@@ -599,7 +638,9 @@ fn winmm_record_loop(
             if (hdr.dw_flags & WHDR_DONE) != 0 {
                 drained = true;
                 let n_samples = (hdr.dw_bytes_recorded as usize / 2).min(BUF_SAMPLES);
-                if n_samples > 0 {
+                if paused_flag.load(Ordering::Acquire) {
+                    level_bits.store(0f32.to_bits(), Ordering::Relaxed);
+                } else if n_samples > 0 {
                     let slice = &buffers[idx][..n_samples];
                     if let Ok(mut guard) = samples.lock() {
                         guard.extend_from_slice(slice);

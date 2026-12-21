@@ -1,5 +1,7 @@
 use std::borrow::Cow;
+use std::cell::{Cell, RefCell};
 use std::ops::Range;
+use std::time::Instant;
 
 use gpui::{
     App, AvailableSpace, Bounds, ClipboardItem, ContentMask, Corners, CursorStyle, ElementId,
@@ -9,6 +11,7 @@ use gpui::{
     TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window, WrappedLine, actions, div, fill,
     point, prelude::*, px, relative, size,
 };
+use crate::ui::squircle::Spring1D;
 use crate::ui::theme::{TEXT_PLACEHOLDER, TEXT_PRIMARY, color, color_alpha};
 
 actions!(
@@ -99,12 +102,43 @@ pub struct TextInput {
     placeholder_color: Hsla,
     font_size: f32,
     masked: bool,
+    last_activity_at: Instant,
+    smooth_caret: bool,
+    caret_x_spring: RefCell<Spring1D>,
+    caret_y_spring: RefCell<Spring1D>,
+    caret_spring_init: Cell<bool>,
+    caret_last_tick: Cell<Instant>,
+    height_spring: RefCell<Spring1D>,
+    height_spring_init: Cell<bool>,
+    height_last_tick: Cell<Instant>,
+    recent_insert: Option<(usize, usize, Instant)>,
+    disabled: bool,
+}
+
+/// Computes the opacity (`0.0..=1.0`) of the blinking ("beeping") text caret from elapsed
+/// seconds since the last edit/click/cursor move. Holds solid briefly while actively typing,
+/// then pulses smoothly every `1.06s`.
+pub fn caret_blink_opacity(elapsed_secs: f32) -> f32 {
+    if elapsed_secs < 0.45 {
+        return 1.0;
+    }
+    let u = (elapsed_secs - 0.45).rem_euclid(1.06) / 1.06;
+    if u < 0.18 {
+        1.0
+    } else if u < 0.42 {
+        1.0 - (u - 0.18) / 0.24
+    } else if u < 0.72 {
+        0.0
+    } else {
+        (u - 0.72) / 0.28
+    }
 }
 
 impl EventEmitter<TextInputEvent> for TextInput {}
 
 impl TextInput {
     pub fn new(cx: &mut gpui::Context<Self>, placeholder: impl Into<SharedString>) -> Self {
+        let now = Instant::now();
         Self {
             focus_handle: cx.focus_handle(),
             content: "".into(),
@@ -127,7 +161,31 @@ impl TextInput {
             placeholder_color: color(TEXT_PLACEHOLDER),
             font_size: 14.0,
             masked: false,
+            last_activity_at: now,
+            smooth_caret: false,
+            caret_x_spring: RefCell::new(Spring1D::new(0.0)),
+            caret_y_spring: RefCell::new(Spring1D::new(0.0)),
+            caret_spring_init: Cell::new(false),
+            caret_last_tick: Cell::new(now),
+            height_spring: RefCell::new(Spring1D::new(20.0)),
+            height_spring_init: Cell::new(false),
+            height_last_tick: Cell::new(now),
+            recent_insert: None,
+            disabled: false,
         }
+    }
+
+    pub fn set_disabled(&mut self, disabled: bool, cx: &mut gpui::Context<Self>) {
+        if self.disabled != disabled {
+            self.disabled = disabled;
+            cx.notify();
+        }
+    }
+
+    /// Enables Skiper106-style spring-gliding caret, smooth height spring, and fade-in text layout.
+    pub fn with_smooth_caret(mut self, enabled: bool) -> Self {
+        self.smooth_caret = enabled;
+        self
     }
 
     pub fn with_font_size(mut self, font_size: f32) -> Self {
@@ -175,6 +233,11 @@ impl TextInput {
         self.scroll_x = px(0.0);
         self.scroll_y = px(0.0);
         self.last_wrapped.clear();
+        self.last_activity_at = Instant::now();
+        self.recent_insert = None;
+        if self.content.is_empty() {
+            self.caret_spring_init.set(false);
+        }
         cx.notify();
     }
 
@@ -265,6 +328,9 @@ impl TextInput {
     }
 
     fn newline(&mut self, _: &TiNewline, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if self.max_lines > 1 {
             self.replace_text_in_range(None, "\n", window, cx);
         } else {
@@ -273,6 +339,9 @@ impl TextInput {
     }
 
     fn submit(&mut self, _: &TiSubmit, _: &mut Window, cx: &mut gpui::Context<Self>) {
+        if self.disabled {
+            return;
+        }
         cx.emit(TextInputEvent::Submit(self.content.to_string()));
     }
 
@@ -281,6 +350,9 @@ impl TextInput {
     }
 
     fn backspace(&mut self, _: &TiBackspace, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if self.selected_range.is_empty() {
             self.select_to(self.previous_boundary(self.cursor_offset()), cx);
         }
@@ -293,6 +365,9 @@ impl TextInput {
         window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         if self.selected_range.is_empty() {
             let cursor = self.cursor_offset();
             let prev = crate::components::code_editor::prev_word_boundary(&self.content, cursor);
@@ -306,6 +381,9 @@ impl TextInput {
     }
 
     fn delete(&mut self, _: &TiDelete, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if self.selected_range.is_empty() {
             self.select_to(self.next_boundary(self.cursor_offset()), cx);
         }
@@ -313,6 +391,9 @@ impl TextInput {
     }
 
     fn paste(&mut self, _: &TiPaste, window: &mut Window, cx: &mut gpui::Context<Self>) {
+        if self.disabled {
+            return;
+        }
         if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
             let normalized = if self.max_lines > 1 {
                 text.replace("\r\n", "\n").replace('\r', "\n")
@@ -335,7 +416,7 @@ impl TextInput {
     }
 
     fn cut(&mut self, _: &TiCut, window: &mut Window, cx: &mut gpui::Context<Self>) {
-        if self.masked {
+        if self.masked || self.disabled {
             return;
         }
         if !self.selected_range.is_empty() {
@@ -380,7 +461,11 @@ impl TextInput {
         cx: &mut gpui::Context<Self>,
     ) {
         cx.stop_propagation();
+        if self.disabled {
+            return;
+        }
         window.focus(&self.focus_handle);
+        self.last_activity_at = Instant::now();
         if self.max_lines > 1
             && let Some(bounds) = self.last_bounds
             && let Some((thumb_y, thumb_h)) = compute_scrollbar_geometry(
@@ -468,6 +553,7 @@ impl TextInput {
     fn move_to(&mut self, offset: usize, cx: &mut gpui::Context<Self>) {
         self.selected_range = offset..offset;
         self.selection_reversed = false;
+        self.last_activity_at = Instant::now();
         cx.notify();
     }
 
@@ -519,6 +605,7 @@ impl TextInput {
             self.selection_reversed = !self.selection_reversed;
             self.selected_range = self.selected_range.end..self.selected_range.start;
         }
+        self.last_activity_at = Instant::now();
         cx.notify();
     }
 
@@ -617,6 +704,9 @@ impl EntityInputHandler for TextInput {
         _: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         let clean: Cow<'_, str> = if self.max_lines > 1 {
             if new_text.contains('\r') {
                 Cow::Owned(new_text.replace("\r\n", "\n").replace('\r', "\n"))
@@ -639,6 +729,13 @@ impl EntityInputHandler for TextInput {
         let caret = range.start + clean.len();
         self.selected_range = caret..caret;
         self.marked_range.take();
+        let now = Instant::now();
+        self.last_activity_at = now;
+        if !clean.is_empty() && self.smooth_caret {
+            self.recent_insert = Some((range.start, caret, now));
+        } else {
+            self.recent_insert = None;
+        }
         cx.emit(TextInputEvent::Change);
         cx.notify();
     }
@@ -651,6 +748,9 @@ impl EntityInputHandler for TextInput {
         _window: &mut Window,
         cx: &mut gpui::Context<Self>,
     ) {
+        if self.disabled {
+            return;
+        }
         let range = range_utf16
             .as_ref()
             .map(|r| self.range_from_utf16(r))
@@ -872,6 +972,7 @@ fn build_display_and_runs(
     placeholder: &SharedString,
     masked: bool,
     marked_range: Option<&Range<usize>>,
+    recent_insert_fade: Option<(usize, usize, f32)>,
     text_color: Hsla,
     placeholder_color: Hsla,
     font: gpui::Font,
@@ -922,6 +1023,41 @@ fn build_display_and_runs(
         .into_iter()
         .filter(|r| r.len > 0)
         .collect()
+    } else if !is_empty
+        && !masked
+        && let Some((ins_s, ins_e, alpha)) = recent_insert_fade
+    {
+        let total = display_text.len();
+        let mut s = ins_s.min(total);
+        let mut e = ins_e.min(total).max(s);
+        while s > 0 && !display_text.is_char_boundary(s) {
+            s -= 1;
+        }
+        while e < total && !display_text.is_char_boundary(e) {
+            e += 1;
+        }
+        if s < e && alpha < 0.999 {
+            vec![
+                TextRun {
+                    len: s,
+                    ..run.clone()
+                },
+                TextRun {
+                    len: e - s,
+                    color: run.color.opacity(alpha.clamp(0.0, 1.0)),
+                    ..run.clone()
+                },
+                TextRun {
+                    len: total - e,
+                    ..run
+                },
+            ]
+            .into_iter()
+            .filter(|r| r.len > 0)
+            .collect()
+        } else {
+            vec![run]
+        }
     } else {
         vec![run]
     };
@@ -941,7 +1077,8 @@ pub(crate) fn compute_scrollbar_geometry(
         return None;
     }
     let track_h = (viewport_h - 4.0).max(16.0);
-    let thumb_h = ((viewport_h / content_h) * track_h).clamp(20.0, track_h);
+    let min_thumb = 20.0_f32.min(track_h);
+    let thumb_h = ((viewport_h / content_h) * track_h).clamp(min_thumb, track_h);
     let max_scroll = (content_h - viewport_h).max(1.0);
     let t = (scroll_y / max_scroll).clamp(0.0, 1.0);
     let thumb_y = 2.0 + t * (track_h - thumb_h);
@@ -953,7 +1090,9 @@ struct PrepaintState {
     wrapped_lines: Vec<WrappedLineEntry>,
     line_height: Pixels,
     total_height: Pixels,
-    cursor: Option<PaintQuad>,
+    cursor_target: Option<(f32, f32, f32)>,
+    caret_opacity: f32,
+    smooth_caret: bool,
     selections: Vec<PaintQuad>,
     scroll_x: Pixels,
     scroll_y: Pixels,
@@ -1020,6 +1159,7 @@ impl Element for TextInputElement {
                     &input.placeholder,
                     input.masked,
                     input.marked_range.as_ref(),
+                    None,
                     input.text_color,
                     input.placeholder_color,
                     font,
@@ -1035,7 +1175,29 @@ impl Element for TextInputElement {
                     sum.max(line_height)
                 })
                 .unwrap_or(line_height);
-            style.size.height = total_h.clamp(line_height, max_h).into();
+            let target_h = f32::from(total_h.clamp(line_height, max_h));
+            let final_h = {
+                let input = self.input.read(cx);
+                if input.smooth_caret {
+                    let now = Instant::now();
+                    if !input.height_spring_init.get() {
+                        *input.height_spring.borrow_mut() = Spring1D::new(target_h);
+                        input.height_spring_init.set(true);
+                        input.height_last_tick.set(now);
+                        target_h
+                    } else {
+                        let dt = now
+                            .duration_since(input.height_last_tick.get())
+                            .as_secs_f32()
+                            .clamp(1.0 / 240.0, 0.033);
+                        input.height_last_tick.set(now);
+                        input.height_spring.borrow_mut().step(target_h, dt, 800.0, 40.0)
+                    }
+                } else {
+                    target_h
+                }
+            };
+            style.size.height = px(final_h.max(f32::from(line_height))).into();
             return (window.request_layout(style, [], cx), ());
         }
 
@@ -1056,6 +1218,7 @@ impl Element for TextInputElement {
                         &input.placeholder,
                         input.masked,
                         input.marked_range.as_ref(),
+                        None,
                         input.text_color,
                         input.placeholder_color,
                         font.clone(),
@@ -1098,6 +1261,23 @@ impl Element for TextInputElement {
         let cursor = input.cursor_offset();
         let prev_scroll_x = input.scroll_x;
         let prev_scroll_y = input.scroll_y;
+        let smooth_caret = input.smooth_caret;
+        let now = Instant::now();
+        let caret_opacity = caret_blink_opacity(now.duration_since(input.last_activity_at).as_secs_f32());
+        let recent_insert_fade = if smooth_caret {
+            input.recent_insert.and_then(|(s, e, ts)| {
+                let elapsed = now.duration_since(ts).as_secs_f32();
+                if elapsed < 0.075 {
+                    let u = (elapsed / 0.075).clamp(0.0, 1.0);
+                    let eased = 1.0 - (1.0 - u).powi(3);
+                    Some((s, e, 0.35 + 0.65 * eased))
+                } else {
+                    None
+                }
+            })
+        } else {
+            None
+        };
         let style = window.text_style();
         let font_size = style.font_size.to_pixels(window.rem_size());
         let line_height = window.line_height();
@@ -1107,6 +1287,7 @@ impl Element for TextInputElement {
             &input.placeholder,
             masked,
             input.marked_range.as_ref(),
+            recent_insert_fade,
             input.text_color,
             input.placeholder_color,
             style.font(),
@@ -1153,17 +1334,11 @@ impl Element for TextInputElement {
             }
 
             let mut selections = Vec::new();
-            let cursor_quad = if is_empty || selected_range.is_empty() {
-                Some(fill(
-                    Bounds::new(
-                        point(
-                            bounds.left() + cursor_pt.x.clamp(px(0.0), bounds.size.width - px(1.5)),
-                            bounds.top() + cursor_pt.y - next_scroll_y + px(1.0),
-                        ),
-                        size(px(1.5), (line_height - px(2.0)).max(px(12.0))),
-                    ),
-                    color(TEXT_PRIMARY),
-                ))
+            let cursor_target = if is_empty || selected_range.is_empty() {
+                let lx = f32::from(cursor_pt.x.clamp(px(0.0), bounds.size.width - px(2.0)));
+                let ly = f32::from(cursor_pt.y - next_scroll_y + px(1.0));
+                let lh_c = f32::from((line_height - px(2.0)).max(px(12.0)));
+                Some((lx, ly, lh_c))
             } else {
                 let disp_start =
                     content_offset_to_display_offset(&content, selected_range.start, masked);
@@ -1224,7 +1399,9 @@ impl Element for TextInputElement {
                 wrapped_lines: entries,
                 line_height,
                 total_height: total_h,
-                cursor: cursor_quad,
+                cursor_target,
+                caret_opacity,
+                smooth_caret,
                 selections,
                 scroll_x: px(0.0),
                 scroll_y: next_scroll_y,
@@ -1255,20 +1432,10 @@ impl Element for TextInputElement {
             next_scroll_x = cursor_pos.clamp(px(0.0), max_scroll_x);
         }
 
-        let (selections, cursor_quad) = if is_empty || selected_range.is_empty() {
-            (
-                Vec::new(),
-                Some(fill(
-                    Bounds::new(
-                        point(bounds.left() + cursor_pos - next_scroll_x, bounds.top() + px(1.0)),
-                        size(
-                            px(1.5),
-                            (bounds.bottom() - bounds.top() - px(2.0)).max(px(12.0)),
-                        ),
-                    ),
-                    color(TEXT_PRIMARY),
-                )),
-            )
+        let (selections, cursor_target) = if is_empty || selected_range.is_empty() {
+            let lx = f32::from(cursor_pos - next_scroll_x);
+            let lh_c = f32::from((bounds.bottom() - bounds.top() - px(2.0)).max(px(12.0)));
+            (Vec::new(), Some((lx, 1.0, lh_c)))
         } else {
             let disp_start =
                 content_offset_to_display_offset(&content, selected_range.start, masked)
@@ -1300,7 +1467,9 @@ impl Element for TextInputElement {
             wrapped_lines: Vec::new(),
             line_height,
             total_height: line_height,
-            cursor: cursor_quad,
+            cursor_target,
+            caret_opacity,
+            smooth_caret,
             selections,
             scroll_x: next_scroll_x,
             scroll_y: px(0.0),
@@ -1337,7 +1506,8 @@ impl Element for TextInputElement {
             ElementInputHandler::new(bounds, self.input.clone()),
             cx,
         );
-        let is_focused = focus_handle.is_focused(window);
+        let is_disabled = self.input.read(cx).disabled;
+        let is_focused = focus_handle.is_focused(window) && !is_disabled;
         let lh = prepaint.line_height;
 
         window.with_content_mask(Some(ContentMask { bounds }), |window| {
@@ -1363,8 +1533,51 @@ impl Element for TextInputElement {
                     cx,
                 );
             }
-            if is_focused && let Some(cursor) = prepaint.cursor.take() {
-                window.paint_quad(cursor);
+            if is_focused {
+                window.request_animation_frame();
+            }
+            if is_focused && let Some((tx, ty, th)) = prepaint.cursor_target {
+                let (cx_local, cy_local, caret_w) = if prepaint.smooth_caret {
+                    let input = self.input.read(cx);
+                    let now = Instant::now();
+                    if !input.caret_spring_init.get() {
+                        *input.caret_x_spring.borrow_mut() = Spring1D::new(tx);
+                        *input.caret_y_spring.borrow_mut() = Spring1D::new(ty);
+                        input.caret_spring_init.set(true);
+                        input.caret_last_tick.set(now);
+                        (tx, ty, 2.0_f32)
+                    } else {
+                        let dt = now
+                            .duration_since(input.caret_last_tick.get())
+                            .as_secs_f32()
+                            .clamp(1.0 / 240.0, 0.033);
+                        input.caret_last_tick.set(now);
+                        let mut xs = input.caret_x_spring.borrow_mut();
+                        let mut ys = input.caret_y_spring.borrow_mut();
+                        let x = xs.step(tx, dt, 1150.0, 48.0);
+                        let y = ys.step(ty, dt, 1150.0, 48.0);
+                        let vel_boost = (xs.vel.abs() / 1150.0).clamp(0.0, 0.9);
+                        (x, y, 2.0 + vel_boost)
+                    }
+                } else {
+                    (tx, ty, 1.5_f32)
+                };
+
+                let blink_alpha = prepaint.caret_opacity.clamp(0.0, 1.0);
+                if blink_alpha > 0.01 {
+                    let radius = if prepaint.smooth_caret { 1.0 } else { 0.0 };
+                    window.paint_quad(gpui::PaintQuad {
+                        bounds: Bounds::new(
+                            point(bounds.left() + px(cx_local), bounds.top() + px(cy_local)),
+                            size(px(caret_w), px(th)),
+                        ),
+                        corner_radii: Corners::all(px(radius)),
+                        background: color(TEXT_PRIMARY).opacity(blink_alpha).into(),
+                        border_widths: Default::default(),
+                        border_color: Default::default(),
+                        border_style: Default::default(),
+                    });
+                }
             }
             if max_lines > 1
                 && let Some((thumb_y, thumb_h)) = compute_scrollbar_geometry(
@@ -1543,5 +1756,27 @@ mod tests {
         // Tiny minimum thumb clamping for very long prompts
         let (_, h_min) = compute_scrollbar_geometry(100.0, 10_000.0, 50.0).unwrap();
         assert_eq!(h_min, 20.0);
+        // Short viewport during spring expansion must never panic with min > max
+        let (_, h_short) = compute_scrollbar_geometry(18.0, 60.0, 0.0).unwrap();
+        assert_eq!(h_short, 16.0);
+    }
+
+    #[test]
+    fn caret_blink_opacity_holds_solid_then_pulses() {
+        assert_eq!(caret_blink_opacity(0.0), 1.0);
+        assert_eq!(caret_blink_opacity(0.40), 1.0);
+        let mid_off = caret_blink_opacity(0.45 + 1.06 * 0.55);
+        assert!(mid_off < 0.05, "expected off phase, got {mid_off}");
+        let back_on = caret_blink_opacity(0.45 + 1.06 * 1.05);
+        assert!(back_on > 0.90, "expected back on phase, got {back_on}");
+    }
+
+    #[test]
+    fn smooth_caret_spring_converges_cleanly() {
+        let mut s = Spring1D::new(0.0);
+        for _ in 0..120 {
+            s.step(140.0, 1.0 / 60.0, 1150.0, 48.0);
+        }
+        assert!((s.pos - 140.0).abs() < 0.05, "pos={}", s.pos);
     }
 }

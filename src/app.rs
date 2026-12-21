@@ -1887,11 +1887,13 @@ impl PrismApp {
             TextInput::new(cx, "Ask anything")
                 .with_font_size(14.5)
                 .with_multiline(6)
+                .with_smooth_caret(true)
         });
         let chat_tab_input = cx.new(|cx| {
             TextInput::new(cx, "Ask anything")
                 .with_font_size(14.5)
                 .with_multiline(6)
+                .with_smooth_caret(true)
         });
         let comment_search_input = cx.new(|cx| TextInput::new(cx, "Search").with_font_size(12.5));
         let comment_draft_input = cx.new(|cx| {
@@ -3378,6 +3380,8 @@ impl PrismApp {
             w.ai_request_started_at = Some(started_at);
             w.ai_cancel_token = Some(cancel_token.clone());
             w.ai_dock_status = Some("Connecting... 0.0s".to_string());
+            let dock_ti = w.dock_input.clone();
+            dock_ti.update(cx, |ti, cx| ti.set_disabled(true, cx));
 
             let req = AiChatRequest {
                 provider,
@@ -3474,6 +3478,8 @@ impl PrismApp {
                 w.ai_request_started_at = None;
                 w.ai_cancel_token = None;
                 w._ai_edit_task = None;
+                let dock_ti = w.dock_input.clone();
+                dock_ti.update(cx, |ti, cx| ti.set_disabled(false, cx));
 
                 if cancelled {
                     w.ai_dock_status = Some("Cancelled".to_string());
@@ -3550,6 +3556,10 @@ impl PrismApp {
             w.ai_request_started_at = None;
             w.ai_streaming_chat_preview.clear();
             w.ai_dock_status = None;
+            let dock_ti = w.dock_input.clone();
+            let chat_ti = w.chat_tab_input.clone();
+            dock_ti.update(cx, |ti, cx| ti.set_disabled(false, cx));
+            chat_ti.update(cx, |ti, cx| ti.set_disabled(false, cx));
         }
         self.show_toast("Stopped AI request", cx);
         cx.notify();
@@ -4463,6 +4473,7 @@ impl PrismApp {
                         level: 0.0,
                         gpu_ready: already_warm,
                         live_transcribing: false,
+                        paused: false,
                     };
                 }
 
@@ -4521,6 +4532,9 @@ impl PrismApp {
                         if stop_live.load(Ordering::Acquire) {
                             return;
                         }
+                        if rec_live.is_paused() {
+                            continue;
+                        }
 
                         let (committed_offset, last_total, has_partial) = {
                             let Ok(s) = sess_live.lock() else {
@@ -4564,6 +4578,9 @@ impl PrismApp {
                         }
                         if stop_live.load(Ordering::Acquire) {
                             return;
+                        }
+                        if rec_live.is_paused() {
+                            continue;
                         }
 
                         if let Ok(raw_text) = res {
@@ -4636,6 +4653,7 @@ impl PrismApp {
                                         level: rec.level(),
                                         gpu_ready,
                                         live_transcribing,
+                                        paused: rec.is_paused(),
                                     };
                                     cx.notify();
                                     true
@@ -4657,6 +4675,67 @@ impl PrismApp {
                 cx.notify();
             }
         }
+    }
+
+    pub fn toggle_voice_pause(&mut self, cx: &mut Context<Self>) {
+        use crate::components::ai_dock::VoiceInputState;
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let Some(rec) = w.voice_recorder.as_ref() else {
+            return;
+        };
+        let paused = rec.toggle_pause();
+        if let VoiceInputState::Recording {
+            elapsed_secs,
+            gpu_ready,
+            live_transcribing,
+            ..
+        } = w.voice_state
+        {
+            w.voice_state = VoiceInputState::Recording {
+                elapsed_secs,
+                level: if paused { 0.0 } else { rec.level() },
+                gpu_ready,
+                live_transcribing,
+                paused,
+            };
+        }
+        cx.notify();
+    }
+
+    #[allow(dead_code)]
+    pub fn cancel_voice_dictation(&mut self, cx: &mut Context<Self>) {
+        use std::sync::atomic::Ordering;
+        use crate::components::ai_dock::VoiceInputState;
+        let (target_input, restore_text) = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            if let Some(flag) = w.voice_live_stop.take() {
+                flag.store(true, Ordering::Release);
+            }
+            let base = w
+                .voice_live_session
+                .take()
+                .and_then(|s| s.lock().ok().map(|g| g.base_text.clone()));
+            w._voice_live_task = None;
+            w._voice_poll_task = None;
+            if let Some(rec) = w.voice_recorder.take() {
+                rec.cancel();
+            }
+            w.voice_state = VoiceInputState::Idle;
+            let ti = if w.voice_target_is_chat_tab {
+                w.chat_tab_input.clone()
+            } else {
+                w.dock_input.clone()
+            };
+            (ti, base)
+        };
+        if let Some(text) = restore_text {
+            target_input.update(cx, |ti, cx| ti.set_text(text, cx));
+        }
+        cx.notify();
     }
 
     pub fn run_ai_debug_test_stream(&mut self, cx: &mut Context<Self>) {
@@ -5614,6 +5693,8 @@ impl PrismApp {
             w.ai_request_started_at = Some(started_at);
             w.ai_cancel_token = Some(cancel_token.clone());
             w.ai_streaming_chat_preview.clear();
+            let chat_ti = w.chat_tab_input.clone();
+            chat_ti.update(cx, |ti, cx| ti.set_disabled(true, cx));
             let pid = w.project.summary.id.clone();
             let base_revision = w.edit_revision;
             let reasoning_level = w.ai_reasoning_level;
@@ -5716,6 +5797,8 @@ impl PrismApp {
                 let cancelled = cancel_token.is_cancelled();
                 if w.ai_pending_chat_id.as_deref() == Some(chat_id.as_str()) {
                     w.ai_pending_chat_id = None;
+                    let chat_ti = w.chat_tab_input.clone();
+                    chat_ti.update(cx, |ti, cx| ti.set_disabled(false, cx));
                 }
                 w.ai_request_started_at = None;
                 w.ai_cancel_token = None;
@@ -6411,13 +6494,26 @@ impl PrismApp {
         };
 
         let download_dir = self.settings.resolved_pdf_dir();
-        let out_path = download_dir.join(format!("{file_stem}.pdf"));
+        let suggested_name = format!("{file_stem}.pdf");
+        let _ = std::fs::create_dir_all(&download_dir);
         let project_dir = self.storage.project_dir(&project_id);
+        let prompt_rx = cx.prompt_for_new_path(&download_dir, Some(&suggested_name));
         let task = cx.spawn(async move |this, cx| {
+            let chosen = match prompt_rx.await {
+                Ok(Ok(Some(p))) => p,
+                _ => return,
+            };
+            let out_path = if chosen.extension().is_none() {
+                chosen.with_extension("pdf")
+            } else {
+                chosen
+            };
             let res = cx
                 .background_executor()
                 .spawn(async move {
-                    let _ = std::fs::create_dir_all(&download_dir);
+                    if let Some(parent) = out_path.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
                     crate::latex::pdf_export::export_project_pdf(
                         &project_dir,
                         &main_file,
@@ -7915,7 +8011,7 @@ impl PrismApp {
             (false, 18.0, 16.0)
         } else {
             match &self.screen {
-                AppScreen::Onboarding(_) => (false, 18.0, 18.0),
+                AppScreen::Onboarding(_) => (false, 14.0, 18.0),
                 AppScreen::Dashboard => (false, 26.0, 20.0),
                 AppScreen::Workspace(ws) => {
                     let is_pdf_top_right = !ws.tools_open || ws.preview_fullscreen;

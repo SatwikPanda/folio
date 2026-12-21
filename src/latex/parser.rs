@@ -4207,7 +4207,7 @@ mod tests {
 
     #[test]
     fn lint_finds_overfull_hbox_in_example() {
-        let files = vec!["diagram.jpg".to_string(), "main.tex".to_string()];
+        let files = vec!["main.tex".to_string()];
         let diags = lint_latex("main.tex", EXAMPLE_MAIN_TEX, &files);
         assert!(diags.iter().any(|d| d.message.contains("Overfull \\hbox")));
         assert!(!diags.iter().any(|d| d.severity == DiagnosticSeverity::Error));

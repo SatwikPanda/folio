@@ -125,7 +125,6 @@ pub const AI_DOCK_SEND_READY_HOVER: u32 = BRAND_BLUE_HOVER;
 
 // Folio onboarding palette (neutral brand black/dark surfaces + Recordly electric blue CTA)
 pub const ONBOARDING_BG: u32 = BG_APP;
-pub const ONBOARDING_STAGE_BG: u32 = 0x101113;
 pub const ONBOARDING_CARD_BG: u32 = N800;
 pub const ONBOARDING_CARD_HOVER: u32 = N750;
 pub const ONBOARDING_CARD_BORDER: u32 = N700;
@@ -190,24 +189,24 @@ pub fn dock_shadow() -> Vec<BoxShadow> {
 pub fn composer_shadow(focused: bool) -> Vec<BoxShadow> {
     let mut shadows = vec![
         BoxShadow {
-            color: rgba(0x00000099).into(),
-            offset: point(px(0.0), px(12.0)),
-            blur_radius: px(32.0),
+            color: rgba(0x00000080).into(),
+            offset: point(px(0.0), px(6.0)),
+            blur_radius: px(18.0),
             spread_radius: px(0.0),
         },
         BoxShadow {
-            color: rgba(0x00000066).into(),
-            offset: point(px(0.0), px(2.0)),
-            blur_radius: px(10.0),
+            color: rgba(0x00000059).into(),
+            offset: point(px(0.0), px(1.5)),
+            blur_radius: px(6.0),
             spread_radius: px(0.0),
         },
     ];
     if focused {
         shadows.push(BoxShadow {
-            color: rgba(0xade8f01c).into(),
+            color: rgba(0x0485f724).into(),
             offset: point(px(0.0), px(0.0)),
-            blur_radius: px(18.0),
-            spread_radius: px(1.0),
+            blur_radius: px(14.0),
+            spread_radius: px(0.0),
         });
     }
     shadows

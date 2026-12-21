@@ -43,6 +43,23 @@ const PROVIDER_OLLAMA_COLOR_PNG: &[u8] = include_bytes!(concat!(
     "/assets/icons/provider_ollama_color.png"
 ));
 
+const FOLIO_LOGO_32_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/icons/logo/logo-mark-32.png"
+));
+const FOLIO_LOGO_64_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/icons/logo/logo-mark-64.png"
+));
+const FOLIO_LOGO_128_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/icons/logo/logo-mark-128.png"
+));
+const FOLIO_LOGO_256_PNG: &[u8] = include_bytes!(concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/assets/icons/logo/logo-mark-256.png"
+));
+
 pub struct PrismAssets;
 
 impl PrismAssets {
@@ -257,6 +274,63 @@ pub fn provider_color_image(provider: AiProvider) -> Arc<Image> {
     }
 }
 
+/// Picks the smallest embedded Folio logo mip that stays crisp at 2× HiDPI.
+pub fn folio_logo_mip_px(target_logical_px: f32) -> u32 {
+    let needed = target_logical_px * 2.0;
+    if needed <= 32.0 {
+        32
+    } else if needed <= 64.0 {
+        64
+    } else if needed <= 128.0 {
+        128
+    } else {
+        256
+    }
+}
+
+/// Returns the cached mip-selected Folio logomark PNG for `target_logical_px`.
+pub fn folio_logo_image(target_logical_px: f32) -> Arc<Image> {
+    static LOGO_32: OnceLock<Arc<Image>> = OnceLock::new();
+    static LOGO_64: OnceLock<Arc<Image>> = OnceLock::new();
+    static LOGO_128: OnceLock<Arc<Image>> = OnceLock::new();
+    static LOGO_256: OnceLock<Arc<Image>> = OnceLock::new();
+
+    match folio_logo_mip_px(target_logical_px) {
+        32 => LOGO_32
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    FOLIO_LOGO_32_PNG.to_vec(),
+                ))
+            })
+            .clone(),
+        64 => LOGO_64
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    FOLIO_LOGO_64_PNG.to_vec(),
+                ))
+            })
+            .clone(),
+        128 => LOGO_128
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    FOLIO_LOGO_128_PNG.to_vec(),
+                ))
+            })
+            .clone(),
+        _ => LOGO_256
+            .get_or_init(|| {
+                Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    FOLIO_LOGO_256_PNG.to_vec(),
+                ))
+            })
+            .clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -294,5 +368,28 @@ mod tests {
             assert!(bytes.len() > 100);
             assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
         }
+    }
+
+    #[test]
+    fn embedded_folio_logo_mips_are_valid() {
+        let mips: [(&[u8], u32); 4] = [
+            (FOLIO_LOGO_32_PNG, 32),
+            (FOLIO_LOGO_64_PNG, 64),
+            (FOLIO_LOGO_128_PNG, 128),
+            (FOLIO_LOGO_256_PNG, 256),
+        ];
+        for (bytes, expected_px) in mips {
+            assert!(bytes.len() > 100);
+            assert_eq!(&bytes[..8], b"\x89PNG\r\n\x1a\n");
+            let width = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
+            let height = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
+            assert_eq!(width, expected_px);
+            assert_eq!(height, expected_px);
+        }
+
+        assert_eq!(folio_logo_mip_px(16.0), 32);
+        assert_eq!(folio_logo_mip_px(24.0), 64);
+        assert_eq!(folio_logo_mip_px(64.0), 128);
+        assert_eq!(folio_logo_mip_px(96.0), 256);
     }
 }

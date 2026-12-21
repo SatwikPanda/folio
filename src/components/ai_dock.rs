@@ -19,8 +19,11 @@ use crate::models::{
 };
 use crate::ui::anim;
 use crate::ui::assets::{icon, provider_color_image};
+use crate::ui::morph_text::MorphingText;
 use crate::ui::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
-use crate::ui::squircle::{SquircleButtonStyle, paint_squircle_button_styled};
+use crate::ui::squircle::{
+    SquircleButtonStyle, paint_circle_button_styled,
+};
 use crate::ui::theme::{
     ACCENT_ERROR, ACCENT_WARNING, AI_ACCENT_BLUE, AI_ACCENT_FAST, AI_CODE_BG, AI_CODE_HEADER_BG, AI_COMPOSER_BG,
     AI_COMPOSER_BG_FOCUSED, AI_COMPOSER_BORDER, AI_COMPOSER_BORDER_FOCUSED, AI_DOCK_CARD_BG,
@@ -29,7 +32,7 @@ use crate::ui::theme::{
     AI_INLINE_CODE_BG, AI_POPOVER_BG, AI_SURFACE_ACTIVE, AI_SURFACE_ELEVATED, AI_SURFACE_HOVER,
     BG_CODE, BRAND_BLUE, FONT_MONO, N50, SYNTAX_COMMAND, TEXT_PRIMARY, TEXT_SECONDARY,
     TEXT_TERTIARY, TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT, color, color_alpha, composer_shadow,
-    popover_shadow, provider_accent_color, radius_pill,
+    menu_shadow, popover_shadow, provider_accent_color, radius_pill,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -88,6 +91,7 @@ pub enum VoiceInputState {
         level: f32,
         gpu_ready: bool,
         live_transcribing: bool,
+        paused: bool,
     },
     Transcribing,
 }
@@ -226,11 +230,21 @@ pub fn resolve_ai_glow_mode(is_busy: bool, voice_state: VoiceInputState) -> AiGl
         VoiceInputState::Recording {
             level,
             live_transcribing,
+            paused,
             ..
-        } => AiGlowMode::Voice {
-            level,
-            live_transcribing,
-        },
+        } => {
+            if paused {
+                AiGlowMode::Voice {
+                    level: 0.06,
+                    live_transcribing: false,
+                }
+            } else {
+                AiGlowMode::Voice {
+                    level,
+                    live_transcribing,
+                }
+            }
+        }
         VoiceInputState::Transcribing => AiGlowMode::Loading,
         VoiceInputState::Idle => {
             if is_busy {
@@ -444,6 +458,7 @@ pub struct AiDockActions {
     pub on_open_ai_settings: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_open_ai_debug: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_voice: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_toggle_voice_pause: Rc<dyn Fn(&mut Window, &mut App)>,
 }
 
 fn popover_anim_key(pop: AiDockPopover) -> usize {
@@ -485,15 +500,6 @@ pub fn render_floating_ai_dock(
                 render_composer_popover("dock", pop, state, &actions),
             ))
         })
-        // Animated live streaming status pill directly above the composer when busy.
-        .when(state.popover.is_none() && state.is_busy, |col| {
-            col.child(anim::pop_up_fade(
-                "dock-stream-pill-anim",
-                160,
-                6.0,
-                render_live_streaming_pill(state, &actions),
-            ))
-        })
         // Main elevated composer card
         .child(render_composer_card(
             "dock",
@@ -506,6 +512,7 @@ pub fn render_floating_ai_dock(
         ))
 }
 
+#[allow(dead_code)]
 fn render_live_streaming_pill(state: &AiComposerState, actions: &AiDockActions) -> Div {
     let on_debug = actions.on_open_ai_debug.clone();
     let on_stop = actions.on_stop.clone();
@@ -780,6 +787,7 @@ fn render_composer_card(
     let on_stop = actions.on_stop.clone();
     let on_debug = actions.on_open_ai_debug.clone();
     let on_toggle_voice = actions.on_toggle_voice.clone();
+    let on_toggle_voice_pause = actions.on_toggle_voice_pause.clone();
     let on_settings = actions.on_open_ai_settings.clone();
     let on_drop_sidebar = actions.on_drop_sidebar_file.clone();
     let on_drop_external = actions.on_drop_external_files.clone();
@@ -1073,7 +1081,9 @@ fn render_composer_card(
                 })
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cx.stop_propagation();
-                    window.focus(&focus_outer);
+                    if !is_busy {
+                        window.focus(&focus_outer);
+                    }
                 })
                 .on_mouse_up(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();
@@ -1120,9 +1130,10 @@ fn render_composer_card(
                             })),
                     )
                 })
-                // Row 1: Prompt input
+                // Row 1: Prompt input (dimmed & locked while AI is responding)
                 .child(
                     div()
+                        .relative()
                         .w_full()
                         .min_w_0()
                         .flex()
@@ -1130,11 +1141,25 @@ fn render_composer_card(
                         .overflow_hidden()
                         .px(px(6.0))
                         .min_h(px(24.0))
+                        .when(is_busy, |d| d.opacity(0.42))
                         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                             cx.stop_propagation();
-                            window.focus(&input_focus);
+                            if !is_busy {
+                                window.focus(&input_focus);
+                            }
                         })
-                        .child(input.clone()),
+                        .child(input.clone())
+                        .when(is_busy, |d| {
+                            d.child(
+                                div()
+                                    .absolute()
+                                    .inset_0()
+                                    .cursor_default()
+                                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                        cx.stop_propagation();
+                                    }),
+                            )
+                        }),
                 )
                 // Row 2: Borderless bottom controls bar
                 .child(
@@ -1159,7 +1184,7 @@ fn render_composer_card(
                                         .size(px(30.0))
                                         .flex_shrink_0()
                                         .rounded(radius_pill())
-                                        .when(tools_open, |d| {
+                                        .when(!is_busy && tools_open, |d| {
                                             d.bg(color(TOOLS_BG))
                                                 .border_1()
                                                 .border_color(color(TOOLS_BG_HOVER))
@@ -1167,23 +1192,34 @@ fn render_composer_card(
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| {
-                                            s.bg(color(if tools_open {
-                                                TOOLS_BG_HOVER
-                                            } else {
-                                                AI_DOCK_GHOST_HOVER
-                                            }))
-                                        })
-                                        .active(|s| s.opacity(0.75))
-                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                            cx.stop_propagation();
-                                            on_toggle_tools(AiDockPopover::ToolsMenu, w, cx);
+                                        .when(is_busy, |d| d.opacity(0.35).cursor_default())
+                                        .when(!is_busy, |d| {
+                                            d.cursor_pointer()
+                                                .hover(|s| {
+                                                    s.bg(color(if tools_open {
+                                                        TOOLS_BG_HOVER
+                                                    } else {
+                                                        AI_DOCK_GHOST_HOVER
+                                                    }))
+                                                })
+                                                .active(|s| s.opacity(0.75))
+                                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                                    cx.stop_propagation();
+                                                    on_toggle_tools(
+                                                        AiDockPopover::ToolsMenu,
+                                                        w,
+                                                        cx,
+                                                    );
+                                                })
                                         })
                                         .child(icon(
-                                            if tools_open { "close" } else { "plus" },
-                                            if tools_open { 12.5 } else { 16.0 },
-                                            color(if tools_open {
+                                            if tools_open && !is_busy {
+                                                "close"
+                                            } else {
+                                                "plus"
+                                            },
+                                            if tools_open && !is_busy { 12.5 } else { 16.0 },
+                                            color(if tools_open && !is_busy {
                                                 TOOLS_TEXT
                                             } else {
                                                 TEXT_PRIMARY
@@ -1191,271 +1227,393 @@ fn render_composer_card(
                                         )),
                                 ),
                         )
-                        // Right controls: Reasoning level slider icon, Model selector, Voice mic, Send/Stop circle
-                        .child(
+                        // Right controls: Reasoning & Model smoothly animate out when Voice is active,
+                        // replaced by the floating light voice pill (Reference Image 1) with spring entrance.
+                        .child({
+                            let vs = state.voice_state;
+                            let active_here = state.voice_active_here;
+                            let is_recording = matches!(vs, VoiceInputState::Recording { .. });
+                            let is_transcribing = matches!(vs, VoiceInputState::Transcribing);
+                            let show_expanded = active_here && (is_recording || is_transcribing);
+                            let voice_mode_active =
+                                (is_recording && (active_here || !is_busy))
+                                    || (show_expanded && is_transcribing);
+
                             div()
                                 .flex()
                                 .flex_row()
                                 .items_center()
                                 .gap(px(6.0))
                                 .flex_shrink_0()
-                                .child(
-                                    div()
-                                        .id((id_prefix, 6u64))
-                                        .size(px(30.0))
-                                        .flex_shrink_0()
-                                        .rounded(px(9.0))
-                                        .when(reasoning_open, |d| {
-                                            d.bg(color(TOOLS_BG))
-                                                .border_1()
-                                                .border_color(color(TOOLS_BG_HOVER))
-                                        })
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .cursor_pointer()
-                                        .hover(|s| {
-                                            s.bg(color(if reasoning_open {
-                                                TOOLS_BG_HOVER
-                                            } else {
-                                                AI_DOCK_GHOST_HOVER
-                                            }))
-                                        })
-                                        .active(|s| s.opacity(0.78))
-                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                            cx.stop_propagation();
-                                            on_toggle_reasoning(
-                                                AiDockPopover::ReasoningPicker,
-                                                w,
-                                                cx,
-                                            );
-                                        })
-                                        .child(icon(
-                                            "reasoning_sliders",
-                                            15.0,
-                                            color(if reasoning_open {
-                                                TOOLS_TEXT
-                                            } else {
-                                                TEXT_SECONDARY
-                                            }),
-                                        )),
-                                )
-                                .child(
-                                    div()
-                                        .id((id_prefix, 3u64))
-                                        .h(px(30.0))
-                                        .px(px(9.0))
-                                        .rounded(px(9.0))
-                                        .when(model_open, |d| {
-                                            d.bg(color(TOOLS_BG))
-                                                .border_1()
-                                                .border_color(color(TOOLS_BG_HOVER))
-                                        })
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .cursor_pointer()
-                                        .hover(|s| {
-                                            s.bg(color(if model_open {
-                                                TOOLS_BG_HOVER
-                                            } else {
-                                                AI_DOCK_GHOST_HOVER
-                                            }))
-                                        })
-                                        .active(|s| s.opacity(0.8))
-                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                            cx.stop_propagation();
-                                            if has_api_key {
-                                                on_toggle_models(AiDockPopover::ModelPicker, w, cx);
-                                            } else {
-                                                on_settings(w, cx);
-                                            }
-                                        })
-                                        .child(if has_api_key {
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(13.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(color(if model_open {
+                                // Model + Reasoning controls (collapse away while recording)
+                                .when(!voice_mode_active, |row| {
+                                    row.child(
+                                        div()
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id((id_prefix, 6u64))
+                                                    .size(px(30.0))
+                                                    .flex_shrink_0()
+                                                    .rounded(px(9.0))
+                                                    .when(!is_busy && reasoning_open, |d| {
+                                                        d.bg(color(TOOLS_BG))
+                                                            .border_1()
+                                                            .border_color(color(TOOLS_BG_HOVER))
+                                                    })
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .when(is_busy, |d| {
+                                                        d.opacity(0.35).cursor_default()
+                                                    })
+                                                    .when(!is_busy, |d| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(color(if reasoning_open {
+                                                                    TOOLS_BG_HOVER
+                                                                } else {
+                                                                    AI_DOCK_GHOST_HOVER
+                                                                }))
+                                                            })
+                                                            .active(|s| s.opacity(0.78))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, w, cx| {
+                                                                    cx.stop_propagation();
+                                                                    on_toggle_reasoning(
+                                                                        AiDockPopover::ReasoningPicker,
+                                                                        w,
+                                                                        cx,
+                                                                    );
+                                                                },
+                                                            )
+                                                    })
+                                                    .child(icon(
+                                                        "reasoning_sliders",
+                                                        15.0,
+                                                        color(if reasoning_open && !is_busy {
                                                             TOOLS_TEXT
                                                         } else {
-                                                            TEXT_PRIMARY
-                                                        }))
-                                                        .whitespace_nowrap()
-                                                        .child(model_primary),
-                                                )
-                                                .when(!model_secondary.is_empty(), |row| {
-                                                    row.child(
-                                                        div()
-                                                            .text_size(px(13.0))
-                                                            .font_weight(FontWeight::NORMAL)
-                                                            .text_color(if model_open {
-                                                                color_alpha(0xade8f0aa)
-                                                            } else {
-                                                                color(TEXT_TERTIARY)
+                                                            TEXT_SECONDARY
+                                                        }),
+                                                    )),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id((id_prefix, 3u64))
+                                                    .h(px(30.0))
+                                                    .px(px(9.0))
+                                                    .rounded(px(9.0))
+                                                    .when(!is_busy && model_open, |d| {
+                                                        d.bg(color(TOOLS_BG))
+                                                            .border_1()
+                                                            .border_color(color(TOOLS_BG_HOVER))
+                                                    })
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(5.0))
+                                                    .when(is_busy, |d| {
+                                                        d.opacity(0.35).cursor_default()
+                                                    })
+                                                    .when(!is_busy, |d| {
+                                                        d.cursor_pointer()
+                                                            .hover(|s| {
+                                                                s.bg(color(if model_open {
+                                                                    TOOLS_BG_HOVER
+                                                                } else {
+                                                                    AI_DOCK_GHOST_HOVER
+                                                                }))
                                                             })
-                                                            .whitespace_nowrap()
-                                                            .child(model_secondary),
-                                                    )
-                                                })
-                                                .into_any_element()
-                                        } else {
-                                            div()
-                                                .flex()
-                                                .flex_row()
-                                                .items_center()
-                                                .gap(px(5.0))
-                                                .child(icon("lock", 12.0, color(ACCENT_WARNING)))
-                                                .child(
-                                                    div()
-                                                        .text_size(px(13.0))
-                                                        .font_weight(FontWeight::SEMIBOLD)
-                                                        .text_color(color(ACCENT_WARNING))
-                                                        .whitespace_nowrap()
-                                                        .child("Setup"),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .text_size(px(13.0))
-                                                        .font_weight(FontWeight::NORMAL)
-                                                        .text_color(color(TEXT_TERTIARY))
-                                                        .whitespace_nowrap()
-                                                        .child(state.provider_label),
-                                                )
-                                                .into_any_element()
-                                        }),
-                                )
+                                                            .active(|s| s.opacity(0.8))
+                                                            .on_mouse_down(
+                                                                MouseButton::Left,
+                                                                move |_, w, cx| {
+                                                                    cx.stop_propagation();
+                                                                    if has_api_key {
+                                                                        on_toggle_models(
+                                                                            AiDockPopover::ModelPicker,
+                                                                            w,
+                                                                            cx,
+                                                                        );
+                                                                    } else {
+                                                                        on_settings(w, cx);
+                                                                    }
+                                                                },
+                                                            )
+                                                    })
+                                                    .child(if has_api_key {
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(color(if model_open {
+                                                                        TOOLS_TEXT
+                                                                    } else {
+                                                                        TEXT_PRIMARY
+                                                                    }))
+                                                                    .whitespace_nowrap()
+                                                                    .child(model_primary),
+                                                            )
+                                                            .when(
+                                                                !model_secondary.is_empty(),
+                                                                |row| {
+                                                                    row.child(
+                                                                        div()
+                                                                            .text_size(px(13.0))
+                                                                            .font_weight(
+                                                                                FontWeight::NORMAL,
+                                                                            )
+                                                                            .text_color(
+                                                                                if model_open {
+                                                                                    color_alpha(
+                                                                                        0xade8f0aa,
+                                                                                    )
+                                                                                } else {
+                                                                                    color(
+                                                                                        TEXT_TERTIARY,
+                                                                                    )
+                                                                                },
+                                                                            )
+                                                                            .whitespace_nowrap()
+                                                                            .child(model_secondary),
+                                                                    )
+                                                                },
+                                                            )
+                                                            .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(5.0))
+                                                            .child(icon(
+                                                                "lock",
+                                                                12.0,
+                                                                color(ACCENT_WARNING),
+                                                            ))
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(FontWeight::SEMIBOLD)
+                                                                    .text_color(color(
+                                                                        ACCENT_WARNING,
+                                                                    ))
+                                                                    .whitespace_nowrap()
+                                                                    .child("Setup"),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .text_size(px(13.0))
+                                                                    .font_weight(FontWeight::NORMAL)
+                                                                    .text_color(color(TEXT_TERTIARY))
+                                                                    .whitespace_nowrap()
+                                                                    .child(state.provider_label),
+                                                            )
+                                                            .into_any_element()
+                                                    }),
+                                            )
+                                            .with_animation(
+                                                (id_prefix, 301u64),
+                                                Animation::new(Duration::from_millis(220))
+                                                    .with_easing(ease_out_quint()),
+                                                |this, t| {
+                                                    this.opacity(t)
+                                                        .ml(px(6.0 * (1.0 - t)))
+                                                },
+                                            ),
+                                    )
+                                })
+                                // Voice button OR Spring-animated Light Recording Pill
                                 .child({
-                                    let vs = state.voice_state;
-                                    let active_here = state.voice_active_here;
-                                    let is_recording = matches!(vs, VoiceInputState::Recording { .. });
-                                    let is_transcribing = matches!(vs, VoiceInputState::Transcribing);
-                                    let show_expanded = active_here && (is_recording || is_transcribing);
                                     if is_recording && (active_here || !is_busy) {
-                                        let (elapsed_secs, level, gpu_ready, live_transcribing) = match vs {
+                                        let (gpu_ready, paused) = match vs {
                                             VoiceInputState::Recording {
-                                                elapsed_secs,
-                                                level,
                                                 gpu_ready,
-                                                live_transcribing,
-                                            } => (elapsed_secs, level, gpu_ready, live_transcribing),
-                                            _ => (0.0, 0.0, false, false),
+                                                paused,
+                                                ..
+                                            } => (gpu_ready, paused),
+                                            _ => (false, false),
                                         };
-                                        let total_s = elapsed_secs.max(0.0) as u32;
-                                        let mins = total_s / 60;
-                                        let secs = total_s % 60;
-                                        let prefix = if !gpu_ready {
-                                            "GPU"
-                                        } else if live_transcribing {
-                                            "Live"
+                                        let (sq_col, label_txt, label_col) = if !gpu_ready {
+                                            (0x8c4c50, "Wait", 0x9e6367)
+                                        } else if paused {
+                                            (0x8c4c50, "Paused", 0x9e6367)
                                         } else {
-                                            "Rec"
+                                            (0xff3b30, "Speak", 0xff453a)
                                         };
-                                        let timer_txt = format!("{prefix} · {mins}:{secs:02}");
-                                        let bar_w = (4.0 + level.clamp(0.0, 1.0) * 14.0).round();
-                                        let dot_col = if !gpu_ready {
-                                            ACCENT_WARNING
-                                        } else {
-                                            ACCENT_ERROR
-                                        };
-                                        div()
-                                            .id((id_prefix, 4u64))
-                                            .h(px(30.0))
-                                            .px(px(9.0))
+                                        let pill = div()
+                                            .h(px(34.0))
+                                            .px(px(12.0))
                                             .rounded(radius_pill())
-                                            .bg(color_alpha(0xff3d2f28))
+                                            .bg(color(0x0b0c0e))
                                             .border_1()
-                                            .border_color(color_alpha(0xff3d2f66))
+                                            .border_color(color_alpha(0xffffff22))
+                                            .shadow(menu_shadow())
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(6.0))
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(color_alpha(0xff3d2f3a)))
-                                            .active(|s| s.opacity(0.8))
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                on_toggle_voice(w, cx);
-                                            })
-                                            .child(anim::pulse_opacity(
-                                                (id_prefix, 41u64),
-                                                750,
-                                                0.45,
-                                                1.0,
-                                                div()
-                                                    .size(px(7.0))
-                                                    .rounded(radius_pill())
-                                                    .bg(color(dot_col)),
-                                            ))
+                                            .gap(px(9.0))
+                                            // Stop + status text
                                             .child(
                                                 div()
-                                                    .h(px(4.0))
-                                                    .w(px(18.0))
-                                                    .rounded(radius_pill())
-                                                    .bg(color_alpha(0xffffff1a))
-                                                    .overflow_hidden()
+                                                    .id((id_prefix, 4u64))
+                                                    .h(px(26.0))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .cursor_pointer()
+                                                    .active(|s| s.opacity(0.72))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        move |_, w, cx| {
+                                                            cx.stop_propagation();
+                                                            on_toggle_voice(w, cx);
+                                                        },
+                                                    )
                                                     .child(
                                                         div()
-                                                            .h_full()
-                                                            .w(px(bar_w))
-                                                            .rounded(radius_pill())
-                                                            .bg(color(dot_col)),
+                                                            .size(px(11.0))
+                                                            .flex_shrink_0()
+                                                            .rounded(px(3.0))
+                                                            .bg(color(sq_col)),
+                                                    )
+                                                    .child(
+                                                        MorphingText::new(
+                                                            "voice-pill-status",
+                                                            label_txt,
+                                                        )
+                                                        .font_size(12.5)
+                                                        .line_height(15.0)
+                                                        .weight(FontWeight::SEMIBOLD)
+                                                        .color(color(label_col)),
                                                     ),
                                             )
+                                            // Thin vertical separator
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::SEMIBOLD)
-                                                    .text_color(color(dot_col))
-                                                    .whitespace_nowrap()
-                                                    .child(timer_txt),
+                                                    .w(px(1.0))
+                                                    .h(px(15.0))
+                                                    .flex_shrink_0()
+                                                    .bg(color_alpha(0xffffff22)),
                                             )
-                                            .into_any_element()
+                                            // Pause / Resume toggle
+                                            .child(
+                                                div()
+                                                    .id((id_prefix, 43u64))
+                                                    .size(px(24.0))
+                                                    .rounded(radius_pill())
+                                                    .flex()
+                                                    .items_center()
+                                                    .justify_center()
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.bg(color_alpha(0xffffff16)))
+                                                    .active(|s| s.opacity(0.65))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        move |_, w, cx| {
+                                                            cx.stop_propagation();
+                                                            on_toggle_voice_pause(w, cx);
+                                                        },
+                                                    )
+                                                    .child(if paused {
+                                                        icon("chevron_right", 14.0, color(N50))
+                                                            .into_any_element()
+                                                    } else {
+                                                        div()
+                                                            .flex()
+                                                            .flex_row()
+                                                            .items_center()
+                                                            .gap(px(2.5))
+                                                            .child(
+                                                                div()
+                                                                    .w(px(2.5))
+                                                                    .h(px(11.0))
+                                                                    .rounded(px(1.0))
+                                                                    .bg(color(N50)),
+                                                            )
+                                                            .child(
+                                                                div()
+                                                                    .w(px(2.5))
+                                                                    .h(px(11.0))
+                                                                    .rounded(px(1.0))
+                                                                    .bg(color(N50)),
+                                                            )
+                                                            .into_any_element()
+                                                    }),
+                                            );
+                                        pill.with_animation(
+                                            (id_prefix, 401u64),
+                                            Animation::new(Duration::from_millis(380)),
+                                            |this, t| {
+                                                // Compute spring overshoot inside the closure so GPUI's
+                                                // easing delta stays strictly within 0.0..=1.0.
+                                                let s = 1.0 - (-7.5 * t).exp() * (t * 10.5).cos();
+                                                let op = (t * 2.4).clamp(0.0, 1.0);
+                                                this.opacity(op).ml(px((1.0 - s) * 14.0))
+                                            },
+                                        )
+                                        .into_any_element()
                                     } else if show_expanded && is_transcribing {
-                                        let dot_col = AI_ACCENT_BLUE;
-                                        let label = "Finishing...";
-                                        div()
-                                            .id((id_prefix, 4u64))
-                                            .h(px(30.0))
-                                            .px(px(9.0))
+                                        let pill = div()
+                                            .h(px(34.0))
+                                            .px(px(12.0))
                                             .rounded(radius_pill())
-                                            .bg(color(AI_DOCK_TRAY_BG))
+                                            .bg(color(0x0b0c0e))
                                             .border_1()
-                                            .border_color(color(AI_DOCK_TRAY_BORDER))
+                                            .border_color(color_alpha(0xffffff22))
+                                            .shadow(menu_shadow())
                                             .flex()
                                             .flex_row()
                                             .items_center()
-                                            .gap(px(5.0))
-                                            .cursor_pointer()
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                on_toggle_voice(w, cx);
-                                            })
-                                            .child(anim::pulse_opacity(
-                                                (id_prefix, 42u64),
-                                                850,
-                                                0.45,
-                                                1.0,
-                                                div()
-                                                    .size(px(6.5))
-                                                    .rounded(radius_pill())
-                                                    .bg(color(dot_col)),
-                                            ))
+                                            .gap(px(7.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(11.5))
-                                                    .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(color(TEXT_SECONDARY))
-                                                    .whitespace_nowrap()
-                                                    .child(label),
-                                            )
-                                            .into_any_element()
+                                                    .id((id_prefix, 4u64))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(7.0))
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        move |_, w, cx| {
+                                                            cx.stop_propagation();
+                                                            on_toggle_voice(w, cx);
+                                                        },
+                                                    )
+                                                    .child(anim::pulse_opacity(
+                                                        (id_prefix, 42u64),
+                                                        780,
+                                                        0.45,
+                                                        1.0,
+                                                        div()
+                                                            .size(px(9.0))
+                                                            .rounded(radius_pill())
+                                                            .bg(color(BRAND_BLUE)),
+                                                    ))
+                                                    .child(
+                                                        MorphingText::new(
+                                                            "voice-pill-status",
+                                                            "Wait",
+                                                        )
+                                                        .font_size(12.5)
+                                                        .line_height(15.0)
+                                                        .weight(FontWeight::SEMIBOLD)
+                                                        .color(color(N50)),
+                                                    ),
+                                            );
+                                        pill.into_any_element()
                                     } else {
                                         div()
                                             .id((id_prefix, 4u64))
@@ -1464,12 +1622,18 @@ fn render_composer_card(
                                             .flex()
                                             .items_center()
                                             .justify_center()
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(color(AI_DOCK_GHOST_HOVER)))
-                                            .active(|s| s.opacity(0.8))
-                                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                                cx.stop_propagation();
-                                                on_toggle_voice(w, cx);
+                                            .when(is_busy, |d| d.opacity(0.35).cursor_default())
+                                            .when(!is_busy, |d| {
+                                                d.cursor_pointer()
+                                                    .hover(|s| s.bg(color(AI_DOCK_GHOST_HOVER)))
+                                                    .active(|s| s.opacity(0.8))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        move |_, w, cx| {
+                                                            cx.stop_propagation();
+                                                            on_toggle_voice(w, cx);
+                                                        },
+                                                    )
                                             })
                                             .child(icon("mic", 15.0, color(TEXT_SECONDARY)))
                                             .into_any_element()
@@ -1502,7 +1666,7 @@ fn render_composer_card(
                                                 canvas(
                                                     |_, _, _| {},
                                                     move |bounds, (), window, _| {
-                                                        paint_squircle_button_styled(
+                                                        paint_circle_button_styled(
                                                             window,
                                                             bounds,
                                                             SquircleButtonStyle::send_button(
@@ -1517,16 +1681,73 @@ fn render_composer_card(
                                         .child(
                                             div().relative().flex().items_center().justify_center().child(
                                                 if is_busy {
-                                                    anim::pulse_opacity(
-                                                        (id_prefix, 55u64),
-                                                        950,
-                                                        0.65,
-                                                        1.0,
-                                                        div()
-                                                            .size(px(10.5))
-                                                            .rounded(px(2.5))
-                                                            .bg(color(N50)),
+                                                    canvas(
+                                                        |_, _, _| {},
+                                                        |bounds, (), window, _| {
+                                                            use std::sync::OnceLock;
+                                                            static SPINNER_EPOCH: OnceLock<Instant> =
+                                                                OnceLock::new();
+                                                            let epoch = SPINNER_EPOCH
+                                                                .get_or_init(Instant::now);
+                                                            let elapsed =
+                                                                epoch.elapsed().as_secs_f32();
+                                                            window.request_animation_frame();
+
+                                                            let bw = f32::from(bounds.size.width);
+                                                            let bh = f32::from(bounds.size.height);
+                                                            let cx_p = f32::from(bounds.left())
+                                                                + bw * 0.5;
+                                                            let cy_p = f32::from(bounds.top())
+                                                                + bh * 0.5;
+                                                            let r = (bw.min(bh) * 0.5 - 1.5).max(3.0);
+
+                                                            // Subtle full circular track
+                                                            let track_pts: Vec<_> = (0..=32)
+                                                                .map(|i| {
+                                                                    let a = std::f32::consts::TAU
+                                                                        * (i as f32 / 32.0);
+                                                                    point(
+                                                                        px(cx_p + r * a.cos()),
+                                                                        px(cy_p + r * a.sin()),
+                                                                    )
+                                                                })
+                                                                .collect();
+                                                            let mut tb =
+                                                                gpui::PathBuilder::stroke(px(2.0));
+                                                            tb.add_polygon(&track_pts, true);
+                                                            if let Ok(tp) = tb.build() {
+                                                                window.paint_path(
+                                                                    tp,
+                                                                    color_alpha(0xffffff38),
+                                                                );
+                                                            }
+
+                                                            // Rotating crisp white 250-degree spinner arc
+                                                            let start_angle = elapsed
+                                                                * 1.35
+                                                                * std::f32::consts::TAU;
+                                                            let sweep = 250.0_f32.to_radians();
+                                                            let arc_pts: Vec<_> = (0..=24)
+                                                                .map(|i| {
+                                                                    let a = start_angle
+                                                                        + sweep
+                                                                            * (i as f32 / 24.0);
+                                                                    point(
+                                                                        px(cx_p + r * a.cos()),
+                                                                        px(cy_p + r * a.sin()),
+                                                                    )
+                                                                })
+                                                                .collect();
+                                                            let mut ab =
+                                                                gpui::PathBuilder::stroke(px(2.0));
+                                                            ab.add_polygon(&arc_pts, false);
+                                                            if let Ok(ap) = ab.build() {
+                                                                window.paint_path(ap, color(N50));
+                                                            }
+                                                        },
                                                     )
+                                                    .size(px(18.0))
+                                                    .into_any_element()
                                                 } else {
                                                     icon(
                                                         "arrow_up",
@@ -1541,8 +1762,8 @@ fn render_composer_card(
                                                 },
                                             ),
                                         )
-                                }),
-                        ),
+                                })
+                        }),
                 )
                 // AI-dock-only blurred drop overlay (shown only while dragging over the composer)
                 .when(state.is_drag_over, |card| {
@@ -3150,16 +3371,6 @@ pub fn render_chat_tab_composer(
                     170,
                     10.0,
                     render_composer_popover("chat", pop, composer_state, actions),
-                )),
-            )
-        })
-        .when(composer_state.popover.is_none() && composer_state.is_busy, |col| {
-            col.child(
-                div().w_full().max_w(px(720.0)).child(anim::pop_up_fade(
-                    "chat-stream-pill-anim",
-                    160,
-                    6.0,
-                    render_live_streaming_pill(composer_state, actions),
                 )),
             )
         })

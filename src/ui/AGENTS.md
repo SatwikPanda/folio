@@ -13,6 +13,7 @@ Shared visual design tokens, compile-time embedded assets, easing/damping math, 
   - `PrismAssets::embedded_fonts()` -> DM Sans regular & italic variable TTFs.
   - `icon(name, size_px, color)` -> themed `Svg` element.
   - `provider_color_image(provider)` -> cached `Arc<Image>` for AI provider badges.
+  - `folio_logo_image(target_logical_px)` / `folio_logo_mip_px(target_logical_px)` -> cached mip-selected Folio logomark PNG (`32/64/128/256`) for 2× HiDPI sharpness.
 - **`anim.rs`**: Motion primitives (`lerp`, `pulse_wave_opacity`, `LENIS_LERP`, `SCROLL_SETTLE_EPSILON`, `lenis_damp_step`, `accumulate_smooth_scroll_target`) and GPUI transition wrappers (`fade_in`, `slide_up_fade`, `slide_down_fade`, `slide_from_top_abs`, `slide_from_bottom_abs`, `expand_width_fade`, `pulse_opacity`, `pop_up_fade`, `stagger_slide_up_fade`).
 - **`smooth_scroll.rs`**: Frame-rate-independent Lenis-damped vertical scroll container (`SmoothScrollHandle`, `SmoothScrollRegistry`, `compute_wheel_delta_y`, `smooth_scroll_y`).
 - **`morph_text.rs`**: GPU-rendered tracked text element with blur-morphing transitions (`MorphingText`, `morph_out_params`, `morph_in_params`). Old text blurs out (`0 -> 4.8px`, 9-tap two-ring Gaussian optical glyph blur via `window.paint_glyph`) while layout width springs simultaneously (`Spring1D`) and new text unblurs into focus.

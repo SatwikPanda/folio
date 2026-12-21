@@ -456,6 +456,117 @@ pub fn paint_squircle_button_styled(
     }
 }
 
+/// Computes a closed circular polygon centered in `bounds` with radius `min(w, h) * 0.5`.
+pub fn circle_points(bounds: Bounds<Pixels>, segs: usize) -> Vec<Point<Pixels>> {
+    let w = f32::from(bounds.size.width).max(0.0);
+    let h = f32::from(bounds.size.height).max(0.0);
+    let r = (w.min(h) * 0.5).max(0.0);
+    let cx = f32::from(bounds.left()) + w * 0.5;
+    let cy = f32::from(bounds.top()) + h * 0.5;
+    let n = segs.max(12);
+    if r <= 0.0 {
+        return Vec::new();
+    }
+    let mut pts = Vec::with_capacity(n);
+    for i in 0..n {
+        let theta = std::f32::consts::TAU * (i as f32 / n as f32);
+        pts.push(point(px(cx + r * theta.cos()), px(cy + r * theta.sin())));
+    }
+    pts
+}
+
+/// Paints a 100%-GPU true circular glossy button styled by [`SquircleButtonStyle`]
+/// (neutral black drop shadow, white top inner shadow wash, crisp upper-arc specular rim).
+pub fn paint_circle_button_styled(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    style: SquircleButtonStyle,
+) {
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
+    let r = (w.min(h) * 0.5).max(0.0);
+    if r < 2.0 {
+        return;
+    }
+    let cx = f32::from(bounds.left()) + w * 0.5;
+    let cy = f32::from(bounds.top()) + h * 0.5;
+    let circle_bounds = Bounds::new(point(px(cx - r), px(cy - r)), size(px(r * 2.0), px(r * 2.0)));
+
+    if style.drop_shadow {
+        window.paint_shadows(
+            circle_bounds,
+            Corners::all(px(r)),
+            &[
+                BoxShadow {
+                    color: color_alpha(0x0000005c),
+                    offset: point(px(0.0), px(4.0)),
+                    blur_radius: px(12.0),
+                    spread_radius: px(-2.0),
+                },
+                BoxShadow {
+                    color: color_alpha(0x00000038),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(3.0),
+                    spread_radius: px(0.0),
+                },
+            ],
+        );
+    }
+
+    let pts = circle_points(circle_bounds, 48);
+    if pts.len() >= 3 {
+        let mut fill_b = PathBuilder::fill();
+        fill_b.add_polygon(&pts, true);
+        if let Ok(path) = fill_b.build() {
+            window.paint_path(path, style.fill_color);
+        }
+
+        if style.top_inner_shadow {
+            let mut wash_b = PathBuilder::fill();
+            wash_b.add_polygon(&pts, true);
+            if let Ok(wash_path) = wash_b.build() {
+                window.paint_path(
+                    wash_path,
+                    linear_gradient(
+                        180.0,
+                        linear_color_stop(color_alpha(0xffffff36), 0.0),
+                        linear_color_stop(color_alpha(0xffffff00), 0.34),
+                    ),
+                );
+            }
+        }
+    }
+
+    if style.top_rim {
+        let rim_w = 1.25_f32;
+        let rim_r = (r - rim_w * 0.5).max(1.0);
+        let arc_segs = 28usize;
+        let half_arc = 75.0_f32.to_radians();
+        let center_angle = -std::f32::consts::FRAC_PI_2;
+        let mut arc_pts = Vec::with_capacity(arc_segs + 1);
+        for i in 0..=arc_segs {
+            let u = i as f32 / arc_segs as f32;
+            let theta = center_angle - half_arc + u * (half_arc * 2.0);
+            arc_pts.push(point(
+                px(cx + rim_r * theta.cos()),
+                px(cy + rim_r * theta.sin()),
+            ));
+        }
+        let mut rim_b = PathBuilder::stroke(px(rim_w));
+        rim_b.add_polygon(&arc_pts, false);
+        if let Ok(rim_path) = rim_b.build() {
+            window.paint_path(
+                rim_path,
+                linear_gradient(
+                    180.0,
+                    linear_color_stop(color_alpha(0xffffff7a), 0.0),
+                    linear_color_stop(color_alpha(0xffffff00), 0.90),
+                ),
+            );
+        }
+    }
+}
+
 /// Paints a 100%-GPU squircle logo tile with optional stroked squircle border.
 pub fn paint_squircle_tile(
     window: &mut Window,
@@ -559,5 +670,20 @@ mod tests {
         let (p1, moving1) = step_named_spring(key, 2.0, 380.0, 26.0);
         assert!(moving1);
         assert!(p1 > 1.0 && p1 <= 2.2);
+    }
+
+    #[test]
+    fn circle_points_stay_centered_at_expected_radius() {
+        let b = Bounds::new(point(px(10.0), px(20.0)), size(px(34.0), px(34.0)));
+        let pts = circle_points(b, 48);
+        assert_eq!(pts.len(), 48);
+        let cx = 27.0_f32;
+        let cy = 37.0_f32;
+        for p in pts {
+            let dx = f32::from(p.x) - cx;
+            let dy = f32::from(p.y) - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            assert!((dist - 17.0).abs() < 0.05, "dist={dist}");
+        }
     }
 }

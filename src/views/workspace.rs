@@ -1,8 +1,8 @@
 use std::rc::Rc;
 
 use gpui::{
-    AnyElement, Context, Div, Focusable, FontWeight, MouseButton, WindowControlArea, div, img,
-    prelude::*, px,
+    AnyElement, Context, Div, Focusable, FontWeight, MouseButton, ObjectFit, WindowControlArea,
+    div, img, prelude::*, px,
 };
 
 use crate::ui::anim;
@@ -10,7 +10,7 @@ use crate::app::{
     ActiveMenu, ActiveModal, MIN_EDITOR_WIDTH, MIN_RIGHT_PANE_WIDTH, PendingAiDiff, PrismApp,
     SidebarDragGhost, SidebarDragItem, SplitterKind, WorkspaceState, clamp_right_pane_width,
 };
-use crate::ui::assets::icon;
+use crate::ui::assets::{folio_logo_image, icon};
 use crate::components::ai_dock::{
     AiDockActions, ChatTabActions, render_ai_bottom_glow, render_chat_tab_composer,
     render_chat_tab_view, render_floating_ai_dock, resolve_ai_glow_mode,
@@ -91,6 +91,7 @@ pub fn render_workspace(
         let e_set = app_entity.clone();
         let e_dbg = app_entity.clone();
         let e_voice = app_entity.clone();
+        let e_voice_pause = app_entity.clone();
         AiDockActions {
             on_submit_prompt: submit_cb,
             on_stop: Rc::new(move |_, cx| {
@@ -223,6 +224,11 @@ pub fn render_workspace(
                     this.toggle_voice_dictation(for_chat_tab, w, cx);
                 });
             }),
+            on_toggle_voice_pause: Rc::new(move |_, cx| {
+                e_voice_pause.update(cx, |this, cx| {
+                    this.toggle_voice_pause(cx);
+                });
+            }),
         }
     };
 
@@ -286,6 +292,7 @@ pub fn render_workspace(
                             .flex_1()
                             .min_h_0()
                             .w_full()
+                            .rounded_b(px(15.0))
                             .overflow_hidden()
                             .child(if let Some(chat_id) = match &active_tab_item {
                                 Some(OpenTab::Chat(id)) => Some(id.clone()),
@@ -1150,21 +1157,41 @@ fn render_left_sidebar(
                         .justify_between()
                         .child(
                             div()
-                                .id("ws-go-home")
-                                .size(px(32.0))
-                                .rounded(px(8.0))
                                 .flex()
+                                .flex_row()
                                 .items_center()
-                                .justify_center()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(color(N800)))
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.go_to_dashboard(cx);
-                                    }),
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .size(px(28.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .flex_shrink_0()
+                                        .child(
+                                            img(folio_logo_image(24.0))
+                                                .size(px(22.0))
+                                                .object_fit(ObjectFit::Contain),
+                                        ),
                                 )
-                                .child(icon("chevron_left", 16.0, color(TEXT_SECONDARY))),
+                                .child(
+                                    div()
+                                        .id("ws-go-home")
+                                        .size(px(28.0))
+                                        .rounded(px(8.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(color(N800)))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.go_to_dashboard(cx);
+                                            }),
+                                        )
+                                        .child(icon("chevron_left", 16.0, color(TEXT_SECONDARY))),
+                                ),
                         )
                         .child(
                             div()
@@ -1195,39 +1222,24 @@ fn render_left_sidebar(
                                 .child(icon("sidebar_toggle", 16.0, color(TEXT_SECONDARY))),
                         ),
                 )
-                // Project Selector Dropdown ("New Project ⌄")
+                // Plain project title (no dropdown pill or chevron)
                 .child(
                     div()
-                        .id("project-selector-btn")
-                        .h(px(36.0))
-                        .px(px(12.0))
-                        .rounded(px(12.0))
-                        .bg(color(BG_PANEL))
-                        .border_1()
-                        .border_color(color(BORDER_DIVIDER))
+                        .h(px(30.0))
+                        .px(px(6.0))
                         .flex()
                         .flex_row()
                         .items_center()
-                        .justify_between()
-                        .cursor_pointer()
-                        .hover(|s| s.border_color(color(BORDER_INPUT)))
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.toggle_menu(ActiveMenu::ProjectMenu, cx);
-                            }),
-                        )
                         .child(
                             div()
-                                .text_size(px(13.5))
-                                .font_weight(FontWeight::MEDIUM)
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(color(TEXT_PRIMARY))
+                                .truncate()
                                 .child(ws.project.summary.name.clone()),
-                        )
-                        .child(icon("chevron_down", 14.0, color(TEXT_SECONDARY))),
+                        ),
                 )
-                // Files / Chats Tabs + Search & + Icons
+                // Files / Chats Tabs + Search & + Icons (borderless, generous spacing below)
                 .child(
                     div()
                         .h(px(36.0))
@@ -1236,8 +1248,6 @@ fn render_left_sidebar(
                         .flex_row()
                         .items_center()
                         .justify_between()
-                        .border_b_1()
-                        .border_color(color(BORDER_DIVIDER))
                         .child(render_squircle_segmented_track(
                             "ws-sidebar-tab",
                             if ws.sidebar_tab == SidebarTab::Files {
@@ -1494,7 +1504,7 @@ fn render_left_sidebar(
                     ))
                 })
                 // Sidebar Body (Files Tree + Outline OR Chats List)
-                .child(anim::fade_in(
+                .child(div().flex_1().pt(px(10.0)).flex().flex_col().overflow_hidden().child(anim::fade_in(
                     ("ws-sidebar-tab-anim", ws.sidebar_tab as usize),
                     150,
                     match ws.sidebar_tab {
@@ -1517,8 +1527,6 @@ fn render_left_sidebar(
                             div()
                                 .pt(px(8.0))
                                 .pb(px(12.0))
-                                .border_t_1()
-                                .border_color(color(BORDER_DIVIDER))
                                 .flex()
                                 .flex_col()
                                 .gap(px(4.0))
@@ -1755,15 +1763,13 @@ fn render_left_sidebar(
                             )
                             .flex_1(),
                         ),
-                })),
+                }))),
         )
         // Settings menu button in left sidebar
         .child(
             div()
                 .mt(px(10.0))
                 .pt(px(10.0))
-                .border_t_1()
-                .border_color(color(BORDER_DIVIDER))
                 .child(
                     div()
                         .id("ws-sidebar-settings-btn")

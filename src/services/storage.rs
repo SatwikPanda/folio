@@ -68,26 +68,17 @@ Prism includes ChatGPT directly in the editor and can access your project, so yo
 
 ``Generate this hand-drawn diagram in \LaTeX{}.''
 \begin{center}
-  \begin{minipage}[t]{0.48\linewidth}
-    \vspace{0pt}
-    \centering
-    \includegraphics[width=\linewidth]{diagram.jpg}
-  \end{minipage}\hfill
-  \begin{minipage}[t]{0.48\linewidth}
-    \vspace{0pt}
-    \centering
-    \[
-      \begin{tikzcd}[row sep=2em, column sep=2em]
-        E
-          \arrow[dr, "e"']
-          \arrow[drr, "p_2"]
-          \arrow[ddr, "p_1"']
-        & & \\
-        & A \times B \arrow[r, "\pi_2"'] \arrow[d, "\pi_1"] & B \arrow[d, "g"] \\
-        & A \arrow[r, "f"'] & C
-      \end{tikzcd}
-    \]
-  \end{minipage}
+  \[
+    \begin{tikzcd}[row sep=2em, column sep=2em]
+      E
+        \arrow[dr, "e"']
+        \arrow[drr, "p_2"]
+        \arrow[ddr, "p_1"']
+      & & \\
+      & A \times B \arrow[r, "\pi_2"'] \arrow[d, "\pi_1"] & B \arrow[d, "g"] \\
+      & A \arrow[r, "f"'] & C
+    \end{tikzcd}
+  \]
 \end{center}
 
 ``Add any missing dependencies across my project.''
@@ -320,7 +311,7 @@ impl LocalStorage {
     pub fn load_or_seed_projects(&self) -> Result<Vec<ProjectSummary>> {
         let mut list = self.load_index()?;
         if list.is_empty() {
-            let seeded = self.create_example_project("New Project")?;
+            let seeded = self.create_example_project("satwik-resume")?;
             list.push(seeded.summary);
         }
         Ok(list)
@@ -441,9 +432,13 @@ impl LocalStorage {
         let dir = self.project_dir(&id);
         fs::create_dir_all(&dir)?;
 
+        let main_file = if name == "satwik-resume" {
+            "satwik-resume.tex".to_string()
+        } else {
+            "main.tex".to_string()
+        };
         let tex = EXAMPLE_MAIN_TEX.trim_start_matches('\r');
-        fs::write(dir.join("main.tex"), tex)?;
-        generate_diagram_jpeg(&dir.join("diagram.jpg"))?;
+        fs::write(dir.join(&main_file), tex)?;
 
         let summary = ProjectSummary {
             id: id.clone(),
@@ -451,11 +446,11 @@ impl LocalStorage {
             created_at: now,
             updated_at: now,
             tex_engine: TexEngine::PdfLaTeX,
-            active_main_file: "main.tex".to_string(),
+            active_main_file: main_file.clone(),
         };
 
         let mut snapshot_files = BTreeMap::new();
-        snapshot_files.insert("main.tex".to_string(), tex.to_string());
+        snapshot_files.insert(main_file.clone(), tex.to_string());
         let meta = ProjectMeta {
             versions: vec![VersionSnapshot {
                 id: Uuid::new_v4().to_string(),
@@ -476,7 +471,7 @@ impl LocalStorage {
 
         Ok(ProjectData {
             summary,
-            files: vec!["diagram.jpg".to_string(), "main.tex".to_string()],
+            files: vec![main_file],
             folders: Vec::new(),
             meta,
         })
@@ -1030,6 +1025,7 @@ impl LocalStorage {
 }
 
 /// Generates a crisp 480x480 white-paper sketch JPEG representing the commutative diagram `diagram.jpg`.
+#[allow(dead_code)]
 pub fn generate_diagram_jpeg(path: &Path) -> Result<()> {
     let w = 480u32;
     let h = 480u32;
@@ -1172,11 +1168,11 @@ mod tests {
 
         let seeded = storage.load_or_seed_projects().unwrap();
         assert_eq!(seeded.len(), 1);
-        assert_eq!(seeded[0].name, "New Project");
+        assert_eq!(seeded[0].name, "satwik-resume");
 
         let data = storage.load_project(&seeded[0].id).unwrap();
-        assert!(data.files.contains(&"main.tex".to_string()));
-        assert!(data.files.contains(&"diagram.jpg".to_string()));
+        assert!(data.files.contains(&"satwik-resume.tex".to_string()));
+        assert!(!data.files.iter().any(|f| f.ends_with(".jpg")));
 
         let blank = storage.create_blank_project("Paper 2").unwrap();
         assert_eq!(blank.summary.name, "Paper 2");
