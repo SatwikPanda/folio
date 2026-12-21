@@ -30,6 +30,62 @@ impl Default for VideoAmbientColors {
 
 pub const LAUNCH_VIDEO_FILE: &str = "local-prism-launch.mp4";
 pub const PAGES_VIDEO_FILE: &str = "folio-pages-onboarding.mp4";
+pub const MIN_PUBLISH_STEP_100NS: i64 = 300_000;
+pub const MAX_LATE_FRAME_TOLERANCE_MS: u64 = 55;
+pub const MAX_CONSECUTIVE_LATE_SKIPS: u8 = 2;
+pub const MAX_DECODE_OUT_WIDTH: usize = 880;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VideoPacingDecision {
+    Publish { reanchor: bool },
+    SleepAndPublish(std::time::Duration),
+    SkipIntermediate,
+    SkipLate,
+}
+
+/// Freeze-proof real-time pacing decision for decoded video frames.
+///
+/// - Frame 0 (`!published_first`) always publishes immediately and triggers re-anchoring *after*
+///   first-frame processing completes so D3D11/shader init latency never counts as lag.
+/// - Frames closer than `MIN_PUBLISH_STEP_100NS` (30ms) are skipped cheaply for a smooth ~30fps cap.
+/// - Late frames beyond `MAX_LATE_FRAME_TOLERANCE_MS` allow at most `MAX_CONSECUTIVE_LATE_SKIPS`
+///   consecutive skips before re-anchoring, making permanent freeze mathematically impossible.
+pub fn compute_video_frame_pacing(
+    published_first: bool,
+    last_published_ts: Option<i64>,
+    loop_anchor: Option<(std::time::Instant, i64)>,
+    ts_100ns: i64,
+    now: std::time::Instant,
+    consecutive_late_skips: u8,
+) -> VideoPacingDecision {
+    use std::time::Duration;
+
+    if !published_first {
+        return VideoPacingDecision::Publish { reanchor: true };
+    }
+    if let Some(last_ts) = last_published_ts
+        && ts_100ns >= last_ts
+        && (ts_100ns - last_ts) < MIN_PUBLISH_STEP_100NS
+    {
+        return VideoPacingDecision::SkipIntermediate;
+    }
+    let Some((anchor_time, anchor_ts)) = loop_anchor else {
+        return VideoPacingDecision::Publish { reanchor: true };
+    };
+    let target_elapsed_ns = (ts_100ns - anchor_ts).max(0).saturating_mul(100) as u64;
+    let target_time = anchor_time + Duration::from_nanos(target_elapsed_ns);
+    if target_time > now {
+        VideoPacingDecision::SleepAndPublish(target_time - now)
+    } else if now.duration_since(target_time) > Duration::from_millis(MAX_LATE_FRAME_TOLERANCE_MS) {
+        if consecutive_late_skips >= MAX_CONSECUTIVE_LATE_SKIPS {
+            VideoPacingDecision::Publish { reanchor: true }
+        } else {
+            VideoPacingDecision::SkipLate
+        }
+    } else {
+        VideoPacingDecision::Publish { reanchor: false }
+    }
+}
 
 /// Normalizes a filesystem path for Windows Media Foundation `MFCreateSourceReaderFromURL`:
 /// strips any extended-length `\\?\` prefix and ensures native backslash separators on Windows.
@@ -91,6 +147,7 @@ pub fn resolve_onboarding_video_path() -> Option<PathBuf> {
 }
 
 /// Fast 2×2 box-filter downscale of a BGRA buffer (writes opaque alpha = 255).
+#[cfg(test)]
 pub fn downscale_2x_bgra(src: &[u8], src_w: usize, src_h: usize) -> (Vec<u8>, usize, usize) {
     let dst_w = (src_w / 2).max(1);
     let dst_h = (src_h / 2).max(1);
@@ -125,6 +182,121 @@ pub fn downscale_2x_bgra(src: &[u8], src_w: usize, src_h: usize) -> (Vec<u8>, us
         }
     }
     (dst, dst_w, dst_h)
+}
+
+/// Downscales a possibly strided / bottom-up Media Foundation BGRA sample directly into reusable
+/// `dst` with opaque alpha (`255`), avoiding any full-resolution intermediate linear copy.
+pub fn downscale_bgra_from_strided_into(
+    src: &[u8],
+    src_w: usize,
+    src_h: usize,
+    default_stride: i32,
+    max_out_w: usize,
+    dst: &mut Vec<u8>,
+) -> Option<(usize, usize)> {
+    if src_w == 0 || src_h == 0 || max_out_w == 0 {
+        return None;
+    }
+    let row_bytes = src_w * 4;
+    let stride_abs = default_stride.unsigned_abs() as usize;
+    if stride_abs < row_bytes {
+        return None;
+    }
+    let required = stride_abs.saturating_mul(src_h.saturating_sub(1)) + row_bytes;
+    if src.len() < required {
+        return None;
+    }
+
+    let bottom_up = default_stride < 0;
+    let step = src_w.div_ceil(max_out_w).max(1);
+    let dst_w = (src_w / step).max(1);
+    let dst_h = (src_h / step).max(1);
+    let dst_len = dst_w * dst_h * 4;
+    if dst.len() != dst_len {
+        dst.resize(dst_len, 0);
+    }
+
+    let row_off = |y: usize| -> usize {
+        let sy = if bottom_up { src_h - 1 - y } else { y };
+        sy * stride_abs
+    };
+
+    if step == 1 {
+        for y in 0..dst_h {
+            let srow = row_off(y);
+            let drow = y * dst_w * 4;
+            dst[drow..drow + row_bytes].copy_from_slice(&src[srow..srow + row_bytes]);
+            for px in dst[drow..drow + row_bytes].chunks_exact_mut(4) {
+                px[3] = 255;
+            }
+        }
+    } else if step == 2 {
+        for y in 0..dst_h {
+            let sy0 = (y * 2).min(src_h - 1);
+            let sy1 = (sy0 + 1).min(src_h - 1);
+            let r0 = row_off(sy0);
+            let r1 = row_off(sy1);
+            let drow = y * dst_w * 4;
+            for x in 0..dst_w {
+                let sx0 = (x * 2).min(src_w - 1) * 4;
+                let sx1 = (x * 2 + 1).min(src_w - 1) * 4;
+                let p00 = r0 + sx0;
+                let p01 = r0 + sx1;
+                let p10 = r1 + sx0;
+                let p11 = r1 + sx1;
+                let d = drow + x * 4;
+                dst[d] =
+                    ((src[p00] as u32 + src[p01] as u32 + src[p10] as u32 + src[p11] as u32) >> 2)
+                        as u8;
+                dst[d + 1] = ((src[p00 + 1] as u32
+                    + src[p01 + 1] as u32
+                    + src[p10 + 1] as u32
+                    + src[p11 + 1] as u32)
+                    >> 2) as u8;
+                dst[d + 2] = ((src[p00 + 2] as u32
+                    + src[p01 + 2] as u32
+                    + src[p10 + 2] as u32
+                    + src[p11 + 2] as u32)
+                    >> 2) as u8;
+                dst[d + 3] = 255;
+            }
+        }
+    } else {
+        // Fast 4-corner box average inside each step×step cell
+        let half = (step - 1) / 2;
+        for y in 0..dst_h {
+            let sy0 = (y * step).min(src_h - 1);
+            let sy1 = (y * step + half).min(src_h - 1);
+            let r0 = row_off(sy0);
+            let r1 = row_off(sy1);
+            let drow = y * dst_w * 4;
+            for x in 0..dst_w {
+                let sx0 = (x * step).min(src_w - 1) * 4;
+                let sx1 = (x * step + half).min(src_w - 1) * 4;
+                let p00 = r0 + sx0;
+                let p01 = r0 + sx1;
+                let p10 = r1 + sx0;
+                let p11 = r1 + sx1;
+                let d = drow + x * 4;
+                dst[d] =
+                    ((src[p00] as u32 + src[p01] as u32 + src[p10] as u32 + src[p11] as u32) >> 2)
+                        as u8;
+                dst[d + 1] = ((src[p00 + 1] as u32
+                    + src[p01 + 1] as u32
+                    + src[p10 + 1] as u32
+                    + src[p11 + 1] as u32)
+                    >> 2) as u8;
+                dst[d + 2] = ((src[p00 + 2] as u32
+                    + src[p01 + 2] as u32
+                    + src[p10 + 2] as u32
+                    + src[p11 + 2] as u32)
+                    >> 2) as u8;
+                dst[d + 3] = 255;
+            }
+        }
+    }
+
+    Some((dst_w, dst_h))
 }
 
 /// Samples 8 perimeter edge regions from a BGRA image (outer 14% bands) with subtle
@@ -219,41 +391,91 @@ pub fn compute_video_bottom_transparent_blur_bgra(
     }
 
     let out_h = ((h as f32 * 0.62) as usize).clamp(16, h);
-    let pad_rows = 48usize.min(h.saturating_sub(out_h));
-    let start_y = h - out_h - pad_rows;
-    let full_h = pad_rows + out_h;
+    let out_start_y = h - out_h;
+    // Skip blurring rows at t >= 0.56 because they are overwritten with 100% transparent zeros.
+    let visible_out_h = (((out_h.saturating_sub(1)) as f32 * 0.56).ceil() as usize + 1).min(out_h);
+    let pad_rows = 32usize.min(out_start_y);
+    let start_y = out_start_y - pad_rows;
+    let full_h = pad_rows + visible_out_h;
     let row_bytes = w * 4;
 
-    let src_slice = &sharp_bgra[start_y * row_bytes..(start_y + full_h) * row_bytes];
+    // Downsample ONLY the visible strip 2× before running the progressive Gaussian pyramid
+    // (~7× less pixel work and far faster GPU readback than blurring full-res + dead bottom rows).
+    let hw = (w / 2).max(1);
+    let h_pad = (pad_rows / 2).max(if pad_rows > 0 { 1 } else { 0 });
+    let h_vis = (visible_out_h / 2).max(1);
+    let h_full = h_pad + h_vis;
+    let mut half_strip = vec![0u8; hw * h_full * 4];
+    for hy in 0..h_full {
+        let sy0 = (start_y + (hy * 2)).min(start_y + full_h - 1);
+        let sy1 = (sy0 + 1).min(start_y + full_h - 1);
+        let r0 = sy0 * row_bytes;
+        let r1 = sy1 * row_bytes;
+        let drow = hy * hw * 4;
+        for hx in 0..hw {
+            let sx0 = (hx * 2).min(w - 1) * 4;
+            let sx1 = (hx * 2 + 1).min(w - 1) * 4;
+            let p00 = r0 + sx0;
+            let p01 = r0 + sx1;
+            let p10 = r1 + sx0;
+            let p11 = r1 + sx1;
+            let d = drow + hx * 4;
+            half_strip[d] = ((sharp_bgra[p00] as u32
+                + sharp_bgra[p01] as u32
+                + sharp_bgra[p10] as u32
+                + sharp_bgra[p11] as u32)
+                >> 2) as u8;
+            half_strip[d + 1] = ((sharp_bgra[p00 + 1] as u32
+                + sharp_bgra[p01 + 1] as u32
+                + sharp_bgra[p10 + 1] as u32
+                + sharp_bgra[p11 + 1] as u32)
+                >> 2) as u8;
+            half_strip[d + 2] = ((sharp_bgra[p00 + 2] as u32
+                + sharp_bgra[p01 + 2] as u32
+                + sharp_bgra[p10 + 2] as u32
+                + sharp_bgra[p11 + 2] as u32)
+                >> 2) as u8;
+            half_strip[d + 3] = 255;
+        }
+    }
+
     let config = ProgressiveBlurConfig {
         enabled: true,
-        height_px: out_h as f32,
+        height_px: h_vis as f32,
         min_sigma: 0.0,
-        max_sigma: 28.0,
+        max_sigma: 14.0,
         curve_exponent: 1.35,
         box_passes: 3,
-        pyramid_levels: 6,
-        downsample: 2,
-        edge_feather_px: 44.0,
+        pyramid_levels: 4,
+        downsample: 1,
+        edge_feather_px: 22.0,
         tint_rgb: 0,
         tint_opacity: 0.0,
         edge: BlurEdge::Bottom,
     };
 
-    let strip = apply_progressive_gaussian_blur(src_slice, w, full_h, pad_rows, out_h, &config);
-    if strip.len() != out_h * row_bytes {
+    let strip = apply_progressive_gaussian_blur(&half_strip, hw, h_full, h_pad, h_vis, &config);
+    let h_row_bytes = hw * 4;
+    if strip.len() != h_vis * h_row_bytes {
         return None;
     }
 
     let mut out = sharp_bgra.to_vec();
-    let out_start_y = h - out_h;
     let denom = (out_h.saturating_sub(1)).max(1) as f32;
+    let y_scale = if visible_out_h > 1 {
+        (h_vis.saturating_sub(1)) as f32 / (visible_out_h - 1) as f32
+    } else {
+        0.0
+    };
+    let x_scale = if w > 1 {
+        (hw.saturating_sub(1)) as f32 / (w - 1) as f32
+    } else {
+        0.0
+    };
 
-    for y in 0..out_h {
+    for y in 0..visible_out_h {
         let t = y as f32 / denom;
         let dst_row = (out_start_y + y) * row_bytes;
-        let strip_row = y * row_bytes;
-
         if t >= 0.56 {
             out[dst_row..dst_row + row_bytes].fill(0);
             continue;
@@ -271,19 +493,64 @@ pub fn compute_video_bottom_transparent_blur_bgra(
             )
         };
 
+        // Bilinear row coordinates inside half-res blurred strip
+        let fy = (y as f32 * y_scale).clamp(0.0, (h_vis - 1) as f32);
+        let y0 = fy.floor() as usize;
+        let y1 = (y0 + 1).min(h_vis - 1);
+        let wy = fy - y0 as f32;
+        let iwy = 1.0 - wy;
+        let sr0 = y0 * h_row_bytes;
+        let sr1 = y1 * h_row_bytes;
+
         for x in 0..w {
+            let fx = (x as f32 * x_scale).clamp(0.0, (hw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(hw - 1);
+            let wx = fx - x0 as f32;
+            let iwx = 1.0 - wx;
+            let w00 = iwx * iwy;
+            let w01 = wx * iwy;
+            let w10 = iwx * wy;
+            let w11 = wx * wy;
+
+            let p00 = sr0 + x0 * 4;
+            let p01 = sr0 + x1 * 4;
+            let p10 = sr1 + x0 * 4;
+            let p11 = sr1 + x1 * 4;
+
+            let sb = strip[p00] as f32 * w00
+                + strip[p01] as f32 * w01
+                + strip[p10] as f32 * w10
+                + strip[p11] as f32 * w11;
+            let sg = strip[p00 + 1] as f32 * w00
+                + strip[p01 + 1] as f32 * w01
+                + strip[p10 + 1] as f32 * w10
+                + strip[p11 + 1] as f32 * w11;
+            let sr = strip[p00 + 2] as f32 * w00
+                + strip[p01 + 2] as f32 * w01
+                + strip[p10 + 2] as f32 * w10
+                + strip[p11 + 2] as f32 * w11;
+            let sa = strip[p00 + 3] as f32 * w00
+                + strip[p01 + 3] as f32 * w01
+                + strip[p10 + 3] as f32 * w10
+                + strip[p11 + 3] as f32 * w11;
+
             let d = dst_row + x * 4;
-            let s = strip_row + x * 4;
-            let blur_a = strip[s + 3] as f32 / 255.0;
+            let blur_a = (sa / 255.0).clamp(0.0, 1.0);
             let inv_ba = 1.0 - blur_a;
-            let b = strip[s] as f32 * blur_a + sharp_bgra[d] as f32 * inv_ba;
-            let g = strip[s + 1] as f32 * blur_a + sharp_bgra[d + 1] as f32 * inv_ba;
-            let r = strip[s + 2] as f32 * blur_a + sharp_bgra[d + 2] as f32 * inv_ba;
+            let b = sb * blur_a + sharp_bgra[d] as f32 * inv_ba;
+            let g = sg * blur_a + sharp_bgra[d + 1] as f32 * inv_ba;
+            let r = sr * blur_a + sharp_bgra[d + 2] as f32 * inv_ba;
             out[d] = (b * rgb_scale).round().clamp(0.0, 255.0) as u8;
             out[d + 1] = (g * rgb_scale).round().clamp(0.0, 255.0) as u8;
             out[d + 2] = (r * rgb_scale).round().clamp(0.0, 255.0) as u8;
             out[d + 3] = alpha_u8;
         }
+    }
+
+    if visible_out_h < out_h {
+        let zero_start = (out_start_y + visible_out_h) * row_bytes;
+        out[zero_start..].fill(0);
     }
 
     Some(out)
@@ -320,7 +587,6 @@ pub fn ema_blend_colors(prev: &mut [Hsla; 8], next: &[Hsla; 8], alpha: f32) {
 }
 
 struct SharedVideoSlot {
-    latest: Option<Arc<RenderImage>>,
     latest_blurred_frame: Option<Arc<RenderImage>>,
     retired: Vec<Arc<RenderImage>>,
     ambient: VideoAmbientColors,
@@ -329,7 +595,6 @@ struct SharedVideoSlot {
 impl Default for SharedVideoSlot {
     fn default() -> Self {
         Self {
-            latest: None,
             latest_blurred_frame: None,
             retired: Vec::new(),
             ambient: VideoAmbientColors::default(),
@@ -341,7 +606,6 @@ pub struct VideoPlayer {
     slot: Arc<Mutex<SharedVideoSlot>>,
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
-    current_frame: Option<Arc<RenderImage>>,
     current_blurred_frame: Option<Arc<RenderImage>>,
     current_ambient: VideoAmbientColors,
 }
@@ -379,30 +643,20 @@ impl VideoPlayer {
             slot,
             stop,
             worker: Some(worker),
-            current_frame: None,
             current_blurred_frame: None,
             current_ambient: VideoAmbientColors::default(),
         })
     }
 
-    /// Polls for any newly decoded sharp & transparent-blurred frames, queueing superseded
+    /// Polls for any newly decoded transparent-blurred frame, queueing superseded
     /// textures into `pending_drops` so GPUI releases them safely via `cx.drop_image`.
     pub fn poll_frame(
         &mut self,
         pending_drops: &mut Vec<Arc<RenderImage>>,
-    ) -> (
-        Option<Arc<RenderImage>>,
-        Option<Arc<RenderImage>>,
-        VideoAmbientColors,
-    ) {
+    ) -> (Option<Arc<RenderImage>>, VideoAmbientColors) {
         if let Ok(mut guard) = self.slot.lock() {
             if !guard.retired.is_empty() {
                 pending_drops.append(&mut guard.retired);
-            }
-            if let Some(next_frame) = guard.latest.take() {
-                if let Some(old) = self.current_frame.replace(next_frame) {
-                    pending_drops.push(old);
-                }
             }
             if let Some(next_blurred) = guard.latest_blurred_frame.take() {
                 if let Some(old) = self.current_blurred_frame.replace(next_blurred) {
@@ -411,26 +665,16 @@ impl VideoPlayer {
             }
             self.current_ambient = guard.ambient;
         }
-        (
-            self.current_frame.clone(),
-            self.current_blurred_frame.clone(),
-            self.current_ambient,
-        )
+        (self.current_blurred_frame.clone(), self.current_ambient)
     }
 
     /// Signals the decode thread to exit and queues all cached frames for GPU disposal.
     pub fn stop_and_drain(&mut self, pending_drops: &mut Vec<Arc<RenderImage>>) {
         self.stop.store(true, Ordering::Relaxed);
-        if let Some(old) = self.current_frame.take() {
-            pending_drops.push(old);
-        }
         if let Some(old) = self.current_blurred_frame.take() {
             pending_drops.push(old);
         }
         if let Ok(mut guard) = self.slot.lock() {
-            if let Some(old) = guard.latest.take() {
-                pending_drops.push(old);
-            }
             if let Some(old) = guard.latest_blurred_frame.take() {
                 pending_drops.push(old);
             }
@@ -456,12 +700,10 @@ mod win32_mf {
     use std::sync::{Arc, Mutex};
     use std::time::{Duration, Instant};
 
-    use gpui::RenderImage;
-    use image::{Frame, RgbaImage};
-
     use super::{
-        SharedVideoSlot, VideoAmbientColors, build_video_bottom_transparent_blur,
-        downscale_2x_bgra, ema_blend_colors, sample_ambient_colors_bgra,
+        MAX_DECODE_OUT_WIDTH, SharedVideoSlot, VideoAmbientColors, VideoPacingDecision,
+        build_video_bottom_transparent_blur, compute_video_frame_pacing,
+        downscale_bgra_from_strided_into, ema_blend_colors, sample_ambient_colors_bgra,
     };
 
     type HResult = i32;
@@ -469,8 +711,10 @@ mod win32_mf {
     const COINIT_MULTITHREADED: u32 = 0;
     const MF_VERSION: u32 = 0x0002_0070;
     const MFSTARTUP_NOSOCKET: u32 = 1;
+    const MF_SOURCE_READER_ALL_STREAMS: u32 = 0xFFFF_FFFE;
     const MF_SOURCE_READER_FIRST_VIDEO_STREAM: u32 = 0xFFFF_FFFC;
     const MF_SOURCE_READERF_ENDOFSTREAM: u32 = 0x2;
+    const MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED: u32 = 0x20;
 
     #[repr(C)]
     #[derive(Clone, Copy)]
@@ -530,6 +774,18 @@ mod win32_mf {
         data2: 0xccf1,
         data3: 0x42ee,
         data4: [0xbb, 0xb3, 0xf9, 0xb8, 0x45, 0xd5, 0x68, 0x1d],
+    };
+    const MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS: Guid = Guid {
+        data1: 0xa634a91c,
+        data2: 0x822b,
+        data3: 0x41b9,
+        data4: [0xa4, 0x94, 0x4d, 0xe4, 0x64, 0x36, 0x12, 0xb0],
+    };
+    const MF_LOW_LATENCY: Guid = Guid {
+        data1: 0x9c27891a,
+        data2: 0xed7a,
+        data3: 0x40e1,
+        data4: [0x88, 0xe8, 0xb2, 0x27, 0x27, 0xa0, 0x24, 0xee],
     };
 
     #[repr(C)]
@@ -620,6 +876,16 @@ mod win32_mf {
         let set_guid: extern "system" fn(*mut c_void, *const Guid, *const Guid) -> HResult =
             unsafe { std::mem::transmute(*com_vtable(obj).add(24)) };
         set_guid(obj, key, val)
+    }
+
+    unsafe fn reader_set_stream_selection(
+        reader: *mut c_void,
+        stream_idx: u32,
+        selected: i32,
+    ) -> HResult {
+        let f: extern "system" fn(*mut c_void, u32, i32) -> HResult =
+            unsafe { std::mem::transmute(*com_vtable(reader).add(4)) };
+        f(reader, stream_idx, selected)
     }
 
     unsafe fn reader_get_current_media_type(
@@ -753,22 +1019,24 @@ mod win32_mf {
         res
     }
 
-    fn decode_inner(
-        path: &Path,
-        slot: &Arc<Mutex<SharedVideoSlot>>,
-        stop: &Arc<AtomicBool>,
-    ) -> Result<(), String> {
+    fn open_source_reader(
+        normalized_path: &Path,
+        enable_hw: bool,
+    ) -> Result<(ComGuard, usize, usize, i32), String> {
         let mut attr_ptr: *mut c_void = null_mut();
-        let hr = unsafe { MFCreateAttributes(&mut attr_ptr, 1) };
+        let hr = unsafe { MFCreateAttributes(&mut attr_ptr, 3) };
         if hr < 0 || attr_ptr.is_null() {
             return Err(format!("MFCreateAttributes failed: 0x{hr:08x}"));
         }
         let _attr_guard = ComGuard(attr_ptr);
         unsafe {
             let _ = attr_set_uint32(attr_ptr, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
+            let _ = attr_set_uint32(attr_ptr, &MF_LOW_LATENCY, 1);
+            if enable_hw {
+                let _ = attr_set_uint32(attr_ptr, &MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
+            }
         }
 
-        let normalized_path = super::normalize_windows_media_path(path);
         let wide_url: Vec<u16> = normalized_path
             .as_os_str()
             .encode_wide()
@@ -782,7 +1050,13 @@ mod win32_mf {
                 normalized_path.display()
             ));
         }
-        let _reader_guard = ComGuard(reader_ptr);
+        let reader_guard = ComGuard(reader_ptr);
+
+        // Disable audio/other streams so only the first video stream is demuxed.
+        unsafe {
+            let _ = reader_set_stream_selection(reader_ptr, MF_SOURCE_READER_ALL_STREAMS, 0);
+            let _ = reader_set_stream_selection(reader_ptr, MF_SOURCE_READER_FIRST_VIDEO_STREAM, 1);
+        }
 
         // Configure RGB32 output on first video stream
         let mut out_mt_ptr: *mut c_void = null_mut();
@@ -804,7 +1078,11 @@ mod win32_mf {
             }
         }
 
-        // Read negotiated frame size & default stride
+        let (src_w, src_h, default_stride) = read_video_geometry(reader_ptr)?;
+        Ok((reader_guard, src_w, src_h, default_stride))
+    }
+
+    fn read_video_geometry(reader_ptr: *mut c_void) -> Result<(usize, usize, i32), String> {
         let cur_mt = unsafe {
             reader_get_current_media_type(reader_ptr, MF_SOURCE_READER_FIRST_VIDEO_STREAM)
         }
@@ -821,124 +1099,155 @@ mod win32_mf {
         let default_stride = unsafe { attr_get_uint32(cur_mt, &MF_MT_DEFAULT_STRIDE) }
             .map(|u| u as i32)
             .unwrap_or((src_w * 4) as i32);
-        let row_bytes = src_w * 4;
-        let mut linear_bgra = vec![0u8; row_bytes * src_h];
+        Ok((src_w, src_h, default_stride))
+    }
+
+    fn decode_inner(
+        path: &Path,
+        slot: &Arc<Mutex<SharedVideoSlot>>,
+        stop: &Arc<AtomicBool>,
+    ) -> Result<(), String> {
+        let normalized_path = super::normalize_windows_media_path(path);
+        let mut downscaled_bgra: Vec<u8> = Vec::new();
         let mut smoothed_ambient = VideoAmbientColors::default().pods;
         let mut ambient_initialized = false;
-
-        let mut loop_anchor: Option<(Instant, i64)> = None;
-        let should_downscale = src_w > 1200;
+        let mut use_hw = true;
 
         while !stop.load(Ordering::Relaxed) {
-            let (flags, ts_100ns, sample_ptr) = unsafe {
-                reader_read_sample(reader_ptr, MF_SOURCE_READER_FIRST_VIDEO_STREAM)
-            }
-            .map_err(|e| format!("ReadSample failed: 0x{e:08x}"))?;
-
-            if (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 {
-                if !sample_ptr.is_null() {
-                    unsafe { com_release(sample_ptr) };
-                }
-                let _ = unsafe { reader_set_position_zero(reader_ptr) };
-                loop_anchor = None;
-                continue;
-            }
-            if sample_ptr.is_null() {
-                continue;
-            }
-            let _sample_guard = ComGuard(sample_ptr);
-
-            // Real-time pacing against wall clock
-            let (anchor_time, anchor_ts) = *loop_anchor.get_or_insert_with(|| (Instant::now(), ts_100ns));
-            let target_elapsed_ns = (ts_100ns - anchor_ts).max(0).saturating_mul(100) as u64;
-            let target_time = anchor_time + Duration::from_nanos(target_elapsed_ns);
-            let now = Instant::now();
-            if target_time > now {
-                let mut remaining = target_time - now;
-                while !remaining.is_zero() && !stop.load(Ordering::Relaxed) {
-                    let slice = remaining.min(Duration::from_millis(5));
-                    std::thread::sleep(slice);
-                    remaining = remaining.saturating_sub(slice);
-                }
-                if stop.load(Ordering::Relaxed) {
-                    break;
-                }
-            } else if now.duration_since(target_time) > Duration::from_millis(45) {
-                // Frame is far behind real time — skip copying/publishing to catch up cleanly
-                continue;
-            }
-
-            let Ok(buf_ptr) = (unsafe { sample_to_contiguous_buffer(sample_ptr) }) else {
-                continue;
-            };
-            let _buf_guard = ComGuard(buf_ptr);
-            let Ok((data_ptr, cur_len)) = (unsafe { buffer_lock(buf_ptr) }) else {
-                continue;
-            };
-
-            let stride_abs = default_stride.unsigned_abs() as usize;
-            let needed = stride_abs.saturating_mul(src_h);
-            let copied_ok = (cur_len as usize) >= needed.min(row_bytes * src_h) && stride_abs >= row_bytes;
-            if copied_ok {
-                let src_slice = unsafe { std::slice::from_raw_parts(data_ptr, cur_len as usize) };
-                let bottom_up = default_stride < 0;
-                for y in 0..src_h {
-                    let src_y = if bottom_up { src_h - 1 - y } else { y };
-                    let s_off = src_y * stride_abs;
-                    if s_off + row_bytes <= src_slice.len() {
-                        let d_off = y * row_bytes;
-                        linear_bgra[d_off..d_off + row_bytes]
-                            .copy_from_slice(&src_slice[s_off..s_off + row_bytes]);
+            let (reader_guard, mut src_w, mut src_h, mut default_stride) =
+                match open_source_reader(&normalized_path, use_hw) {
+                    Ok(ok) => ok,
+                    Err(_) if use_hw => {
+                        use_hw = false;
+                        open_source_reader(&normalized_path, false)?
                     }
+                    Err(e) => return Err(e),
+                };
+            let reader_ptr = reader_guard.0;
+
+            let mut loop_anchor: Option<(Instant, i64)> = None;
+            let mut last_published_ts: Option<i64> = None;
+            let mut published_first = false;
+            let mut consecutive_late_skips: u8 = 0;
+
+            while !stop.load(Ordering::Relaxed) {
+                let (flags, ts_100ns, sample_ptr) = unsafe {
+                    reader_read_sample(reader_ptr, MF_SOURCE_READER_FIRST_VIDEO_STREAM)
                 }
-            }
-            unsafe { buffer_unlock(buf_ptr) };
+                .map_err(|e| format!("ReadSample failed: 0x{e:08x}"))?;
 
-            if !copied_ok {
-                continue;
-            }
-
-            let (out_bgra, out_w, out_h) = if should_downscale {
-                downscale_2x_bgra(&linear_bgra, src_w, src_h)
-            } else {
-                let mut copy = linear_bgra.clone();
-                for px in copy.chunks_exact_mut(4) {
-                    px[3] = 255;
+                if (flags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0
+                    && let Ok((nw, nh, ns)) = read_video_geometry(reader_ptr)
+                {
+                    src_w = nw;
+                    src_h = nh;
+                    default_stride = ns;
                 }
-                (copy, src_w, src_h)
-            };
 
-            // Sample true un-faded perimeter colors from the sharp frame.
-            let next_ambient = sample_ambient_colors_bgra(&out_bgra, out_w, out_h);
-            if !ambient_initialized {
-                smoothed_ambient = next_ambient;
-                ambient_initialized = true;
-            } else {
-                ema_blend_colors(&mut smoothed_ambient, &next_ambient, 0.14);
-            }
-
-            // Build the full-frame blurred version that fades smoothly to 100% transparent
-            // at the bottom while keeping `out_bgra` 100% sharp for Step 0.
-            let blurred_frame = build_video_bottom_transparent_blur(&out_bgra, out_w, out_h);
-
-            if let Some(img_buf) = RgbaImage::from_raw(out_w as u32, out_h as u32, out_bgra) {
-                let render_img = Arc::new(RenderImage::new(vec![Frame::new(img_buf)]));
-                if let Ok(mut guard) = slot.lock() {
-                    if let Some(old_unread) = guard.latest.replace(render_img) {
-                        guard.retired.push(old_unread);
+                if (flags & MF_SOURCE_READERF_ENDOFSTREAM) != 0 {
+                    if !sample_ptr.is_null() {
+                        unsafe { com_release(sample_ptr) };
                     }
-                    if let Some(bf) = blurred_frame {
-                        if let Some(old_bf) = guard.latest_blurred_frame.replace(bf) {
-                            guard.retired.push(old_bf);
+                    let seek_hr = unsafe { reader_set_position_zero(reader_ptr) };
+                    loop_anchor = None;
+                    last_published_ts = None;
+                    consecutive_late_skips = 0;
+                    if seek_hr < 0 {
+                        // Break inner loop to reopen reader cleanly
+                        break;
+                    }
+                    continue;
+                }
+                if sample_ptr.is_null() {
+                    continue;
+                }
+                let _sample_guard = ComGuard(sample_ptr);
+
+                let decision = compute_video_frame_pacing(
+                    published_first,
+                    last_published_ts,
+                    loop_anchor,
+                    ts_100ns,
+                    Instant::now(),
+                    consecutive_late_skips,
+                );
+                let mut reanchor_after_publish = false;
+                match decision {
+                    VideoPacingDecision::SkipIntermediate => continue,
+                    VideoPacingDecision::SkipLate => {
+                        consecutive_late_skips = consecutive_late_skips.saturating_add(1);
+                        continue;
+                    }
+                    VideoPacingDecision::SleepAndPublish(mut remaining) => {
+                        while !remaining.is_zero() && !stop.load(Ordering::Relaxed) {
+                            let slice = remaining.min(Duration::from_millis(5));
+                            std::thread::sleep(slice);
+                            remaining = remaining.saturating_sub(slice);
                         }
+                        if stop.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                    VideoPacingDecision::Publish { reanchor } => {
+                        reanchor_after_publish = reanchor;
+                    }
+                }
+
+                let Ok(buf_ptr) = (unsafe { sample_to_contiguous_buffer(sample_ptr) }) else {
+                    continue;
+                };
+                let _buf_guard = ComGuard(buf_ptr);
+                let Ok((data_ptr, cur_len)) = (unsafe { buffer_lock(buf_ptr) }) else {
+                    continue;
+                };
+
+                let src_slice = unsafe { std::slice::from_raw_parts(data_ptr, cur_len as usize) };
+                let scaled = downscale_bgra_from_strided_into(
+                    src_slice,
+                    src_w,
+                    src_h,
+                    default_stride,
+                    MAX_DECODE_OUT_WIDTH,
+                    &mut downscaled_bgra,
+                );
+                unsafe { buffer_unlock(buf_ptr) };
+
+                let Some((out_w, out_h)) = scaled else {
+                    continue;
+                };
+
+                // Sample true un-faded perimeter colors from the downscaled sharp frame.
+                let next_ambient = sample_ambient_colors_bgra(&downscaled_bgra, out_w, out_h);
+                if !ambient_initialized {
+                    smoothed_ambient = next_ambient;
+                    ambient_initialized = true;
+                } else {
+                    ema_blend_colors(&mut smoothed_ambient, &next_ambient, 0.14);
+                }
+
+                // Publish only the single transparent-blurred frame used by all onboarding steps.
+                if let Some(bf) =
+                    build_video_bottom_transparent_blur(&downscaled_bgra, out_w, out_h)
+                    && let Ok(mut guard) = slot.lock()
+                {
+                    if let Some(old_bf) = guard.latest_blurred_frame.replace(bf) {
+                        guard.retired.push(old_bf);
                     }
                     guard.ambient = VideoAmbientColors {
                         pods: smoothed_ambient,
                     };
                 }
-            }
 
-            let _ = S_OK;
+                published_first = true;
+                last_published_ts = Some(ts_100ns);
+                consecutive_late_skips = 0;
+                if reanchor_after_publish {
+                    // Anchor AFTER processing finishes so Frame 0 D3D11 init latency never counts as lag.
+                    loop_anchor = Some((Instant::now(), ts_100ns));
+                }
+
+                let _ = S_OK;
+            }
         }
 
         Ok(())
@@ -1075,5 +1384,98 @@ mod tests {
         assert_eq!(blurred[last_row + 1], 0);
         assert_eq!(blurred[last_row + 2], 0);
         assert_eq!(blurred[last_row + 3], 0, "bottom row must be transparent");
+    }
+
+    #[test]
+    fn downscale_bgra_from_strided_handles_bottom_up_and_multi_scale() {
+        // 4x2 source with 4 extra padding bytes per row (stride = 20, negative => bottom-up)
+        let src_w = 4usize;
+        let src_h = 2usize;
+        let stride = 20usize;
+        let mut buf = vec![0u8; stride * src_h];
+        // Bottom row in memory (sy=0 => visual top) filled with red (0,0,255,0)
+        for x in 0..src_w {
+            let p = stride + x * 4;
+            buf[p] = 0;
+            buf[p + 1] = 0;
+            buf[p + 2] = 255;
+            buf[p + 3] = 0;
+        }
+        // Top row in memory (sy=1 => visual bottom) filled with blue (255,0,0,0)
+        for x in 0..src_w {
+            let p = x * 4;
+            buf[p] = 255;
+            buf[p + 1] = 0;
+            buf[p + 2] = 0;
+            buf[p + 3] = 0;
+        }
+
+        let mut dst = Vec::new();
+        let (dw, dh) =
+            downscale_bgra_from_strided_into(&buf, src_w, src_h, -(stride as i32), 2, &mut dst)
+                .expect("should downscale");
+        assert_eq!((dw, dh), (2, 1));
+        // Average of red (0,0,255) and blue (255,0,0) with alpha forced to 255
+        assert_eq!(&dst[0..4], &[127, 0, 127, 255]);
+        assert_eq!(&dst[4..8], &[127, 0, 127, 255]);
+    }
+
+    #[test]
+    fn video_pacing_reanchors_after_consecutive_late_frames_never_freezes() {
+        use std::time::{Duration, Instant};
+
+        let t0 = Instant::now();
+        // Frame 0 always publishes & reanchors
+        assert_eq!(
+            compute_video_frame_pacing(false, None, None, 0, t0, 0),
+            VideoPacingDecision::Publish { reanchor: true }
+        );
+        // Frame closer than 30ms is skipped cheaply
+        assert_eq!(
+            compute_video_frame_pacing(true, Some(0), Some((t0, 0)), 166_667, t0, 0),
+            VideoPacingDecision::SkipIntermediate
+        );
+        // Late frame skips up to MAX_CONSECUTIVE_LATE_SKIPS then re-anchors instead of freezing
+        let late_now = t0 + Duration::from_millis(200);
+        assert_eq!(
+            compute_video_frame_pacing(true, Some(0), Some((t0, 0)), 333_333, late_now, 0),
+            VideoPacingDecision::SkipLate
+        );
+        assert_eq!(
+            compute_video_frame_pacing(true, Some(0), Some((t0, 0)), 500_000, late_now, 2),
+            VideoPacingDecision::Publish { reanchor: true }
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn onboarding_videos_decode_and_blur_fast_without_stalling() {
+        use std::time::{Duration, Instant};
+
+        for filename in [LAUNCH_VIDEO_FILE, PAGES_VIDEO_FILE] {
+            let mut player = VideoPlayer::start_onboarding_video_named(filename)
+                .expect("video player should start");
+            let mut drops = Vec::new();
+            let mut last_ptr: Option<usize> = None;
+            let mut unique_frames = 0usize;
+            let start = Instant::now();
+            while start.elapsed() < Duration::from_millis(2500) && unique_frames < 15 {
+                let (frame, _ambient) = player.poll_frame(&mut drops);
+                if let Some(f) = frame {
+                    let p = Arc::as_ptr(&f) as usize;
+                    if last_ptr != Some(p) {
+                        last_ptr = Some(p);
+                        unique_frames += 1;
+                    }
+                }
+                drops.clear();
+                std::thread::sleep(Duration::from_millis(16));
+            }
+            player.stop_and_drain(&mut drops);
+            assert!(
+                unique_frames >= 15,
+                "{filename}: expected >= 15 unique blurred frames within 2.5s, got {unique_frames}"
+            );
+        }
     }
 }

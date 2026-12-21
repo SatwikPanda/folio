@@ -690,7 +690,11 @@ pub fn render_workspace(
                     } else {
                         right_pane_width
                     };
-                    let search_q = ws.pdf_search_input.read(cx).text().to_string();
+                    let search_q = if ws.pdf_search_open {
+                        ws.pdf_search_input.read(cx).text().to_string()
+                    } else {
+                        String::new()
+                    };
                     let (desired_zoom_key, _) = ws.compute_preview_zoom_key(window_width, cx);
                     let rendered_snapshot = ws
                         .preview_render_cache

@@ -4099,7 +4099,7 @@ impl PrismApp {
         active_file: &str,
         cx: &App,
     ) -> AiComposerState {
-        let selection_lines = ws.editor.read(cx).selected_line_context().map(|(s, e, _)| (s, e));
+        let selection_lines = ws.editor.read(cx).selected_line_range();
         let busy = ws.ai_dock_busy || ws.ai_pending_chat_id.is_some();
         let elapsed_ms = ws
             .ai_request_started_at
@@ -4160,7 +4160,11 @@ impl PrismApp {
             reasoning_anim_seq: ws.ai_reasoning_anim_seq,
             reasoning_slider_bounds: ws.ai_reasoning_slider_bounds.clone(),
             attachments: ws.ai_attached_files.clone(),
-            project_files: ws.project.files.clone(),
+            project_files: if ws.ai_dock_popover == Some(AiDockPopover::ProjectFilePicker) {
+                ws.project.files.clone()
+            } else {
+                Vec::new()
+            },
             dock_bounds: ws.ai_dock_bounds.clone(),
             is_drag_over: ws.ai_dock_drag_hover,
             drag_over_count: ws.ai_dock_drag_count,
@@ -4170,7 +4174,11 @@ impl PrismApp {
             provider_label: self.settings.ai_provider.short_label(),
             model_badge: self.settings.active_model_label(),
             active_model_id: self.settings.resolved_ai_model(),
-            model_options: self.build_composer_model_options(),
+            model_options: if ws.ai_dock_popover == Some(AiDockPopover::ModelPicker) {
+                self.build_composer_model_options()
+            } else {
+                Vec::new()
+            },
             model_picker_scroller: self.smooth_scrolls.get("ai-model-picker-scroll"),
             has_api_key: self.ai_configured,
             is_busy: busy,

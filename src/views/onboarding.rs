@@ -166,7 +166,6 @@ pub struct OnboardingState {
     pub ready_glow: Rc<RefCell<AiGlowAnimState>>,
     pub video: Option<VideoPlayer>,
     pub active_video_name: &'static str,
-    pub current_frame: Option<Arc<RenderImage>>,
     pub current_blurred_frame: Option<Arc<RenderImage>>,
     pub ambient_colors: VideoAmbientColors,
 }
@@ -191,7 +190,6 @@ impl OnboardingState {
             ready_glow: Rc::new(RefCell::new(AiGlowAnimState::default())),
             video: VideoPlayer::start_onboarding_video_named(OnboardingStep::Welcome.video_filename()),
             active_video_name: OnboardingStep::Welcome.video_filename(),
-            current_frame: None,
             current_blurred_frame: None,
             ambient_colors: VideoAmbientColors::default(),
         }
@@ -213,8 +211,7 @@ impl OnboardingState {
 
     pub fn poll_video_frame(&mut self, pending_drops: &mut Vec<Arc<RenderImage>>) {
         if let Some(player) = &mut self.video {
-            let (frame, blurred_frame, ambient) = player.poll_frame(pending_drops);
-            self.current_frame = frame;
+            let (blurred_frame, ambient) = player.poll_frame(pending_drops);
             self.current_blurred_frame = blurred_frame;
             self.ambient_colors = ambient;
         }
@@ -223,9 +220,6 @@ impl OnboardingState {
     pub fn stop_video(&mut self, pending_drops: &mut Vec<Arc<RenderImage>>) {
         if let Some(mut player) = self.video.take() {
             player.stop_and_drain(pending_drops);
-        }
-        if let Some(old) = self.current_frame.take() {
-            pending_drops.push(old);
         }
         if let Some(old) = self.current_blurred_frame.take() {
             pending_drops.push(old);
@@ -305,11 +299,11 @@ pub fn render_onboarding(
                 .flex_col()
                 .items_center()
                 .justify_start()
-                // Pixel-locked looping launch video + live frame-colored ambient glow.
+                // Pixel-locked looping video + live frame-colored ambient glow.
                 // All 4 steps render the full-frame blurred version whose bottom fades to alpha 0.
                 .child(render_video_hero_stage(
-                    state.current_frame.clone(),
                     state.current_blurred_frame.clone(),
+                    state.video.is_some(),
                     state.ambient_colors,
                     state.anim.clone(),
                     step.index(),
@@ -413,15 +407,15 @@ fn render_top_bar(step: OnboardingStep, cx: &mut Context<PrismApp>) -> Div {
 
 #[allow(clippy::too_many_arguments)]
 fn render_video_hero_stage(
-    sharp_frame: Option<Arc<RenderImage>>,
-    blurred_frame: Option<Arc<RenderImage>>,
+    display_frame: Option<Arc<RenderImage>>,
+    has_video: bool,
     ambient: VideoAmbientColors,
     anim_state: Rc<RefCell<OnboardingAnimState>>,
     step_idx: usize,
     video_w: f32,
     video_h: f32,
 ) -> Div {
-    let display_frame = blurred_frame.or(sharp_frame);
+    let is_ready_step = step_idx == OnboardingStep::Ready.index();
 
     div()
         .relative()
@@ -435,10 +429,13 @@ fn render_video_hero_stage(
                 canvas(
                     |_, _, _| {},
                     move |bounds, (), window, _| {
-                        let _ = anim_state
+                        let dot_pos = anim_state
                             .borrow_mut()
                             .step_frame(Instant::now(), step_idx);
-                        window.request_animation_frame();
+                        let dot_moving = (dot_pos - step_idx as f32).abs() > 0.002;
+                        if has_video || is_ready_step || dot_moving {
+                            window.request_animation_frame();
+                        }
 
                         let bw = f32::from(bounds.size.width);
                         let bh = f32::from(bounds.size.height);

@@ -259,6 +259,24 @@ impl LatexCodeEditor {
         &self.content
     }
 
+    /// Returns 1-based `(start_line, end_line)` when the user has a non-empty selection,
+    /// without allocating a copy of the selected text.
+    pub fn selected_line_range(&self) -> Option<(usize, usize)> {
+        let start = self.selected_range.start.min(self.selected_range.end);
+        let end = self.selected_range.start.max(self.selected_range.end);
+        if start >= end || end > self.content.len() {
+            return None;
+        }
+        let slice = self.content.get(start..end)?;
+        if slice.trim().is_empty() {
+            return None;
+        }
+        let (s_line, _) = find_line_col(&self.line_ranges, self.content.len(), start);
+        let (e_line, _) =
+            find_line_col(&self.line_ranges, self.content.len(), end.saturating_sub(1));
+        Some((s_line + 1, e_line + 1))
+    }
+
     /// Returns 1-based `(start_line, end_line, selected_text)` when the user has a non-empty selection.
     pub fn selected_line_context(&self) -> Option<(usize, usize, String)> {
         let start = self.selected_range.start.min(self.selected_range.end);
