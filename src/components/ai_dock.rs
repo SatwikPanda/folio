@@ -2372,20 +2372,12 @@ fn render_composer_popover(
                                                     AiProvider::Anthropic => (0xfaf5ef, 25.0),
                                                     AiProvider::Ollama => (0x0268ca, 27.0),
                                                 };
-                                                let base = div()
+                                                div()
                                                     .id((id_prefix, 200u64 + i as u64))
                                                     .relative()
                                                     .w(px(68.0))
                                                     .h(px(44.0))
                                                     .flex_shrink_0()
-                                                    .rounded(px(10.0))
-                                                    .overflow_hidden()
-                                                    .border_1()
-                                                    .border_color(color(if is_active {
-                                                        provider_accent_color(prov)
-                                                    } else {
-                                                        AI_COMPOSER_BORDER
-                                                    }))
                                                     .flex()
                                                     .items_center()
                                                     .justify_center()
@@ -2397,21 +2389,57 @@ fn render_composer_popover(
                                                             cx.stop_propagation();
                                                             cb(prov, w, cx);
                                                         },
-                                                    );
-                                                if is_active {
-                                                    base.bg(color(active_bg)).child(
-                                                        img(provider_color_image(prov))
-                                                            .size(px(logo_sz)),
                                                     )
-                                                } else {
-                                                    base.bg(color(AI_SURFACE_ELEVATED))
-                                                        .hover(|s| s.bg(color(AI_SURFACE_HOVER)))
-                                                        .child(icon(
-                                                            prov.logo_icon(),
-                                                            24.0,
-                                                            color(0x9ca3af),
-                                                        ))
-                                                }
+                                                    .child(
+                                                        div().absolute().inset_0().child(
+                                                            canvas(
+                                                                |_, _, _| {},
+                                                                move |bounds, (), window, _| {
+                                                                    crate::ui::squircle::paint_squircle_tile(
+                                                                        window,
+                                                                        bounds,
+                                                                        15.0,
+                                                                        color(if is_active {
+                                                                            active_bg
+                                                                        } else {
+                                                                            AI_SURFACE_ELEVATED
+                                                                        }),
+                                                                        Some(color(if is_active {
+                                                                            provider_accent_color(
+                                                                                prov,
+                                                                            )
+                                                                        } else {
+                                                                            AI_COMPOSER_BORDER
+                                                                        })),
+                                                                    );
+                                                                },
+                                                            )
+                                                            .size_full(),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .map(|d| {
+                                                                if is_active {
+                                                                    d.child(
+                                                                        img(provider_color_image(
+                                                                            prov,
+                                                                        ))
+                                                                        .size(px(logo_sz)),
+                                                                    )
+                                                                } else {
+                                                                    d.child(icon(
+                                                                        prov.logo_icon(),
+                                                                        24.0,
+                                                                        color(0x9ca3af),
+                                                                    ))
+                                                                }
+                                                            }),
+                                                    )
                                             },
                                         )),
                                 ),

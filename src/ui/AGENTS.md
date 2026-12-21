@@ -4,7 +4,7 @@ Shared visual design tokens, compile-time embedded assets, easing/damping math, 
 
 ## Files
 
-- **`mod.rs`**: Exports `anim`, `assets`, `smooth_scroll`, `theme`.
+- **`mod.rs`**: Exports `anim`, `assets`, `morph_text`, `smooth_scroll`, `squircle`, and `theme`.
 - **`theme.rs`**: Design system tokens and helpers:
   - Font selection: `FONT_UI_DEFAULT` (`"DM Sans"`), `FONT_MONO` (`"Consolas"`), `FONT_SERIF` (`"Georgia"`), `resolve_ui_font_family`, `init_ui_font_family`, `ui_font_family`.
   - Neutral ramp (`N50`..`N950`), semantic surface/text/border/syntax/accent constants (`BG_*`, `BORDER_*`, `TEXT_*`, `SYNTAX_*`, `ACCENT_*`, `TOOLS_*`).
@@ -15,6 +15,8 @@ Shared visual design tokens, compile-time embedded assets, easing/damping math, 
   - `provider_color_image(provider)` -> cached `Arc<Image>` for AI provider badges.
 - **`anim.rs`**: Motion primitives (`lerp`, `pulse_wave_opacity`, `LENIS_LERP`, `SCROLL_SETTLE_EPSILON`, `lenis_damp_step`, `accumulate_smooth_scroll_target`) and GPUI transition wrappers (`fade_in`, `slide_up_fade`, `slide_down_fade`, `slide_from_top_abs`, `slide_from_bottom_abs`, `expand_width_fade`, `pulse_opacity`, `pop_up_fade`, `stagger_slide_up_fade`).
 - **`smooth_scroll.rs`**: Frame-rate-independent Lenis-damped vertical scroll container (`SmoothScrollHandle`, `SmoothScrollRegistry`, `compute_wheel_delta_y`, `smooth_scroll_y`).
+- **`morph_text.rs`**: GPU-rendered tracked text element with blur-morphing transitions (`MorphingText`, `morph_out_params`, `morph_in_params`). Old text blurs out (`0 -> 4.8px`, 9-tap two-ring Gaussian optical glyph blur via `window.paint_glyph`) while layout width springs simultaneously (`Spring1D`) and new text unblurs into focus.
+- **`squircle.rs`**: 100%-GPU CSS `corner-shape: squircle` (`superellipse(2)`) path builder, button renderer, named spring registry, and reusable borderless segmented control (`Spring1D`, `step_named_spring`, `SquircleButtonStyle`, `render_squircle_segmented_track`, `squircle_corner_points`, `build_squircle_fill`, `build_squircle_border`, `build_squircle_top_rim`, `paint_squircle_button_styled`, `paint_squircle_tile`, `provider_active_tile_style`).
 
 ## Gotchas
 

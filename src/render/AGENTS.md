@@ -4,7 +4,7 @@ Renders compiled `LatexDoc` pages into 2x supersampled HiDPI BGRA/RGBA textures 
 
 ## Files
 
-- **`mod.rs`**: Exports `blur`, `editor_blur`, `gpu_blur`, and `pdf_raster`.
+- **`mod.rs`**: Exports `blur`, `editor_blur`, `gpu_blur`, `pdf_raster`, and `video_player`.
 - **`gpu_blur.rs`**: Zero-dependency Direct3D 11 hardware compute blur engine (`#[cfg(target_os = "windows")]`, raw COM vtables linking `d3d11.lib` and `d3dcompiler.lib`) with compiled `cs_5_0` shaders (`HLSL_BLUR_H`, `HLSL_BLUR_V`, `HLSL_PROGRESSIVE_STRIP`), pooled VRAM textures, `gpu_available()`, and a 3-slot VRAM-resident rolling band pyramid (slots 0–1 for editor blur, `PREVIEW_BLUR_GPU_SLOT = 2` for PDF preview blur: `gpu_build_rolling_pyramid`, `gpu_slice_rolling_progressive_strip`, `gpu_gaussian_blur_bgra`, `gpu_progressive_blur_strip`).
 - **`pdf_raster.rs`**: HiDPI page rasterizer & snapshot cache:
   - Constants & keys: `RENDER_SUPERSAMPLE` (2x), `PreviewZoomKey`, `quantize_paper_width` (`PREWARM_ZOOM_PERCENTS` retained only for tests; live app renders active zoom on demand with `build_pyramids = false` and relies on GPU rolling blur).
@@ -18,6 +18,8 @@ Renders compiled `LatexDoc` pages into 2x supersampled HiDPI BGRA/RGBA textures 
 - **`editor_blur.rs`**: Win32 GDI strip rasterizer and dual-edge cache for code editor progressive Gaussian blur overlays:
   - Types & presets: `EditorBlurRow`, `EditorBlurMetrics`, `EditorBlurCache` (separate `Top`/`Bottom` slots, `clear`, `take_cached_images`), `editor_bottom_blur_config` (1x logical, `ANTIALIASED_QUALITY`, `ExtTextOutW` `lp_dx` grid lock), `editor_top_blur_config` (scroll-gated), `blend_rgb`.
   - Uses `crate::latex::highlight::highlight_latex_line_rgb` for single-source syntax colors and forces opaque alpha (`255`) after `GdiFlush()` before running `apply_progressive_gaussian_blur`.
+- **`video_player.rs`**: Zero-dependency native Windows Media Foundation looping video decoder & live perimeter color sampler (`VideoPlayer`, `VideoAmbientColors`, `resolve_onboarding_video_path`, `downscale_2x_bgra`, `sample_ambient_colors_bgra`, `compute_video_bottom_blur_overlay_bgra`, `build_video_bottom_blur_overlay`, `ema_blend_colors`):
+  - Decodes `assets/videos/local-prism-launch.mp4` on a background COM thread via `IMFSourceReader` (`RGB32`), downscales >1200px frames 2×2 on the fly, loops seamlessly at EOS, keeps `current_frame` 100% sharp (for Step 0), builds a separate bottom-62% GPU progressive Gaussian blur & dark-fade overlay (for Steps 1–3), samples 8 perimeter edge colors with EMA smoothing for live frame-matched GPU glow, and queues retired `Arc<RenderImage>` textures for safe `cx.drop_image` cleanup.
 
 ## Invariants & Gotchas
 

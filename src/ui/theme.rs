@@ -122,6 +122,16 @@ pub const AI_DOCK_SEND_READY_BG: u32 = TOOLS_TEXT;
 pub const AI_DOCK_SEND_READY_HOVER: u32 = 0xc6f1f7;
 pub const AI_DOCK_SEND_READY_FG: u32 = TOOLS_BG;
 
+// Folio onboarding palette (neutral brand black/dark surfaces + Recordly electric blue CTA)
+pub const ONBOARDING_BG: u32 = BG_APP;
+pub const ONBOARDING_STAGE_BG: u32 = 0x101113;
+pub const ONBOARDING_CARD_BG: u32 = N800;
+pub const ONBOARDING_CARD_HOVER: u32 = N750;
+pub const ONBOARDING_CARD_BORDER: u32 = N700;
+pub const ONBOARDING_ACCENT: u32 = 0x0485f7;
+pub const ONBOARDING_ACCENT_HOVER: u32 = 0x1e96ff;
+pub const ONBOARDING_MUTED: u32 = N400;
+
 pub fn provider_accent_color(provider: crate::models::AiProvider) -> u32 {
     match provider {
         crate::models::AiProvider::Gemini => 0x5ea2ff,
@@ -236,6 +246,32 @@ pub fn paper_shadow() -> Vec<BoxShadow> {
         blur_radius: px(18.0),
         spread_radius: px(0.0),
     }]
+}
+
+pub fn onboarding_card_shadow(selected: bool) -> Vec<BoxShadow> {
+    if selected {
+        vec![
+            BoxShadow {
+                color: rgba(0x0485f72e).into(),
+                offset: point(px(0.0), px(0.0)),
+                blur_radius: px(16.0),
+                spread_radius: px(0.0),
+            },
+            BoxShadow {
+                color: rgba(0x0000005c).into(),
+                offset: point(px(0.0), px(4.0)),
+                blur_radius: px(12.0),
+                spread_radius: px(0.0),
+            },
+        ]
+    } else {
+        vec![BoxShadow {
+            color: rgba(0x00000042).into(),
+            offset: point(px(0.0), px(3.0)),
+            blur_radius: px(10.0),
+            spread_radius: px(0.0),
+        }]
+    }
 }
 
 pub fn radius_pill() -> Pixels {

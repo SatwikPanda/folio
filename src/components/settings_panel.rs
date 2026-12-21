@@ -8,7 +8,9 @@ use crate::models::{AiProvider, PageSize, PreviewLayout, TexEngine, is_image_fil
 use crate::services::ai::parse_http_url;
 use crate::ui::anim;
 use crate::ui::assets::{icon, provider_color_image};
+use crate::ui::morph_text::MorphingText;
 use crate::ui::smooth_scroll::smooth_scroll_y;
+use crate::ui::squircle::{SquircleButtonStyle, render_squircle_segmented_track};
 use crate::ui::theme::{
     ACCENT_ERROR, ACCENT_SUCCESS, ACCENT_WARNING, N50, N150, TEXT_PRIMARY, TEXT_SECONDARY,
     TEXT_TERTIARY, color, color_alpha, menu_shadow, radius_pill,
@@ -25,6 +27,7 @@ const NAV_ACTIVE_BG: u32 = 0x26282e;
 const NAV_HOVER_BG: u32 = 0x1c1e23;
 const SEGMENT_TRACK_BG: u32 = 0x16181c;
 const SEGMENT_ACTIVE_BG: u32 = 0x2d313b;
+const SETTINGS_SEG_TRACK_BG: u32 = 0x08090b;
 const CARD_ACTIVE_BG: u32 = 0x0f1829;
 const CARD_ACTIVE_BORDER: u32 = 0x2c4a7a;
 
@@ -69,7 +72,7 @@ impl SettingsTab {
     fn search_keywords(self) -> &'static str {
         match self {
             Self::General => {
-                "general app defaults tex engine pdflatex xelatex lualatex page size letter a4 a3 a5 legal layout segmented continuous word wrap progressive blur fade editor diagnostics ai debug stream debugger storage local data directory"
+                "general app defaults tex engine pdflatex xelatex lualatex page size letter a4 a3 a5 legal layout segmented continuous word wrap progressive blur fade editor diagnostics ai debug stream debugger storage local data directory welcome onboarding guide replay"
             }
             Self::Models => {
                 "models ai provider gemini openai openrouter groq deepseek anthropic claude ollama local api key endpoint base url verify test connection temperature max output tokens context system prompt"
@@ -119,6 +122,7 @@ struct SearchFlags {
     diagnostics: bool,
     page_size: bool,
     storage: bool,
+    onboarding: bool,
     // Models
     provider: bool,
     base_url: bool,
@@ -166,6 +170,10 @@ impl SearchFlags {
                 q,
             ),
             storage: contains_ci("workspace storage local data directory path", q),
+            onboarding: contains_ci(
+                "welcome guide onboarding replay intro setup tour first run",
+                q,
+            ),
             provider: contains_ci(
                 "provider ai gemini openai openrouter groq deepseek anthropic claude ollama local model",
                 q,
@@ -218,7 +226,7 @@ impl SearchFlags {
     }
 
     fn any_general(&self) -> bool {
-        self.layout || self.any_general_editor() || self.storage
+        self.layout || self.any_general_editor() || self.storage || self.onboarding
     }
 
     fn any_connection(&self) -> bool {
@@ -368,47 +376,6 @@ fn toggle_switch(id: impl Into<gpui::ElementId>, checked: bool) -> gpui::Statefu
                 .rounded(radius_pill())
                 .bg(color(if checked { N50 } else { TEXT_TERTIARY })),
         )
-}
-
-fn segmented_track() -> Div {
-    div()
-        .flex_shrink_0()
-        .p(px(3.0))
-        .rounded(radius_pill())
-        .bg(color(SEGMENT_TRACK_BG))
-        .border_1()
-        .border_color(color(0x262830))
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(2.0))
-}
-
-fn segment_item(
-    id: impl Into<gpui::ElementId>,
-    label: impl Into<String>,
-    active: bool,
-) -> gpui::Stateful<Div> {
-    let label_str: String = label.into();
-    div()
-        .id(id)
-        .h(px(26.0))
-        .px(px(11.0))
-        .rounded(radius_pill())
-        .when(active, |d| d.bg(color(SEGMENT_ACTIVE_BG)))
-        .when(!active, |d| d.hover(|s| s.bg(color(NAV_HOVER_BG))))
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_pointer()
-        .text_size(px(12.0))
-        .font_weight(if active {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(color(if active { TEXT_PRIMARY } else { TEXT_TERTIARY }))
-        .child(label_str)
 }
 
 fn chip_button(
@@ -567,7 +534,7 @@ pub fn render_settings_modal(
             Some(w.project.summary.id.as_str()),
             Some(w.project.summary.name.as_str()),
         ),
-        AppScreen::Dashboard => (None, None),
+        AppScreen::Onboarding(_) | AppScreen::Dashboard => (None, None),
     };
 
     let flags = SearchFlags::from_query(&search_q, active_project_name);
@@ -1007,11 +974,13 @@ pub fn render_settings_modal(
                                         .flex_col()
                                         .gap(px(3.0))
                                         .child(
-                                            div()
-                                                .text_size(px(21.0))
-                                                .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(color(TEXT_PRIMARY))
-                                                .child(page_title),
+                                            MorphingText::new("settings-page-title", page_title)
+                                                .font_size(21.0)
+                                                .line_height(26.0)
+                                                .tracking(-0.02)
+                                                .weight(FontWeight::SEMIBOLD)
+                                                .color(color(TEXT_PRIMARY))
+                                                .fill_width(true),
                                         )
                                         .child(
                                             div()
@@ -1279,6 +1248,9 @@ fn render_search_results(
     if flags.storage {
         container = container.child(render_general_storage_section(app));
     }
+    if flags.onboarding {
+        container = container.child(render_general_onboarding_section(cx));
+    }
     if flags.provider {
         container = container.child(render_models_provider_section(app, cx));
     }
@@ -1332,6 +1304,7 @@ fn render_general_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
             app, true, true, true, true, true, cx,
         ))
         .child(render_general_storage_section(app))
+        .child(render_general_onboarding_section(cx))
 }
 
 fn render_general_preview_layout_section(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
@@ -1469,25 +1442,58 @@ fn render_general_editor_section(
     let mut rows: Vec<Div> = Vec::new();
 
     if show_engine {
+        let active_idx = engines
+            .iter()
+            .position(|e| *e == app.settings.default_tex_engine)
+            .unwrap_or(0);
+        let cells = engines
+            .into_iter()
+            .enumerate()
+            .map(|(idx, eng)| {
+                let active = idx == active_idx;
+                div()
+                    .id(("set-def-eng", idx))
+                    .size_full()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(color(if active { N50 } else { TEXT_TERTIARY }))
+                    .when(!active, |d| d.hover(|s| s.text_color(color(TEXT_PRIMARY))))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.settings.default_tex_engine = eng;
+                            this.persist_settings_live(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(eng.label())
+                    .into_any_element()
+            })
+            .collect();
         rows.push(
             grouped_row(false).child(
                 row_header_between(
                     "Default TeX engine",
                     "Compiler selected when creating new projects.",
                 )
-                .child(segmented_track().children(
-                    engines.into_iter().enumerate().map(|(idx, eng)| {
-                        let active = app.settings.default_tex_engine == eng;
-                        segment_item(("set-def-eng", idx), eng.label(), active).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.settings.default_tex_engine = eng;
-                                this.persist_settings_live(cx);
-                                cx.notify();
-                            }),
-                        )
-                    }),
+                .child(render_squircle_segmented_track(
+                    "set-def-eng-track",
+                    active_idx,
+                    78.0,
+                    34.0,
+                    3.0,
+                    SETTINGS_SEG_TRACK_BG,
+                    SquircleButtonStyle::segment_active(),
+                    cells,
                 )),
             ),
         );
@@ -1567,6 +1573,43 @@ fn render_general_editor_section(
     }
 
     if show_page_size {
+        let active_ps_idx = page_sizes
+            .iter()
+            .position(|sz| *sz == app.settings.default_page_size)
+            .unwrap_or(0);
+        let ps_cells = page_sizes
+            .into_iter()
+            .enumerate()
+            .map(|(idx, sz)| {
+                let active = idx == active_ps_idx;
+                div()
+                    .id(("set-def-ps", idx))
+                    .size_full()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(color(if active { N50 } else { TEXT_TERTIARY }))
+                    .when(!active, |d| d.hover(|s| s.text_color(color(TEXT_PRIMARY))))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.settings.default_page_size = sz;
+                            this.persist_settings_live(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(sz.label())
+                    .into_any_element()
+            })
+            .collect();
         rows.push(
             grouped_row(false)
                 .child(
@@ -1590,27 +1633,16 @@ fn render_general_editor_section(
                                 .child("Paper geometry applied when opening projects."),
                         ),
                 )
-                .child(
-                    div()
-                        .w_full()
-                        .min_w_0()
-                        .flex()
-                        .flex_row()
-                        .flex_wrap()
-                        .gap(px(6.0))
-                        .children(page_sizes.into_iter().enumerate().map(|(idx, sz)| {
-                            let active = app.settings.default_page_size == sz;
-                            chip_button(("set-def-ps", idx), sz.label(), active).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.settings.default_page_size = sz;
-                                    this.persist_settings_live(cx);
-                                    cx.notify();
-                                }),
-                            )
-                        })),
-                ),
+                .child(render_squircle_segmented_track(
+                    "set-def-ps-track",
+                    active_ps_idx,
+                    64.0,
+                    34.0,
+                    3.0,
+                    SETTINGS_SEG_TRACK_BG,
+                    SquircleButtonStyle::segment_active(),
+                    ps_cells,
+                )),
         );
     }
 
@@ -1652,6 +1684,50 @@ fn render_general_storage_section(app: &PrismApp) -> Div {
                             .text_color(color(TEXT_TERTIARY))
                             .child(data_root),
                     ),
+            ),
+        )
+}
+
+fn render_general_onboarding_section(cx: &mut Context<PrismApp>) -> Div {
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(section_heading("Welcome Guide", None))
+        .child(
+            grouped_card().child(
+                grouped_row(false).child(
+                    row_header_between(
+                        "First-run onboarding",
+                        "Revisit the setup tour to adjust workspace defaults or configure AI.",
+                    )
+                    .child(
+                        div()
+                            .id("set-replay-onboarding-btn")
+                            .px(px(12.0))
+                            .py(px(6.0))
+                            .rounded(px(8.0))
+                            .bg(color(CARD_BG))
+                            .border_1()
+                            .border_color(color(CARD_BORDER))
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(TEXT_PRIMARY))
+                            .cursor_pointer()
+                            .hover(|s| s.bg(color(NAV_HOVER_BG)))
+                            .active(|s| s.opacity(0.8))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.start_onboarding(cx);
+                                }),
+                            )
+                            .child("Replay Onboarding"),
+                    ),
+                ),
             ),
         )
 }
@@ -2105,37 +2181,58 @@ fn render_models_provider_section(app: &PrismApp, cx: &mut Context<PrismApp>) ->
 
     let provider_logo_tile = |p: AiProvider, idx: usize| {
         let active = provider == p;
-        let base = div()
+        let (active_bg, logo_scale) = crate::ui::squircle::provider_active_tile_style(p);
+        let tile_sz = 68.0_f32;
+        let logo_sz = tile_sz * logo_scale;
+
+        div()
             .id(("set-ai-provider", idx))
-            .size(px(68.0))
+            .relative()
+            .size(px(tile_sz))
             .flex_shrink_0()
-            .rounded(px(16.0))
-            .overflow_hidden()
             .flex()
             .items_center()
             .justify_center()
             .cursor_pointer()
+            .active(|s| s.opacity(0.84))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
                     this.select_settings_ai_provider(p, cx);
                 }),
-            );
-        if active {
-            let (bg_hex, logo_sz) = match p {
-                AiProvider::Gemini => (0xffffff, 44.0),
-                AiProvider::OpenAiCompatible => (0x10a37f, 40.0),
-                AiProvider::Anthropic => (0xfaf5ef, 42.0),
-                AiProvider::Ollama => (0x0268ca, 44.0),
-            };
-            base.bg(color(bg_hex))
-                .child(img(provider_color_image(p)).size(px(logo_sz)))
-        } else {
-            base.bg(color(0x1b1d22))
-                .hover(|s| s.bg(color(0x252830)))
-                .child(icon(p.logo_icon(), 36.0, color(0x9ca3af)))
-        }
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    gpui::canvas(
+                        |_, _, _| {},
+                        move |bounds, (), window, _| {
+                            crate::ui::squircle::paint_squircle_tile(
+                                window,
+                                bounds,
+                                22.0,
+                                color(if active { active_bg } else { 0x1b1d22 }),
+                                None,
+                            );
+                        },
+                    )
+                    .size_full(),
+                ),
+            )
+            .child(
+                div()
+                    .relative()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .map(|d| {
+                        if active {
+                            d.child(img(provider_color_image(p)).size(px(logo_sz)))
+                        } else {
+                            d.child(icon(p.logo_icon(), 36.0, color(0x9ca3af)))
+                        }
+                    }),
+            )
     };
 
     div()
@@ -2714,55 +2811,119 @@ fn render_models_generation_section(
     let mut rows: Vec<Div> = Vec::new();
 
     if show_temp {
+        let active_temp_idx = temps
+            .iter()
+            .position(|(_, val)| (app.settings.ai_temperature - *val).abs() < 0.05)
+            .unwrap_or(0);
+        let temp_cells = temps
+            .iter()
+            .enumerate()
+            .map(|(idx, (label, val))| {
+                let active = idx == active_temp_idx;
+                let v = *val;
+                div()
+                    .id(("set-ai-temp", idx))
+                    .size_full()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(color(if active { N50 } else { TEXT_TERTIARY }))
+                    .when(!active, |d| d.hover(|s| s.text_color(color(TEXT_PRIMARY))))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.settings.ai_temperature = v;
+                            this.persist_settings_live(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(*label)
+                    .into_any_element()
+            })
+            .collect();
         rows.push(
             grouped_row(false).child(
                 row_header_between(
                     "Temperature",
                     "Lower values favor exact LaTeX syntax; higher values add creativity.",
                 )
-                .child(
-                    segmented_track().children(temps.iter().enumerate().map(
-                        |(idx, (label, val))| {
-                            let active = (app.settings.ai_temperature - *val).abs() < 0.05;
-                            let v = *val;
-                            segment_item(("set-ai-temp", idx), *label, active).on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.settings.ai_temperature = v;
-                                    this.persist_settings_live(cx);
-                                    cx.notify();
-                                }),
-                            )
-                        },
-                    )),
-                ),
+                .child(render_squircle_segmented_track(
+                    "set-ai-temp-track",
+                    active_temp_idx,
+                    52.0,
+                    34.0,
+                    3.0,
+                    SETTINGS_SEG_TRACK_BG,
+                    SquircleButtonStyle::segment_active(),
+                    temp_cells,
+                )),
             ),
         );
     }
 
     if show_tokens {
+        let active_tok_idx = token_opts
+            .iter()
+            .position(|(_, val)| app.settings.ai_max_tokens == *val)
+            .unwrap_or(0);
+        let tok_cells = token_opts
+            .iter()
+            .enumerate()
+            .map(|(idx, (label, val))| {
+                let active = idx == active_tok_idx;
+                let tok = *val;
+                div()
+                    .id(("set-ai-tok", idx))
+                    .size_full()
+                    .cursor_pointer()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_size(px(12.0))
+                    .font_weight(if active {
+                        FontWeight::SEMIBOLD
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(color(if active { N50 } else { TEXT_TERTIARY }))
+                    .when(!active, |d| d.hover(|s| s.text_color(color(TEXT_PRIMARY))))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.settings.ai_max_tokens = tok;
+                            this.persist_settings_live(cx);
+                            cx.notify();
+                        }),
+                    )
+                    .child(*label)
+                    .into_any_element()
+            })
+            .collect();
         rows.push(
             grouped_row(false).child(
                 row_header_between(
                     "Max output tokens",
                     "Optional response length cap sent to the model.",
                 )
-                .child(segmented_track().children(token_opts.iter().enumerate().map(
-                    |(idx, (label, val))| {
-                        let active = app.settings.ai_max_tokens == *val;
-                        let tok = *val;
-                        segment_item(("set-ai-tok", idx), *label, active).on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.settings.ai_max_tokens = tok;
-                                this.persist_settings_live(cx);
-                                cx.notify();
-                            }),
-                        )
-                    },
-                ))),
+                .child(render_squircle_segmented_track(
+                    "set-ai-tok-track",
+                    active_tok_idx,
+                    56.0,
+                    34.0,
+                    3.0,
+                    SETTINGS_SEG_TRACK_BG,
+                    SquircleButtonStyle::segment_active(),
+                    tok_cells,
+                )),
             ),
         );
     }
@@ -3093,23 +3254,59 @@ fn render_project_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                     "TeX engine",
                                     "Compiler used for this project.",
                                 )
-                                .child(segmented_track().children(
-                                    engines.into_iter().enumerate().map(|(idx, eng)| {
-                                        let active = ws.project.summary.tex_engine == eng;
-                                        segment_item(
-                                            ("set-proj-eng", idx),
-                                            eng.label(),
-                                            active,
-                                        )
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.set_engine(eng, cx);
-                                            }),
-                                        )
-                                    }),
-                                )),
+                                .child({
+                                    let active_proj_eng_idx = engines
+                                        .iter()
+                                        .position(|e| *e == ws.project.summary.tex_engine)
+                                        .unwrap_or(0);
+                                    let proj_eng_cells = engines
+                                        .into_iter()
+                                        .enumerate()
+                                        .map(|(idx, eng)| {
+                                            let active = idx == active_proj_eng_idx;
+                                            div()
+                                                .id(("set-proj-eng", idx))
+                                                .size_full()
+                                                .cursor_pointer()
+                                                .flex()
+                                                .items_center()
+                                                .justify_center()
+                                                .text_size(px(12.0))
+                                                .font_weight(if active {
+                                                    FontWeight::SEMIBOLD
+                                                } else {
+                                                    FontWeight::MEDIUM
+                                                })
+                                                .text_color(color(if active {
+                                                    N50
+                                                } else {
+                                                    TEXT_TERTIARY
+                                                }))
+                                                .when(!active, |d| {
+                                                    d.hover(|s| s.text_color(color(TEXT_PRIMARY)))
+                                                })
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.set_engine(eng, cx);
+                                                    }),
+                                                )
+                                                .child(eng.label())
+                                                .into_any_element()
+                                        })
+                                        .collect();
+                                    render_squircle_segmented_track(
+                                        "set-proj-eng-track",
+                                        active_proj_eng_idx,
+                                        78.0,
+                                        34.0,
+                                        3.0,
+                                        SETTINGS_SEG_TRACK_BG,
+                                        SquircleButtonStyle::segment_active(),
+                                        proj_eng_cells,
+                                    )
+                                }),
                             ),
                         )
                         .child(
@@ -3196,7 +3393,7 @@ fn render_project_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                         ),
                 )
         }
-        AppScreen::Dashboard => div()
+        AppScreen::Onboarding(_) | AppScreen::Dashboard => div()
             .w_full()
             .min_w_0()
             .flex()

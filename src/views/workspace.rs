@@ -24,6 +24,7 @@ use crate::models::{
     OpenTab, PageSize, PreviewLayout, SidebarTab, TexEngine, ZoomLevel, is_image_file,
 };
 use crate::ui::smooth_scroll::smooth_scroll_y;
+use crate::ui::squircle::{SquircleButtonStyle, render_squircle_segmented_track};
 use crate::ui::theme::{
     AI_COMPOSER_BG, AI_COMPOSER_BORDER, AI_SURFACE_ELEVATED, AI_SURFACE_HOVER, BG_ACTIVE, BG_APP,
     BG_CODE, BG_HOVER, BG_PANEL, BORDER_CODE, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N700, N800,
@@ -1237,98 +1238,89 @@ fn render_left_sidebar(
                         .justify_between()
                         .border_b_1()
                         .border_color(color(BORDER_DIVIDER))
-                        .child(
-                            div()
-                                .flex()
-                                .flex_row()
-                                .items_center()
-                                .gap(px(16.0))
-                                .h_full()
-                                .child(
-                                    div()
-                                        .id("sidebar-tab-files")
-                                        .relative()
-                                        .h_full()
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let crate::app::AppScreen::Workspace(w) =
-                                                    &mut this.screen
-                                                {
-                                                    w.sidebar_tab = SidebarTab::Files;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if ws.sidebar_tab == SidebarTab::Files {
-                                                    color(TEXT_PRIMARY)
-                                                } else {
-                                                    color(TEXT_TERTIARY)
-                                                })
-                                                .child("Files"),
-                                        )
-                                        .when(ws.sidebar_tab == SidebarTab::Files, |d| {
-                                            d.child(
-                                                div()
-                                                    .absolute()
-                                                    .bottom_0()
-                                                    .left_0()
-                                                    .right_0()
-                                                    .h(px(2.0))
-                                                    .bg(color(TEXT_PRIMARY)),
-                                            )
+                        .child(render_squircle_segmented_track(
+                            "ws-sidebar-tab",
+                            if ws.sidebar_tab == SidebarTab::Files {
+                                0
+                            } else {
+                                1
+                            },
+                            64.0,
+                            30.0,
+                            3.0,
+                            0x0c0d0e,
+                            SquircleButtonStyle::segment_active(),
+                            vec![
+                                div()
+                                    .id("sidebar-tab-files")
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            if let crate::app::AppScreen::Workspace(w) =
+                                                &mut this.screen
+                                            {
+                                                w.sidebar_tab = SidebarTab::Files;
+                                            }
+                                            cx.notify();
                                         }),
-                                )
-                                .child(
-                                    div()
-                                        .id("sidebar-tab-chats")
-                                        .relative()
-                                        .h_full()
-                                        .flex()
-                                        .items_center()
-                                        .cursor_pointer()
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                if let crate::app::AppScreen::Workspace(w) =
-                                                    &mut this.screen
-                                                {
-                                                    w.sidebar_tab = SidebarTab::Chats;
-                                                }
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(
-                                            div()
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(if ws.sidebar_tab == SidebarTab::Chats {
-                                                    color(TEXT_PRIMARY)
-                                                } else {
-                                                    color(TEXT_TERTIARY)
-                                                })
-                                                .child("Chats"),
-                                        )
-                                        .when(ws.sidebar_tab == SidebarTab::Chats, |d| {
-                                            d.child(
-                                                div()
-                                                    .absolute()
-                                                    .bottom_0()
-                                                    .left_0()
-                                                    .right_0()
-                                                    .h(px(2.0))
-                                                    .bg(color(TEXT_PRIMARY)),
-                                            )
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(if ws.sidebar_tab == SidebarTab::Files {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if ws.sidebar_tab == SidebarTab::Files {
+                                                color(N50)
+                                            } else {
+                                                color(TEXT_TERTIARY)
+                                            })
+                                            .child("Files"),
+                                    )
+                                    .into_any_element(),
+                                div()
+                                    .id("sidebar-tab-chats")
+                                    .size_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            if let crate::app::AppScreen::Workspace(w) =
+                                                &mut this.screen
+                                            {
+                                                w.sidebar_tab = SidebarTab::Chats;
+                                            }
+                                            cx.notify();
                                         }),
-                                ),
-                        )
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.0))
+                                            .font_weight(if ws.sidebar_tab == SidebarTab::Chats {
+                                                FontWeight::SEMIBOLD
+                                            } else {
+                                                FontWeight::MEDIUM
+                                            })
+                                            .text_color(if ws.sidebar_tab == SidebarTab::Chats {
+                                                color(N50)
+                                            } else {
+                                                color(TEXT_TERTIARY)
+                                            })
+                                            .child("Chats"),
+                                    )
+                                    .into_any_element(),
+                            ],
+                        ))
                         .child(
                             div()
                                 .flex()

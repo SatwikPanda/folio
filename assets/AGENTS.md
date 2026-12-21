@@ -15,6 +15,8 @@ All binary/vector assets bundled into `prism-local.exe` at compile time.
 - **`icons/`**:
   - Monochrome UI SVGs (`arrow_up.svg`, `chat_agent.svg`, `check.svg`, `chevron_*.svg`, `close.svg`, `copy.svg`, `download.svg`, `drop_files.svg`, `error.svg`, `external_link.svg`, `eye*.svg`, `file_doc.svg`, `file_image.svg`, `file_pdf.svg`, `file_tex.svg`, `folder.svg`, `folder_plus.svg`, `fullscreen_*.svg`, `grid_view.svg`, `info.svg`, `list_view.svg`, `lock.svg`, `mic.svg`, `minus.svg`, `more_horizontal.svg`, `page_layout.svg`, `pencil.svg`, `plus*.svg`, `prism_logo.svg`, `reasoning_sliders.svg`, `refresh.svg`, `rotate_*.svg`, `search.svg`, `settings.svg`, `sidebar_toggle.svg`, `sort.svg`, `sparkles.svg`, `tools_grid.svg`, `trash.svg`, `warning.svg`, `waveform.svg`, `window_*.svg`, `zoom_fit.svg`).
   - AI provider icons: monochrome SVGs (`provider_*.svg`) and color PNG badges (`provider_*_color.png` for Gemini, OpenAI, Anthropic, Ollama).
+- **`videos/`**:
+  - `local-prism-launch.mp4`: 1920×1200 60fps H.264 onboarding launch showcase video decoded natively via Windows Media Foundation (`src/render/video_player.rs`).
 
 ## Adding or Replacing Assets
 

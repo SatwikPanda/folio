@@ -530,6 +530,10 @@ pub struct AppSettings {
     // Project & export paths
     pub default_export_dir: String,
     pub pdf_download_dir: String,
+
+    // First-run onboarding state
+    #[serde(default)]
+    pub onboarding_completed: bool,
 }
 
 impl Default for AppSettings {
@@ -550,6 +554,7 @@ impl Default for AppSettings {
             ai_system_prompt: String::new(),
             default_export_dir: String::new(),
             pdf_download_dir: String::new(),
+            onboarding_completed: false,
         }
     }
 }
@@ -699,5 +704,22 @@ mod tests {
             assert_eq!(AiReasoningLevel::from_index(level.index()), level);
         }
         assert_eq!(AiReasoningLevel::from_index(99), AiReasoningLevel::ExtraHigh);
+    }
+
+    #[test]
+    fn onboarding_completed_defaults_false_for_legacy_settings_json() {
+        let legacy = r#"{
+            "default_tex_engine": "PdfLaTeX",
+            "default_page_size": "Letter",
+            "ai_provider": "Gemini"
+        }"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).expect("legacy json should parse");
+        assert!(!parsed.onboarding_completed);
+
+        let mut updated = parsed;
+        updated.onboarding_completed = true;
+        let json = serde_json::to_string(&updated).expect("serialize settings");
+        let roundtrip: AppSettings = serde_json::from_str(&json).expect("deserialize roundtrip");
+        assert!(roundtrip.onboarding_completed);
     }
 }

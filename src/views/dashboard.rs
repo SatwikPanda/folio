@@ -6,6 +6,7 @@ use crate::ui::assets::icon;
 use crate::components::settings_panel::SettingsTab;
 use crate::models::{ProjectSummary, SortField, ViewMode, format_relative_time};
 use crate::ui::smooth_scroll::smooth_scroll_y;
+use crate::ui::squircle::{SquircleButtonStyle, render_squircle_segmented_track};
 use crate::ui::theme::{
     BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N700, N900,
     TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, menu_shadow, radius_pill,
@@ -142,80 +143,72 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                         .child(icon("search", 15.0, color(TEXT_TERTIARY)))
                                         .child(div().flex_1().child(app.search_input.clone())),
                                 )
-                                // List / Grid segmented toggle
-                                .child(
-                                    div()
-                                        .h(px(36.0))
-                                        .p(px(3.0))
-                                        .rounded(radius_pill())
-                                        .bg(color(BG_APP))
-                                        .border_1()
-                                        .border_color(color(BORDER_DIVIDER))
-                                        .flex()
-                                        .flex_row()
-                                        .items_center()
-                                        .gap(px(2.0))
-                                        .child(
-                                            div()
-                                                .id("view-list-btn")
-                                                .size(px(30.0))
-                                                .rounded(radius_pill())
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .active(|s| s.opacity(0.78))
-                                                .when(app.dashboard_view == ViewMode::List, |d| {
-                                                    d.bg(color(BG_ACTIVE))
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.dashboard_view = ViewMode::List;
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(icon(
-                                                    "list_view",
-                                                    15.0,
-                                                    if app.dashboard_view == ViewMode::List {
-                                                        color(TEXT_PRIMARY)
-                                                    } else {
-                                                        color(TEXT_TERTIARY)
-                                                    },
-                                                )),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("view-grid-btn")
-                                                .size(px(30.0))
-                                                .rounded(radius_pill())
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .cursor_pointer()
-                                                .active(|s| s.opacity(0.78))
-                                                .when(app.dashboard_view == ViewMode::Grid, |d| {
-                                                    d.bg(color(BG_ACTIVE))
-                                                })
-                                                .on_mouse_down(
-                                                    MouseButton::Left,
-                                                    cx.listener(|this, _, _, cx| {
-                                                        this.dashboard_view = ViewMode::Grid;
-                                                        cx.notify();
-                                                    }),
-                                                )
-                                                .child(icon(
-                                                    "grid_view",
-                                                    15.0,
-                                                    if app.dashboard_view == ViewMode::Grid {
-                                                        color(TEXT_PRIMARY)
-                                                    } else {
-                                                        color(TEXT_TERTIARY)
-                                                    },
-                                                )),
-                                        ),
-                                )
+                                // List / Grid squircle segmented toggle
+                                .child(render_squircle_segmented_track(
+                                    "dash-view-mode",
+                                    if app.dashboard_view == ViewMode::List {
+                                        0
+                                    } else {
+                                        1
+                                    },
+                                    32.0,
+                                    34.0,
+                                    3.0,
+                                    0x0c0d0e,
+                                    SquircleButtonStyle::segment_active(),
+                                    vec![
+                                        div()
+                                            .id("view-list-btn")
+                                            .size_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .active(|s| s.opacity(0.78))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.dashboard_view = ViewMode::List;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(icon(
+                                                "list_view",
+                                                15.0,
+                                                if app.dashboard_view == ViewMode::List {
+                                                    color(N50)
+                                                } else {
+                                                    color(TEXT_TERTIARY)
+                                                },
+                                            ))
+                                            .into_any_element(),
+                                        div()
+                                            .id("view-grid-btn")
+                                            .size_full()
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .cursor_pointer()
+                                            .active(|s| s.opacity(0.78))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.dashboard_view = ViewMode::Grid;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(icon(
+                                                "grid_view",
+                                                15.0,
+                                                if app.dashboard_view == ViewMode::Grid {
+                                                    color(N50)
+                                                } else {
+                                                    color(TEXT_TERTIARY)
+                                                },
+                                            ))
+                                            .into_any_element(),
+                                    ],
+                                ))
                                 // Import button
                                 .child(
                                     div()

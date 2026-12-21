@@ -187,6 +187,21 @@ pub fn stagger_slide_up_fade(
     .into_any_element()
 }
 
+#[inline(never)]
+pub fn slide_horizontal_fade(
+    id: impl Into<ElementId>,
+    duration_ms: u64,
+    from_x_px: f32,
+    el: Div,
+) -> AnyElement {
+    el.with_animation(
+        id,
+        Animation::new(Duration::from_millis(duration_ms)).with_easing(ease_out_quint()),
+        move |this, t| this.opacity(t).ml(px(lerp(from_x_px, 0.0, t))),
+    )
+    .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

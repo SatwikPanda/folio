@@ -1,10 +1,13 @@
 # `src/views/` — Screen-Level Layouts
 
-Defines the two top-level application screens rendered by `PrismApp`: the project Dashboard and the split-pane LaTeX Workspace.
+Defines the three top-level application screens rendered by `PrismApp`: the first-run Onboarding flow, the project Dashboard, and the split-pane LaTeX Workspace.
 
 ## Files
 
-- **`mod.rs`**: Exports `dashboard` and `workspace`.
+- **`mod.rs`**: Exports `dashboard`, `onboarding`, and `workspace`.
+- **`onboarding.rs`**: First-run 4-step **Folio** onboarding flow (`render_onboarding`, `OnboardingStep`, `OnboardingStartAction`, `OnboardingAnimState`, `OnboardingState`):
+  - Flat neutral brand black background (`BG_APP`, no page gradients), draggable top bar (`Folio` + `Skip`), shared looping `assets/videos/local-prism-launch.mp4` hero stage across all 4 steps with live 8-pod frame-colored GPU ambient glow behind the video, 44px `DM Sans` Medium H1s painted on GPU with exact `-3%` letter spacing, clickable pagination dots with active pill, and a 100%-GPU `superellipse(2)` squircle primary CTA with subtle white top inner shadow and subtle black drop shadow.
+  - Steps: `Welcome` (clean headline + subtitle, no feature pills), `Workspace` (live defaults for `PreviewLayout`, `PageSize`, `TexEngine`), `AiSetup` (provider picker + optional Windows DPAPI API key input), and `Ready` (start destination selector + shortcut keycaps).
 - **`dashboard.rs`**: Project browser screen (`render_dashboard`, `render_dashboard_overlays`, `menu_row`):
   - Renders header, search/sort/view-mode controls (list vs grid), project cards/rows, project actions (open, rename, duplicate, export, delete), and settings trigger.
   - Overlay modals/menus are rendered via `render_dashboard_overlays` above the base screen.

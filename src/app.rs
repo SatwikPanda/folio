@@ -57,6 +57,9 @@ use crate::ui::theme::{
     TEXT_SECONDARY, color, color_alpha, menu_shadow, radius_pill, ui_font_family,
 };
 use crate::views::dashboard::{render_dashboard, render_dashboard_overlays};
+use crate::views::onboarding::{
+    OnboardingStartAction, OnboardingState, OnboardingStep, render_onboarding,
+};
 use crate::views::workspace::{render_workspace, render_workspace_overlays, zoom_step};
 
 actions!(
@@ -226,6 +229,7 @@ pub struct PaginationCacheKey {
 }
 
 pub enum AppScreen {
+    Onboarding(Box<OnboardingState>),
     Dashboard,
     Workspace(Box<WorkspaceState>),
 }
@@ -703,6 +707,7 @@ pub struct PrismApp {
     _voice_download_task: Option<Task<()>>,
     _voice_download_poll_task: Option<Task<()>>,
     _voice_settings_prewarm_task: Option<Task<()>>,
+    _onboarding_subscription: Option<Subscription>,
     _app_subscriptions: Vec<Subscription>,
 }
 
@@ -798,6 +803,16 @@ impl PrismApp {
                 }
             });
 
+        let force_onboarding = std::env::args().any(|a| a == "--onboarding")
+            || std::env::var("PRISM_FORCE_ONBOARDING").ok().as_deref() == Some("1");
+        let (initial_screen, onboarding_sub) =
+            if force_onboarding || !settings.onboarding_completed {
+                let (state, sub) = Self::create_onboarding_screen(&settings, cx);
+                (AppScreen::Onboarding(Box::new(state)), Some(sub))
+            } else {
+                (AppScreen::Dashboard, None)
+            };
+
         Self {
             storage,
             settings,
@@ -827,7 +842,7 @@ impl PrismApp {
             voice_prewarming: false,
             voice_download_cancel: None,
             projects,
-            screen: AppScreen::Dashboard,
+            screen: initial_screen,
             dashboard_view: ViewMode::List,
             sort_field: SortField::Created,
             sort_asc: false,
@@ -853,6 +868,7 @@ impl PrismApp {
             _voice_download_task: None,
             _voice_download_poll_task: None,
             _voice_settings_prewarm_task: None,
+            _onboarding_subscription: onboarding_sub,
             _app_subscriptions: vec![
                 sub_search,
                 sub_modal,
@@ -862,6 +878,183 @@ impl PrismApp {
                 sub_url_in,
             ],
         }
+    }
+
+    fn create_onboarding_screen(
+        settings: &AppSettings,
+        cx: &mut Context<Self>,
+    ) -> (OnboardingState, Subscription) {
+        let state = OnboardingState::new(settings, cx);
+        let sub = cx.subscribe(&state.api_key_input, |this, _, ev: &TextInputEvent, cx| {
+            match ev {
+                TextInputEvent::Change => cx.notify(),
+                TextInputEvent::Submit(_) => {
+                    this.save_onboarding_api_key_if_present(cx);
+                    this.onboarding_set_step(OnboardingStep::Ready, cx);
+                }
+                TextInputEvent::Cancel => {}
+            }
+        });
+        (state, sub)
+    }
+
+    pub fn start_onboarding(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.modal = None;
+        self.settings_open = false;
+        self.voice_install_status = crate::services::voice::eloquent_install_status();
+        let (state, sub) = Self::create_onboarding_screen(&self.settings, cx);
+        self._onboarding_subscription = Some(sub);
+        self.screen = AppScreen::Onboarding(Box::new(state));
+        self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
+        cx.notify();
+    }
+
+    fn save_onboarding_api_key_if_present(&mut self, cx: &mut Context<Self>) {
+        let provider = self.settings.ai_provider;
+        if !provider.requires_api_key() {
+            self.ai_configured = true;
+            return;
+        }
+        let entered = match &self.screen {
+            AppScreen::Onboarding(onb) => onb.api_key_input.read(cx).text().trim().to_string(),
+            _ => String::new(),
+        };
+        if !entered.is_empty() {
+            if let Err(err) = self
+                .storage
+                .secure_store()
+                .set_api_key(provider, Some(&entered))
+            {
+                self.show_toast(format!("Failed to save API key: {err}"), cx);
+                return;
+            }
+            if let AppScreen::Onboarding(onb) = &mut self.screen {
+                onb.api_key_input.update(cx, |ti, cx| ti.clear(cx));
+            }
+        }
+        self.ai_configured = self.storage.secure_store().has_api_key(provider);
+    }
+
+    pub fn onboarding_set_step(&mut self, next: OnboardingStep, cx: &mut Context<Self>) {
+        let current = match &self.screen {
+            AppScreen::Onboarding(onb) => onb.step,
+            _ => return,
+        };
+        if current == next {
+            return;
+        }
+        if current == OnboardingStep::AiSetup {
+            self.save_onboarding_api_key_if_present(cx);
+        }
+        if let AppScreen::Onboarding(onb) = &mut self.screen {
+            onb.direction = if next.index() >= current.index() { 1 } else { -1 };
+            onb.step = next;
+            onb.transition_seq = onb.transition_seq.wrapping_add(1);
+        }
+        cx.notify();
+    }
+
+    pub fn onboarding_prev_step(&mut self, cx: &mut Context<Self>) {
+        let prev = match &self.screen {
+            AppScreen::Onboarding(onb) => onb.step.prev(),
+            _ => None,
+        };
+        if let Some(p) = prev {
+            self.onboarding_set_step(p, cx);
+        }
+    }
+
+    pub fn onboarding_next_step(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let next = match &self.screen {
+            AppScreen::Onboarding(onb) => onb.step.next(),
+            _ => return,
+        };
+        if let Some(n) = next {
+            self.onboarding_set_step(n, cx);
+        } else {
+            self.complete_onboarding(false, window, cx);
+        }
+    }
+
+    pub fn onboarding_select_provider(&mut self, provider: AiProvider, cx: &mut Context<Self>) {
+        if self.settings.ai_provider != provider {
+            self.settings.ai_provider = provider;
+            self.settings.ai_base_url.clear();
+            self.settings.ai_model.clear();
+            self.ai_configured = !provider.requires_api_key()
+                || self.storage.secure_store().has_api_key(provider);
+            self.persist_settings_live(cx);
+        }
+        if let AppScreen::Onboarding(onb) = &mut self.screen {
+            onb.api_key_input.update(cx, |ti, cx| ti.clear(cx));
+        }
+        cx.notify();
+    }
+
+    pub fn onboarding_toggle_show_key(&mut self, cx: &mut Context<Self>) {
+        if let AppScreen::Onboarding(onb) = &mut self.screen {
+            onb.show_api_key = !onb.show_api_key;
+            let show = onb.show_api_key;
+            onb.api_key_input
+                .update(cx, |ti, cx| ti.set_masked(!show, cx));
+        }
+        cx.notify();
+    }
+
+    pub fn onboarding_select_start_action(
+        &mut self,
+        action: OnboardingStartAction,
+        cx: &mut Context<Self>,
+    ) {
+        if let AppScreen::Onboarding(onb) = &mut self.screen {
+            onb.start_action = action;
+        }
+        cx.notify();
+    }
+
+    pub fn onboarding_set_cta_hovered(&mut self, hovered: bool, cx: &mut Context<Self>) {
+        if let AppScreen::Onboarding(onb) = &mut self.screen
+            && onb.cta_hovered != hovered
+        {
+            onb.cta_hovered = hovered;
+            cx.notify();
+        }
+    }
+
+    pub fn onboarding_select_layout(&mut self, layout: PreviewLayout, cx: &mut Context<Self>) {
+        self.settings.default_preview_layout = layout;
+        if let AppScreen::Onboarding(onb) = &mut self.screen {
+            onb.layout_anim_seq = onb.layout_anim_seq.wrapping_add(1);
+        }
+        self.persist_settings_live(cx);
+        cx.notify();
+    }
+
+    pub fn complete_onboarding(&mut self, skip: bool, window: &mut Window, cx: &mut Context<Self>) {
+        let start_action = match &mut self.screen {
+            AppScreen::Onboarding(onb) => {
+                onb.stop_video(&mut self.pending_dropped_images);
+                onb.start_action
+            }
+            _ => OnboardingStartAction::OpenDashboard,
+        };
+        if !skip {
+            self.save_onboarding_api_key_if_present(cx);
+        }
+        self.settings.onboarding_completed = true;
+        self.persist_settings_live(cx);
+        self._onboarding_subscription = None;
+        self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
+
+        if !skip && start_action == OnboardingStartAction::OpenSampleProject {
+            if let Some(first_id) = self.projects.first().map(|p| p.id.clone()) {
+                self.open_project(&first_id, window, cx);
+                return;
+            }
+        }
+        self.screen = AppScreen::Dashboard;
+        cx.notify();
     }
 
     pub fn refresh_projects(&mut self) {
@@ -916,7 +1109,7 @@ impl PrismApp {
     pub fn open_export_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let pid = match &self.screen {
             AppScreen::Workspace(w) => w.project.summary.id.clone(),
-            AppScreen::Dashboard => return,
+            AppScreen::Onboarding(_) | AppScreen::Dashboard => return,
         };
         let default_dir = self
             .settings
@@ -6518,6 +6711,9 @@ impl PrismApp {
     }
 
     fn on_open_settings(&mut self, _: &AppOpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.screen, AppScreen::Onboarding(_)) {
+            return;
+        }
         if self.settings_open {
             self.close_settings(cx);
         } else {
@@ -6724,7 +6920,7 @@ impl PrismApp {
                 w.project.summary.id.clone(),
                 w.project.summary.active_main_file.clone(),
             ),
-            AppScreen::Dashboard => return,
+            AppScreen::Onboarding(_) | AppScreen::Dashboard => return,
         };
         let reloaded_files = self
             .storage
@@ -7504,6 +7700,7 @@ impl PrismApp {
                 });
                 self._io_task = Some(task);
             }
+            AppScreen::Onboarding(_) => return,
             AppScreen::Dashboard => {
                 if owned_paths.len() == 1 && (owned_paths[0].is_dir() || owned_paths[0].is_file()) {
                     let is_dir = owned_paths[0].is_dir();
@@ -7679,6 +7876,9 @@ impl PrismApp {
                 self.pending_dropped_images.push(old);
             }
         }
+        if let AppScreen::Onboarding(onb) = &mut self.screen {
+            onb.poll_video_frame(&mut self.pending_dropped_images);
+        }
         if !self.pending_dropped_images.is_empty() {
             for img in self.pending_dropped_images.drain(..) {
                 cx.drop_image(img, Some(window));
@@ -7694,11 +7894,15 @@ impl PrismApp {
         let window_width = f32::from(window.bounds().size.width);
         let window_height = f32::from(window.bounds().size.height);
         let main_view = match &self.screen {
+            AppScreen::Onboarding(onb) => {
+                render_onboarding(self, onb, window_width, window_height, cx)
+            }
             AppScreen::Dashboard => render_dashboard(self, cx),
             AppScreen::Workspace(ws) => render_workspace(self, ws, window, window_width, cx),
         };
 
         let overlay = match &self.screen {
+            AppScreen::Onboarding(_) => None,
             AppScreen::Dashboard => render_dashboard_overlays(self, cx),
             AppScreen::Workspace(ws) => render_workspace_overlays(self, ws, window_width, cx),
         };
@@ -7711,6 +7915,7 @@ impl PrismApp {
             (false, 18.0, 16.0)
         } else {
             match &self.screen {
+                AppScreen::Onboarding(_) => (false, 18.0, 18.0),
                 AppScreen::Dashboard => (false, 26.0, 20.0),
                 AppScreen::Workspace(ws) => {
                     let is_pdf_top_right = !ws.tools_open || ws.preview_fullscreen;

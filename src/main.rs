@@ -39,7 +39,7 @@ fn main() {
                     window_bounds: Some(WindowBounds::Windowed(bounds)),
                     window_min_size: Some(size(px(900.0), px(600.0))),
                     titlebar: Some(TitlebarOptions {
-                        title: Some("Prism".into()),
+                        title: Some("Folio".into()),
                         appears_transparent: true,
                         traffic_light_position: None,
                     }),
@@ -48,7 +48,7 @@ fn main() {
                 },
                 |_, cx| cx.new(PrismApp::new),
             )
-            .expect("failed to open Prism window");
+            .expect("failed to open Folio window");
 
             cx.activate(true);
         });
