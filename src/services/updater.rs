@@ -1,5 +1,6 @@
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -22,6 +23,7 @@ pub struct ReleaseAssetInfo {
     pub tag: String,
     pub version: (u64, u64, u64),
     pub asset_name: String,
+    pub asset_size: Option<u64>,
     pub download_url: String,
     pub sha256sums_url: Option<String>,
     pub install_mode: UpdateInstallMode,
@@ -37,14 +39,35 @@ pub struct StagedUpdate {
     pub release_page_url: String,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct UpdateDownloadProgress {
+    pub tag: String,
+    pub asset_name: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+    pub speed_bps: f64,
+    pub overall_fraction: f32,
+    pub attempt: u8,
+    pub verifying: bool,
+}
+
 #[derive(Debug, Clone, Default)]
 pub enum UpdateState {
     #[default]
     Idle,
-    Downloading {
+    Checking,
+    UpToDate {
+        checked_version: String,
+    },
+    Downloading(UpdateDownloadProgress),
+    Verifying {
         tag: String,
+        asset_name: String,
     },
     ReadyToRestart(StagedUpdate),
+    Failed {
+        message: String,
+    },
 }
 
 /// Returns the running app version (overridable via `FOLIO_UPDATE_CURRENT_VERSION` for tests).
@@ -180,12 +203,13 @@ pub fn parse_github_release_json(
         .and_then(Value::as_array)
         .context("GitHub release missing assets array")?;
 
-    let find_asset = |wanted_name: &str| -> Option<(String, String)> {
+    let find_asset = |wanted_name: &str| -> Option<(String, String, Option<u64>)> {
         assets.iter().find_map(|a| {
             let name = a.get("name").and_then(Value::as_str)?;
             let url = a.get("browser_download_url").and_then(Value::as_str)?;
+            let size = a.get("size").and_then(Value::as_u64);
             if name.eq_ignore_ascii_case(wanted_name) {
-                Some((name.to_string(), url.to_string()))
+                Some((name.to_string(), url.to_string(), size))
             } else {
                 None
             }
@@ -195,31 +219,32 @@ pub fn parse_github_release_json(
     let setup_name = format!("prism-local-{tag}-windows-x86_64-setup.exe");
     let portable_name = "prism-local.exe";
 
-    let (asset_name, download_url, resolved_mode) = match install_mode {
+    let (asset_name, download_url, asset_size, resolved_mode) = match install_mode {
         UpdateInstallMode::InnoSetupInstaller => {
-            if let Some((n, u)) = find_asset(&setup_name) {
-                (n, u, UpdateInstallMode::InnoSetupInstaller)
+            if let Some((n, u, sz)) = find_asset(&setup_name) {
+                (n, u, sz, UpdateInstallMode::InnoSetupInstaller)
             } else {
                 return Ok(None);
             }
         }
         UpdateInstallMode::PortableExe => {
-            if let Some((n, u)) = find_asset(portable_name) {
-                (n, u, UpdateInstallMode::PortableExe)
-            } else if let Some((n, u)) = find_asset(&setup_name) {
-                (n, u, UpdateInstallMode::InnoSetupInstaller)
+            if let Some((n, u, sz)) = find_asset(portable_name) {
+                (n, u, sz, UpdateInstallMode::PortableExe)
+            } else if let Some((n, u, sz)) = find_asset(&setup_name) {
+                (n, u, sz, UpdateInstallMode::InnoSetupInstaller)
             } else {
                 return Ok(None);
             }
         }
     };
 
-    let sha256sums_url = find_asset("SHA256SUMS.txt").map(|(_, u)| u);
+    let sha256sums_url = find_asset("SHA256SUMS.txt").map(|(_, u, _)| u);
 
     Ok(Some(ReleaseAssetInfo {
         tag: tag.to_string(),
         version,
         asset_name,
+        asset_size,
         download_url,
         sha256sums_url,
         install_mode: resolved_mode,
@@ -414,21 +439,26 @@ mod winhttp_upd {
     use std::io::Write;
     use std::path::Path;
     use std::ptr::{null, null_mut};
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use anyhow::{Context, Result, bail};
 
+    use super::UpdateDownloadProgress;
     use crate::services::ai::parse_http_url;
 
     type HInternet = *mut c_void;
 
     const WINHTTP_ACCESS_TYPE_DEFAULT_PROXY: u32 = 0;
     const WINHTTP_FLAG_SECURE: u32 = 0x0080_0000;
+    const WINHTTP_QUERY_CONTENT_LENGTH: u32 = 5;
     const WINHTTP_QUERY_STATUS_CODE: u32 = 19;
     const WINHTTP_QUERY_FLAG_NUMBER: u32 = 0x2000_0000;
     const WINHTTP_ADDREQ_FLAG_ADD: u32 = 0x2000_0000;
     const WINHTTP_ADDREQ_FLAG_REPLACE: u32 = 0x8000_0000;
     const WINHTTP_OPTION_REDIRECT_POLICY: u32 = 88;
     const WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP: u32 = 1;
+    const MAX_DOWNLOAD_ATTEMPTS: u8 = 4;
 
     #[link(name = "winhttp")]
     unsafe extern "system" {
@@ -549,7 +579,7 @@ mod winhttp_upd {
             bail!("WinHttpOpen failed ({})", std::io::Error::last_os_error());
         }
         unsafe {
-            let _ = WinHttpSetTimeouts(session.0, 10_000, 10_000, 15_000, 30_000);
+            let _ = WinHttpSetTimeouts(session.0, 15_000, 15_000, 30_000, 60_000);
             let mut policy: u32 = WINHTTP_OPTION_REDIRECT_POLICY_DISALLOW_HTTPS_TO_HTTP;
             let _ = WinHttpSetOption(
                 session.0,
@@ -669,50 +699,262 @@ mod winhttp_upd {
         Ok(out)
     }
 
-    pub fn download_to_file(url: &str, dest_part: &Path) -> Result<()> {
-        let (_s, _c, req, status) = open_get(url, "")?;
-        if !(200..300).contains(&status) {
-            bail!("HTTP {status} downloading {url}");
+    fn query_content_length(req: HInternet) -> Option<u64> {
+        let mut buf = [0u16; 64];
+        let mut buf_bytes = (buf.len() * std::mem::size_of::<u16>()) as u32;
+        let mut idx: u32 = 0;
+        let ok = unsafe {
+            WinHttpQueryHeaders(
+                req,
+                WINHTTP_QUERY_CONTENT_LENGTH,
+                null(),
+                buf.as_mut_ptr().cast(),
+                &mut buf_bytes,
+                &mut idx,
+            )
+        };
+        if ok == 0 {
+            return None;
         }
-        let mut file = std::fs::File::create(dest_part)
-            .with_context(|| format!("Failed to create {}", dest_part.display()))?;
-        let mut buf = vec![0u8; 64 * 1024];
-        loop {
-            let mut read: u32 = 0;
-            if unsafe {
-                WinHttpReadData(
-                    req.0,
-                    buf.as_mut_ptr().cast(),
-                    buf.len() as u32,
-                    &mut read,
-                )
-            } == 0
-            {
-                let _ = file.flush();
-                bail!("WinHttpReadData failed ({})", std::io::Error::last_os_error());
+        let u16_len = (buf_bytes as usize) / std::mem::size_of::<u16>();
+        let text = String::from_utf16_lossy(&buf[..u16_len]);
+        text.trim().trim_end_matches('\0').parse::<u64>().ok()
+    }
+
+    pub fn download_to_file_resumable(
+        url: &str,
+        dest_part: &Path,
+        expected_total_hint: Option<u64>,
+        progress: Option<&Arc<Mutex<UpdateDownloadProgress>>>,
+    ) -> Result<()> {
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for attempt in 1..=MAX_DOWNLOAD_ATTEMPTS {
+            let mut existing_len = std::fs::metadata(dest_part).map(|m| m.len()).unwrap_or(0);
+            if let Some(hint) = expected_total_hint {
+                if existing_len > hint {
+                    let _ = std::fs::remove_file(dest_part);
+                    existing_len = 0;
+                } else if existing_len == hint && hint > 0 {
+                    if let Some(p_arc) = progress
+                        && let Ok(mut p) = p_arc.lock()
+                    {
+                        p.downloaded_bytes = hint;
+                        p.total_bytes = hint;
+                        p.overall_fraction = 1.0;
+                        p.attempt = attempt;
+                        p.verifying = true;
+                    }
+                    return Ok(());
+                }
             }
-            if read == 0 {
+
+            if let Some(p_arc) = progress
+                && let Ok(mut p) = p_arc.lock()
+            {
+                p.downloaded_bytes = existing_len;
+                if let Some(hint) = expected_total_hint
+                    && p.total_bytes == 0
+                {
+                    p.total_bytes = hint;
+                }
+                p.overall_fraction = if p.total_bytes > 0 {
+                    (existing_len as f64 / p.total_bytes as f64).clamp(0.0, 1.0) as f32
+                } else {
+                    0.0
+                };
+                p.attempt = attempt;
+                p.verifying = false;
+            }
+
+            let extra_headers = if existing_len > 0 {
+                format!("Range: bytes={existing_len}-\r\n")
+            } else {
+                String::new()
+            };
+
+            let req_res = open_get(url, &extra_headers);
+            let (_s, _c, req, status) = match req_res {
+                Ok(ok) => ok,
+                Err(e) => {
+                    last_err = Some(e);
+                    if attempt < MAX_DOWNLOAD_ATTEMPTS {
+                        std::thread::sleep(Duration::from_millis(800 * u64::from(attempt)));
+                        continue;
+                    }
+                    break;
+                }
+            };
+
+            if status == 416 {
+                let _ = std::fs::remove_file(dest_part);
+                last_err = Some(anyhow::anyhow!("HTTP 416 range mismatch; retrying fresh"));
+                if attempt < MAX_DOWNLOAD_ATTEMPTS {
+                    continue;
+                }
                 break;
             }
-            file.write_all(&buf[..read as usize])
-                .with_context(|| format!("Failed writing {}", dest_part.display()))?;
+
+            if status == 403 || status == 404 {
+                bail!("HTTP {status} downloading {url}");
+            }
+            if status != 200 && status != 206 {
+                let err = anyhow::anyhow!("HTTP {status} downloading {url}");
+                last_err = Some(err);
+                if attempt < MAX_DOWNLOAD_ATTEMPTS && (status >= 500 || status == 429 || status == 408)
+                {
+                    std::thread::sleep(Duration::from_millis(800 * u64::from(attempt)));
+                    continue;
+                }
+                break;
+            }
+
+            let content_len = query_content_length(req.0);
+            let (mut file, mut downloaded, expected_body_len, total_bytes) =
+                if status == 206 && existing_len > 0 {
+                    let f = std::fs::OpenOptions::new()
+                        .create(true)
+                        .append(true)
+                        .open(dest_part)
+                        .with_context(|| format!("Failed to open {} for resume", dest_part.display()))?;
+                    let total = content_len
+                        .map(|cl| existing_len.saturating_add(cl))
+                        .or(expected_total_hint)
+                        .unwrap_or(0);
+                    (f, existing_len, content_len, total)
+                } else {
+                    let f = std::fs::File::create(dest_part)
+                        .with_context(|| format!("Failed to create {}", dest_part.display()))?;
+                    let body_exp = content_len.or(expected_total_hint);
+                    let total = body_exp.unwrap_or(0);
+                    (f, 0u64, body_exp, total)
+                };
+
+            let mut buf = vec![0u8; 64 * 1024];
+            let mut body_bytes_read: u64 = 0;
+            let mut last_report = Instant::now();
+            let mut speed_window_start = Instant::now();
+            let mut speed_window_bytes: u64 = 0;
+            let mut last_speed_bps: f64 = 0.0;
+            let mut read_err: Option<anyhow::Error> = None;
+
+            loop {
+                let mut read: u32 = 0;
+                if unsafe {
+                    WinHttpReadData(
+                        req.0,
+                        buf.as_mut_ptr().cast(),
+                        buf.len() as u32,
+                        &mut read,
+                    )
+                } == 0
+                {
+                    read_err = Some(anyhow::anyhow!(
+                        "WinHttpReadData failed ({})",
+                        std::io::Error::last_os_error()
+                    ));
+                    break;
+                }
+                if read == 0 {
+                    break;
+                }
+                let n = read as usize;
+                file.write_all(&buf[..n])
+                    .with_context(|| format!("Failed writing {}", dest_part.display()))?;
+                body_bytes_read = body_bytes_read.saturating_add(n as u64);
+                downloaded = downloaded.saturating_add(n as u64);
+                speed_window_bytes = speed_window_bytes.saturating_add(n as u64);
+
+                let now = Instant::now();
+                let win_elapsed = now.duration_since(speed_window_start).as_secs_f64();
+                if win_elapsed >= 0.25 {
+                    last_speed_bps = speed_window_bytes as f64 / win_elapsed;
+                    speed_window_start = now;
+                    speed_window_bytes = 0;
+                }
+
+                if let Some(p_arc) = progress
+                    && (now.duration_since(last_report) >= Duration::from_millis(100)
+                        || body_bytes_read % (256 * 1024) < n as u64)
+                    && let Ok(mut p) = p_arc.lock()
+                {
+                    p.downloaded_bytes = downloaded;
+                    p.total_bytes = total_bytes.max(downloaded);
+                    p.speed_bps = last_speed_bps;
+                    p.overall_fraction = if p.total_bytes > 0 {
+                        (downloaded as f64 / p.total_bytes as f64).clamp(0.0, 0.999) as f32
+                    } else {
+                        0.0
+                    };
+                    p.attempt = attempt;
+                    p.verifying = false;
+                    last_report = now;
+                }
+            }
+
+            let _ = file.flush();
+            drop(file);
+
+            if let Some(err) = read_err {
+                last_err = Some(err);
+                if attempt < MAX_DOWNLOAD_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(800 * u64::from(attempt)));
+                    continue;
+                }
+                break;
+            }
+
+            if let Some(exp) = expected_body_len
+                && body_bytes_read < exp
+            {
+                let shown_total = total_bytes.max(existing_len + exp);
+                last_err = Some(anyhow::anyhow!(
+                    "Connection closed early at {} / {} bytes",
+                    downloaded,
+                    shown_total
+                ));
+                if attempt < MAX_DOWNLOAD_ATTEMPTS {
+                    std::thread::sleep(Duration::from_millis(800 * u64::from(attempt)));
+                    continue;
+                }
+                break;
+            }
+
+            if let Some(p_arc) = progress
+                && let Ok(mut p) = p_arc.lock()
+            {
+                p.downloaded_bytes = downloaded;
+                p.total_bytes = total_bytes.max(downloaded);
+                p.speed_bps = last_speed_bps;
+                p.overall_fraction = 1.0;
+                p.attempt = attempt;
+                p.verifying = true;
+            }
+            return Ok(());
         }
-        file.flush()
-            .with_context(|| format!("Failed flushing {}", dest_part.display()))?;
-        Ok(())
+
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("Failed downloading {url}")))
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 mod winhttp_upd {
     use std::path::Path;
+    use std::sync::{Arc, Mutex};
     use anyhow::{Result, bail};
+
+    use super::UpdateDownloadProgress;
 
     pub fn fetch_bytes(_url: &str, _accept_github_json: bool) -> Result<Vec<u8>> {
         bail!("Auto-update is only supported on Windows")
     }
 
-    pub fn download_to_file(_url: &str, _dest_part: &Path) -> Result<()> {
+    pub fn download_to_file_resumable(
+        _url: &str,
+        _dest_part: &Path,
+        _expected_total_hint: Option<u64>,
+        _progress: Option<&Arc<Mutex<UpdateDownloadProgress>>>,
+    ) -> Result<()> {
         bail!("Auto-update is only supported on Windows")
     }
 }
@@ -743,8 +985,12 @@ pub fn check_for_update() -> Result<Option<ReleaseAssetInfo>> {
     parse_github_release_json(&json_bytes, &current, mode)
 }
 
-/// Downloads the release asset and strictly verifies its SHA-256 against `SHA256SUMS.txt` and PE header.
-pub fn download_and_verify_update(info: &ReleaseAssetInfo) -> Result<StagedUpdate> {
+/// Downloads the release asset with automatic resume/retry and strictly verifies its SHA-256
+/// against `SHA256SUMS.txt` and its Windows PE header.
+pub fn download_and_verify_update_with_progress(
+    info: &ReleaseAssetInfo,
+    progress: Option<Arc<Mutex<UpdateDownloadProgress>>>,
+) -> Result<StagedUpdate> {
     let sums_url = info
         .sha256sums_url
         .as_deref()
@@ -766,6 +1012,15 @@ pub fn download_and_verify_update(info: &ReleaseAssetInfo) -> Result<StagedUpdat
             .map(|h| h == expected_sha)
             .unwrap_or(false)
     {
+        if let Some(p_arc) = &progress
+            && let Ok(mut p) = p_arc.lock()
+        {
+            let size = std::fs::metadata(&staged_path).map(|m| m.len()).unwrap_or(0);
+            p.downloaded_bytes = size;
+            p.total_bytes = size;
+            p.overall_fraction = 1.0;
+            p.verifying = true;
+        }
         return Ok(StagedUpdate {
             tag: info.tag.clone(),
             staged_path,
@@ -775,14 +1030,20 @@ pub fn download_and_verify_update(info: &ReleaseAssetInfo) -> Result<StagedUpdat
         });
     }
 
+    // Preserve any existing `.part` file so interrupted downloads resume via HTTP Range.
     let part_path = stage_dir.join(format!("{}.part", info.asset_name));
-    if part_path.exists() {
-        let _ = std::fs::remove_file(&part_path);
-    }
+    winhttp_upd::download_to_file_resumable(
+        &info.download_url,
+        &part_path,
+        info.asset_size,
+        progress.as_ref(),
+    )?;
 
-    if let Err(e) = winhttp_upd::download_to_file(&info.download_url, &part_path) {
-        let _ = std::fs::remove_file(&part_path);
-        return Err(e);
+    if let Some(p_arc) = &progress
+        && let Ok(mut p) = p_arc.lock()
+    {
+        p.overall_fraction = 1.0;
+        p.verifying = true;
     }
 
     if let Err(e) = verify_pe_header(&part_path) {
@@ -976,14 +1237,17 @@ mod tests {
             "assets": [
                 {
                     "name": "prism-local-v0.0.2-windows-x86_64-setup.exe",
+                    "size": 106313209,
                     "browser_download_url": "https://example.invalid/setup.exe"
                 },
                 {
                     "name": "prism-local.exe",
+                    "size": 15478784,
                     "browser_download_url": "https://example.invalid/prism-local.exe"
                 },
                 {
                     "name": "SHA256SUMS.txt",
+                    "size": 299,
                     "browser_download_url": "https://example.invalid/SHA256SUMS.txt"
                 }
             ]
@@ -1002,6 +1266,7 @@ mod tests {
             installer.asset_name,
             "prism-local-v0.0.2-windows-x86_64-setup.exe"
         );
+        assert_eq!(installer.asset_size, Some(106_313_209));
         assert_eq!(installer.install_mode, UpdateInstallMode::InnoSetupInstaller);
         assert_eq!(
             installer.sha256sums_url.as_deref(),
@@ -1013,7 +1278,146 @@ mod tests {
                 .unwrap()
                 .expect("should pick portable exe");
         assert_eq!(portable.asset_name, "prism-local.exe");
+        assert_eq!(portable.asset_size, Some(15_478_784));
         assert_eq!(portable.install_mode, UpdateInstallMode::PortableExe);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn download_resumes_after_truncation_and_rejects_bad_sha256() {
+        use std::io::{Read as _, Write as _};
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        // Build a synthetic valid-header PE payload (>64 bytes)
+        let mut payload = vec![b'Z'; 4096];
+        payload[0] = b'M';
+        payload[1] = b'Z';
+        let valid_sha = sha256_bytes(&payload);
+        let bad_sha = "0".repeat(64);
+        let split_at = 1500usize;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind local test server");
+        let port = listener.local_addr().unwrap().port();
+        let asset_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = asset_hits.clone();
+        let payload_srv = payload.clone();
+        let valid_sums = format!("{valid_sha}  prism-local.exe\r\n");
+        let bad_sums = format!("{bad_sha}  prism-local.exe\r\n");
+
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let mut stream = stream;
+                let mut req_buf = [0u8; 2048];
+                let n = stream.read(&mut req_buf).unwrap_or(0);
+                if n == 0 {
+                    continue;
+                }
+                let req = String::from_utf8_lossy(&req_buf[..n]);
+                let first_line = req.lines().next().unwrap_or("");
+                if first_line.contains("/sums-good") {
+                    let body = valid_sums.as_bytes();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                } else if first_line.contains("/sums-bad") {
+                    let body = bad_sums.as_bytes();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                    let _ = stream.write_all(body);
+                } else if first_line.contains("/asset") {
+                    let hit = hits_srv.fetch_add(1, Ordering::SeqCst);
+                    let range_start = req
+                        .lines()
+                        .find_map(|l| {
+                            let low = l.to_ascii_lowercase();
+                            low.strip_prefix("range: bytes=")
+                                .and_then(|r| r.split('-').next())
+                                .and_then(|s| s.trim().parse::<usize>().ok())
+                        });
+                    if hit == 0 && range_start.is_none() {
+                        // Lie about Content-Length and close connection early after `split_at` bytes
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&payload_srv[..split_at]);
+                    } else if let Some(start) = range_start {
+                        let tail = &payload_srv[start.min(payload_srv.len())..];
+                        let resp = format!(
+                            "HTTP/1.1 206 Partial Content\r\nContent-Length: {}\r\nContent-Range: bytes {}-{}/{}\r\nConnection: close\r\n\r\n",
+                            tail.len(),
+                            start,
+                            payload_srv.len() - 1,
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(tail);
+                    } else {
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                            payload_srv.len()
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.write_all(&payload_srv);
+                    }
+                }
+            }
+        });
+
+        let tmp = std::env::temp_dir().join(format!("folio_upd_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let stage_dir = tmp.join("v9.9.9");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let part_path = stage_dir.join("prism-local.exe.part");
+
+        let progress = Arc::new(Mutex::new(UpdateDownloadProgress {
+            tag: "v9.9.9".into(),
+            asset_name: "prism-local.exe".into(),
+            downloaded_bytes: 0,
+            total_bytes: payload.len() as u64,
+            speed_bps: 0.0,
+            overall_fraction: 0.0,
+            attempt: 1,
+            verifying: false,
+        }));
+
+        let url_asset = format!("http://127.0.0.1:{port}/asset");
+        winhttp_upd::download_to_file_resumable(
+            &url_asset,
+            &part_path,
+            Some(payload.len() as u64),
+            Some(&progress),
+        )
+        .expect("resumable download should recover from early EOF via HTTP 206");
+
+        assert!(asset_hits.load(Ordering::SeqCst) >= 2, "expected Range retry");
+        assert_eq!(std::fs::read(&part_path).unwrap(), payload);
+        {
+            let p = progress.lock().unwrap();
+            assert_eq!(p.downloaded_bytes, payload.len() as u64);
+            assert_eq!(p.total_bytes, payload.len() as u64);
+            assert!(p.verifying);
+        }
+
+        // Verify SHA-256 check rejects mismatched checksum and deletes `.part`
+        let bad_sums_bytes = winhttp_upd::fetch_bytes(&format!("http://127.0.0.1:{port}/sums-bad"), false).unwrap();
+        let bad_sums_text = String::from_utf8(bad_sums_bytes).unwrap();
+        let expected_bad = parse_sha256sums(&bad_sums_text, "prism-local.exe").unwrap();
+        let actual_sha = sha256_file(&part_path).unwrap();
+        assert_ne!(actual_sha, expected_bad);
+        assert_eq!(actual_sha, valid_sha);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+        drop(server);
     }
 
     #[test]

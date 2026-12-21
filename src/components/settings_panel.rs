@@ -6,11 +6,15 @@ use gpui::{
 use crate::app::{AppScreen, PrismApp, SettingsFolderField};
 use crate::models::{AiProvider, PageSize, PreviewLayout, TexEngine, is_image_file};
 use crate::services::ai::parse_http_url;
+use crate::services::updater::{self, UpdateInstallMode, UpdateState};
+use crate::services::voice::format_bytes;
 use crate::ui::anim;
 use crate::ui::assets::{icon, provider_color_image};
 use crate::ui::morph_text::MorphingText;
 use crate::ui::smooth_scroll::smooth_scroll_y;
-use crate::ui::squircle::{SquircleButtonStyle, render_squircle_segmented_track};
+use crate::ui::squircle::{
+    SquircleButtonStyle, paint_squircle_button_styled, render_squircle_segmented_track,
+};
 use crate::ui::theme::{
     ACCENT_ERROR, ACCENT_SUCCESS, ACCENT_WARNING, BRAND_BLUE, N50, N150, TEXT_PRIMARY,
     TEXT_SECONDARY, TEXT_TERTIARY, color, color_alpha, menu_shadow, radius_pill,
@@ -72,7 +76,7 @@ impl SettingsTab {
     fn search_keywords(self) -> &'static str {
         match self {
             Self::General => {
-                "general app defaults tex engine pdflatex xelatex lualatex page size letter a4 a3 a5 legal layout segmented continuous word wrap progressive blur fade editor diagnostics ai debug stream debugger storage local data directory welcome onboarding guide replay"
+                "general app defaults tex engine pdflatex xelatex lualatex page size letter a4 a3 a5 legal layout segmented continuous word wrap progressive blur fade editor diagnostics ai debug stream debugger storage local data directory software update updates version check release download restart upgrade current welcome onboarding guide replay"
             }
             Self::Models => {
                 "models ai provider gemini openai openrouter groq deepseek anthropic claude ollama local api key endpoint base url verify test connection temperature max output tokens context system prompt"
@@ -122,6 +126,7 @@ struct SearchFlags {
     diagnostics: bool,
     page_size: bool,
     storage: bool,
+    updates: bool,
     onboarding: bool,
     // Models
     provider: bool,
@@ -170,6 +175,10 @@ impl SearchFlags {
                 q,
             ),
             storage: contains_ci("workspace storage local data directory path", q),
+            updates: contains_ci(
+                "software update updates version check release download restart upgrade current",
+                q,
+            ),
             onboarding: contains_ci(
                 "welcome guide onboarding replay intro setup tour first run",
                 q,
@@ -226,7 +235,7 @@ impl SearchFlags {
     }
 
     fn any_general(&self) -> bool {
-        self.layout || self.any_general_editor() || self.storage || self.onboarding
+        self.layout || self.any_general_editor() || self.storage || self.updates || self.onboarding
     }
 
     fn any_connection(&self) -> bool {
@@ -1248,6 +1257,9 @@ fn render_search_results(
     if flags.storage {
         container = container.child(render_general_storage_section(app));
     }
+    if flags.updates {
+        container = container.child(render_general_updates_section(app, cx));
+    }
     if flags.onboarding {
         container = container.child(render_general_onboarding_section(cx));
     }
@@ -1304,6 +1316,7 @@ fn render_general_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
             app, true, true, true, true, true, cx,
         ))
         .child(render_general_storage_section(app))
+        .child(render_general_updates_section(app, cx))
         .child(render_general_onboarding_section(cx))
 }
 
@@ -1686,6 +1699,444 @@ fn render_general_storage_section(app: &PrismApp) -> Div {
                     ),
             ),
         )
+}
+
+fn render_general_updates_section(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
+    let current_ver = updater::current_app_version();
+    let mode_label = std::env::current_exe()
+        .map(|p| updater::detect_install_mode_for_exe(&p))
+        .unwrap_or(UpdateInstallMode::PortableExe);
+    let mode_text = match mode_label {
+        UpdateInstallMode::InnoSetupInstaller => "Installer",
+        UpdateInstallMode::PortableExe => "Portable",
+    };
+
+    let (badge_text, badge_fg, badge_bg) = match &app.update_state {
+        UpdateState::Idle => (format!("v{current_ver}"), TEXT_TERTIARY, color_alpha(0xffffff12)),
+        UpdateState::Checking => (
+            "Checking…".to_string(),
+            0x6ea8fe,
+            color_alpha(0x4b8df826),
+        ),
+        UpdateState::UpToDate { .. } => (
+            "Up to date".to_string(),
+            ACCENT_SUCCESS,
+            color_alpha(0x28c76f26),
+        ),
+        UpdateState::Downloading(_) => (
+            "Downloading".to_string(),
+            0x6ea8fe,
+            color_alpha(0x4b8df826),
+        ),
+        UpdateState::Verifying { .. } => (
+            "Verifying".to_string(),
+            0x6ea8fe,
+            color_alpha(0x4b8df826),
+        ),
+        UpdateState::ReadyToRestart(staged) => (
+            format!("Ready ({})", staged.tag),
+            ACCENT_SUCCESS,
+            color_alpha(0x28c76f26),
+        ),
+        UpdateState::Failed { .. } => (
+            "Update failed".to_string(),
+            ACCENT_ERROR,
+            color_alpha(0xf8717126),
+        ),
+    };
+
+    let header_row = div()
+        .w_full()
+        .px(px(16.0))
+        .py(px(14.0))
+        .border_b_1()
+        .border_color(color(ROW_DIVIDER))
+        .flex()
+        .flex_row()
+        .items_center()
+        .justify_between()
+        .gap(px(12.0))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(2.0))
+                .child(
+                    div()
+                        .text_size(px(13.5))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(TEXT_PRIMARY))
+                        .child(format!("Folio v{current_ver}")),
+                )
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .text_color(color(TEXT_TERTIARY))
+                        .child(format!(
+                            "Automatic updates via GitHub Releases · {mode_text}"
+                        )),
+                ),
+        )
+        .child(
+            div()
+                .flex_shrink_0()
+                .h(px(24.0))
+                .px(px(10.0))
+                .rounded(radius_pill())
+                .bg(badge_bg)
+                .flex()
+                .items_center()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color(badge_fg))
+                .child(badge_text),
+        );
+
+    let body = match &app.update_state {
+        UpdateState::Downloading(p) => {
+            let frac = p.overall_fraction.clamp(0.0, 1.0);
+            let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
+            let stage = if p.attempt > 1 {
+                format!(
+                    "Downloading {} ({}) · Retry {}",
+                    p.tag, p.asset_name, p.attempt
+                )
+            } else {
+                format!("Downloading {} ({})", p.tag, p.asset_name)
+            };
+            let bytes_label = if p.total_bytes > 0 {
+                format!(
+                    "{} / {}",
+                    format_bytes(p.downloaded_bytes),
+                    format_bytes(p.total_bytes)
+                )
+            } else if p.downloaded_bytes > 0 {
+                format_bytes(p.downloaded_bytes)
+            } else {
+                "Starting…".to_string()
+            };
+            let speed_label = if p.speed_bps > 1024.0 {
+                format!("{}/s", format_bytes(p.speed_bps as u64))
+            } else {
+                "Connecting…".to_string()
+            };
+
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(15.0))
+                .flex()
+                .flex_col()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(TEXT_PRIMARY))
+                                .child(stage),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(0x6ea8fe))
+                                .child(format!("{pct}%")),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(8.0))
+                        .rounded(radius_pill())
+                        .bg(color(SEGMENT_TRACK_BG))
+                        .border_1()
+                        .border_color(color(INPUT_BORDER))
+                        .overflow_hidden()
+                        .child(
+                            div()
+                                .h_full()
+                                .w(gpui::relative(frac.clamp(0.02, 1.0)))
+                                .rounded(radius_pill())
+                                .bg(color(BRAND_BLUE)),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(12.0))
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(color(TEXT_TERTIARY))
+                                .child(bytes_label),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(11.5))
+                                .text_color(color(TEXT_TERTIARY))
+                                .child(speed_label),
+                        ),
+                )
+        }
+        UpdateState::Verifying { tag, asset_name } => div()
+            .w_full()
+            .px(px(16.0))
+            .py(px(15.0))
+            .flex()
+            .flex_col()
+            .gap(px(12.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .text_ellipsis()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(color(TEXT_PRIMARY))
+                            .child(format!(
+                                "Verifying SHA-256 signature for {tag} ({asset_name})…"
+                            )),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(12.5))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(color(0x6ea8fe))
+                            .child("100%"),
+                    ),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .h(px(8.0))
+                    .rounded(radius_pill())
+                    .bg(color(SEGMENT_TRACK_BG))
+                    .border_1()
+                    .border_color(color(INPUT_BORDER))
+                    .overflow_hidden()
+                    .child(div().h_full().w_full().rounded(radius_pill()).bg(color(BRAND_BLUE))),
+            ),
+        UpdateState::ReadyToRestart(staged) => {
+            let tag = staged.tag.clone();
+            grouped_row(false).child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_row()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(16.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.0))
+                            .child(
+                                div()
+                                    .text_size(px(13.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(color(TEXT_PRIMARY))
+                                    .child(format!("Folio {tag} is ready to install")),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_size(px(12.0))
+                                    .text_color(color(TEXT_TERTIARY))
+                                    .child("Downloaded and SHA-256 verified. Restart Folio to finish updating."),
+                            ),
+                    )
+                    .child(
+                    div()
+                        .id("set-restart-update-btn")
+                        .relative()
+                        .flex_shrink_0()
+                        .h(px(34.0))
+                        .px(px(14.0))
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .cursor_pointer()
+                        .hover(|s| s.opacity(0.92))
+                        .active(|s| s.opacity(0.80))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.apply_staged_update_and_restart(cx);
+                            }),
+                        )
+                        .child(
+                            div().absolute().inset_0().child(
+                                canvas(
+                                    |_, _, _| {},
+                                    |bounds, (), window, _| {
+                                        paint_squircle_button_styled(
+                                            window,
+                                            bounds,
+                                            SquircleButtonStyle::primary(false),
+                                        );
+                                    },
+                                )
+                                .size_full(),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .flex()
+                                .items_center()
+                                .child(icon("refresh", 13.0, color(N50))),
+                        )
+                        .child(
+                            div()
+                                .relative()
+                                .text_size(px(12.5))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(color(N50))
+                                .child("Restart to update"),
+                        ),
+                ),
+            )
+        }
+        state @ (UpdateState::Idle
+        | UpdateState::Checking
+        | UpdateState::UpToDate { .. }
+        | UpdateState::Failed { .. }) => {
+            let is_checking = matches!(state, UpdateState::Checking);
+            let (title, subtitle, sub_color, btn_label) = match state {
+                UpdateState::Checking => (
+                    "Checking for updates",
+                    "Contacting GitHub Releases for the latest version…".to_string(),
+                    TEXT_TERTIARY,
+                    "Checking…",
+                ),
+                UpdateState::UpToDate { checked_version } => (
+                    "You're up to date",
+                    format!("Folio v{checked_version} is the latest available release."),
+                    ACCENT_SUCCESS,
+                    "Check for updates",
+                ),
+                UpdateState::Failed { message } => (
+                    "Could not complete update",
+                    message.clone(),
+                    ACCENT_ERROR,
+                    "Retry check",
+                ),
+                _ => (
+                    "Check for updates",
+                    "Check GitHub Releases and download verified updates in the background."
+                        .to_string(),
+                    TEXT_TERTIARY,
+                    "Check for updates",
+                ),
+            };
+
+            div()
+                .w_full()
+                .px(px(16.0))
+                .py(px(14.0))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(16.0))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(3.0))
+                        .child(
+                            div()
+                                .text_size(px(13.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(TEXT_PRIMARY))
+                                .child(title),
+                        )
+                        .child(
+                            div()
+                                .w_full()
+                                .min_w_0()
+                                .text_size(px(12.0))
+                                .text_color(color(sub_color))
+                                .child(subtitle),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("set-check-updates-btn")
+                        .flex_shrink_0()
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(8.0))
+                        .bg(color(CARD_BG))
+                        .border_1()
+                        .border_color(color(CARD_BORDER))
+                        .text_size(px(12.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(if is_checking {
+                            TEXT_TERTIARY
+                        } else {
+                            TEXT_PRIMARY
+                        }))
+                        .when(!is_checking, |d| {
+                            d.cursor_pointer()
+                                .hover(|s| s.bg(color(NAV_HOVER_BG)))
+                                .active(|s| s.opacity(0.8))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.check_for_updates(true, cx);
+                                    }),
+                                )
+                        })
+                        .child(btn_label),
+                )
+        }
+    };
+
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(10.0))
+        .child(section_heading("Software Updates", None))
+        .child(grouped_card().child(header_row).child(body))
 }
 
 fn render_general_onboarding_section(cx: &mut Context<PrismApp>) -> Div {

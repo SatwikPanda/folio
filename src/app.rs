@@ -682,7 +682,9 @@ pub struct PrismApp {
     pub voice_prewarming: bool,
     voice_download_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub update_state: UpdateState,
+    pub update_manual_check: bool,
     _update_task: Option<Task<()>>,
+    _update_poll_task: Option<Task<()>>,
     pub projects: Vec<ProjectSummary>,
     pub screen: AppScreen,
     pub dashboard_view: ViewMode,
@@ -817,40 +819,9 @@ impl PrismApp {
             };
 
         updater::cleanup_stale_old_exe();
-        let update_task = cx.spawn(async move |this, cx| {
-            let check = cx
-                .background_executor()
-                .spawn(async { updater::check_for_update() })
-                .await;
-            let info = match check {
-                Ok(Some(info)) => info,
-                Ok(None) => return,
-                Err(_) => return,
-            };
-            let tag = info.tag.clone();
-            if this
-                .update(cx, |this, cx| {
-                    this.update_state = UpdateState::Downloading { tag };
-                    cx.notify();
-                })
-                .is_err()
-            {
-                return;
-            }
-            let staged_res = cx
-                .background_executor()
-                .spawn(async move { updater::download_and_verify_update(&info) })
-                .await;
+        let update_boot_task = cx.spawn(async move |this, cx| {
             let _ = this.update(cx, |this, cx| {
-                match staged_res {
-                    Ok(staged) => {
-                        this.update_state = UpdateState::ReadyToRestart(staged);
-                    }
-                    Err(_) => {
-                        this.update_state = UpdateState::Idle;
-                    }
-                }
-                cx.notify();
+                this.check_for_updates(false, cx);
             });
         });
 
@@ -883,7 +854,9 @@ impl PrismApp {
             voice_prewarming: false,
             voice_download_cancel: None,
             update_state: UpdateState::Idle,
-            _update_task: Some(update_task),
+            update_manual_check: false,
+            _update_task: Some(update_boot_task),
+            _update_poll_task: None,
             projects,
             screen: initial_screen,
             dashboard_view: ViewMode::List,
@@ -1855,6 +1828,136 @@ impl PrismApp {
         self.screen = AppScreen::Dashboard;
         self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
         cx.notify();
+    }
+
+    pub fn check_for_updates(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if matches!(
+            self.update_state,
+            UpdateState::Checking | UpdateState::Downloading(_) | UpdateState::Verifying { .. }
+        ) {
+            return;
+        }
+        self.update_manual_check = manual;
+        self._update_poll_task = None;
+        self.update_state = UpdateState::Checking;
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let check = cx
+                .background_executor()
+                .spawn(async { updater::check_for_update() })
+                .await;
+            let info = match check {
+                Ok(Some(info)) => info,
+                Ok(None) => {
+                    let _ = this.update(cx, |this, cx| {
+                        this.update_state = if manual {
+                            UpdateState::UpToDate {
+                                checked_version: updater::current_app_version(),
+                            }
+                        } else {
+                            UpdateState::Idle
+                        };
+                        this._update_task = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+                Err(err) => {
+                    let msg = err.to_string();
+                    eprintln!("update check failed: {msg}");
+                    let _ = this.update(cx, |this, cx| {
+                        this.update_state = UpdateState::Failed { message: msg };
+                        this._update_task = None;
+                        cx.notify();
+                    });
+                    return;
+                }
+            };
+
+            let initial_progress = updater::UpdateDownloadProgress {
+                tag: info.tag.clone(),
+                asset_name: info.asset_name.clone(),
+                downloaded_bytes: 0,
+                total_bytes: info.asset_size.unwrap_or(0),
+                speed_bps: 0.0,
+                overall_fraction: 0.0,
+                attempt: 1,
+                verifying: false,
+            };
+            let shared_progress = Arc::new(std::sync::Mutex::new(initial_progress.clone()));
+            let progress_poll = shared_progress.clone();
+            let progress_worker = shared_progress.clone();
+
+            let start_ok = this
+                .update(cx, |this, cx| {
+                    this.update_state = UpdateState::Downloading(initial_progress);
+                    let poll_task = cx.spawn(async move |this, cx| {
+                        loop {
+                            cx.background_executor()
+                                .timer(Duration::from_millis(150))
+                                .await;
+                            let snap = progress_poll.lock().ok().map(|p| p.clone());
+                            let keep_going = this
+                                .update(cx, |this, cx| {
+                                    if !matches!(
+                                        this.update_state,
+                                        UpdateState::Downloading(_) | UpdateState::Verifying { .. }
+                                    ) {
+                                        return false;
+                                    }
+                                    if let Some(p) = snap {
+                                        if p.verifying {
+                                            this.update_state = UpdateState::Verifying {
+                                                tag: p.tag,
+                                                asset_name: p.asset_name,
+                                            };
+                                        } else {
+                                            this.update_state = UpdateState::Downloading(p);
+                                        }
+                                        cx.notify();
+                                    }
+                                    true
+                                })
+                                .unwrap_or(false);
+                            if !keep_going {
+                                break;
+                            }
+                        }
+                    });
+                    this._update_poll_task = Some(poll_task);
+                    cx.notify();
+                })
+                .is_ok();
+            if !start_ok {
+                return;
+            }
+
+            let staged_res = cx
+                .background_executor()
+                .spawn(async move {
+                    updater::download_and_verify_update_with_progress(&info, Some(progress_worker))
+                })
+                .await;
+
+            let _ = this.update(cx, |this, cx| {
+                this._update_poll_task = None;
+                this._update_task = None;
+                match staged_res {
+                    Ok(staged) => {
+                        this.update_state = UpdateState::ReadyToRestart(staged);
+                    }
+                    Err(err) => {
+                        let msg = err.to_string();
+                        eprintln!("update download/verify failed: {msg}");
+                        this.update_state = UpdateState::Failed { message: msg };
+                    }
+                }
+                cx.notify();
+            });
+        });
+
+        self._update_task = Some(task);
     }
 
     pub fn apply_staged_update_and_restart(&mut self, cx: &mut Context<Self>) {

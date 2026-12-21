@@ -30,15 +30,15 @@ impl Default for VideoAmbientColors {
 
 pub const LAUNCH_VIDEO_FILE: &str = "local-prism-launch.mp4";
 pub const PAGES_VIDEO_FILE: &str = "folio-pages-onboarding.mp4";
-pub const MIN_PUBLISH_STEP_100NS: i64 = 300_000;
-pub const MAX_LATE_FRAME_TOLERANCE_MS: u64 = 55;
+pub const MIN_PUBLISH_STEP_100NS: i64 = 120_000;
+pub const MAX_LATE_FRAME_TOLERANCE_MS: u64 = 36;
 pub const MAX_CONSECUTIVE_LATE_SKIPS: u8 = 2;
 pub const MAX_DECODE_OUT_WIDTH: usize = 880;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VideoPacingDecision {
     Publish { reanchor: bool },
-    SleepAndPublish(std::time::Duration),
+    SleepUntilAndPublish(std::time::Instant),
     SkipIntermediate,
     SkipLate,
 }
@@ -47,7 +47,8 @@ pub enum VideoPacingDecision {
 ///
 /// - Frame 0 (`!published_first`) always publishes immediately and triggers re-anchoring *after*
 ///   first-frame processing completes so D3D11/shader init latency never counts as lag.
-/// - Frames closer than `MIN_PUBLISH_STEP_100NS` (30ms) are skipped cheaply for a smooth ~30fps cap.
+/// - Frames closer than `MIN_PUBLISH_STEP_100NS` (12ms) are skipped cheaply while preserving full
+///   60fps playback (`16.67ms` frame step).
 /// - Late frames beyond `MAX_LATE_FRAME_TOLERANCE_MS` allow at most `MAX_CONSECUTIVE_LATE_SKIPS`
 ///   consecutive skips before re-anchoring, making permanent freeze mathematically impossible.
 pub fn compute_video_frame_pacing(
@@ -75,7 +76,7 @@ pub fn compute_video_frame_pacing(
     let target_elapsed_ns = (ts_100ns - anchor_ts).max(0).saturating_mul(100) as u64;
     let target_time = anchor_time + Duration::from_nanos(target_elapsed_ns);
     if target_time > now {
-        VideoPacingDecision::SleepAndPublish(target_time - now)
+        VideoPacingDecision::SleepUntilAndPublish(target_time)
     } else if now.duration_since(target_time) > Duration::from_millis(MAX_LATE_FRAME_TOLERANCE_MS) {
         if consecutive_late_skips >= MAX_CONSECUTIVE_LATE_SKIPS {
             VideoPacingDecision::Publish { reanchor: true }
@@ -371,18 +372,30 @@ pub fn sample_ambient_colors_bgra(bgra: &[u8], w: usize, h: usize) -> [Hsla; 8] 
     out
 }
 
+/// Reusable scratch buffers for zero-reallocation per-frame progressive video blur compositing.
+#[derive(Default)]
+pub struct VideoBlurScratch {
+    half_strip: Vec<u8>,
+    x_lut: Vec<(usize, usize, u32, u32)>,
+    lut_dims: (usize, usize),
+}
+
 /// Computes a full-frame BGRA copy of `sharp_bgra` whose bottom 62% is progressively
 /// blurred via Direct3D 11 (with CPU fallback) and smoothly faded to **100% transparent**
 /// (`alpha = 0`) so no bottom edge or corner seam can ever appear on onboarding Steps 1–3.
+///
+/// Reuses `scratch` buffers and uses pure `u32` fixed-point bilinear math in the inner loop
+/// to stay comfortably within the 16.67 ms 60 fps frame budget.
 ///
 /// Vertical profile over normalized `t ∈ [0, 1]` of the 62% bottom strip:
 /// - `t ∈ [0.00, 0.14)`: opaque (`alpha = 255`) while progressive blur feathers in
 /// - `t ∈ [0.14, 0.56)`: smoothstep alpha fade `1.0 -> 0.0` with gentle RGB darkening
 /// - `t ∈ [0.56, 1.00]`: completely transparent (`b = g = r = a = 0`)
-pub fn compute_video_bottom_transparent_blur_bgra(
+pub fn compute_video_bottom_transparent_blur_bgra_with_scratch(
     sharp_bgra: &[u8],
     w: usize,
     h: usize,
+    scratch: &mut VideoBlurScratch,
 ) -> Option<Vec<u8>> {
     use crate::render::blur::{BlurEdge, ProgressiveBlurConfig, apply_progressive_gaussian_blur};
 
@@ -405,7 +418,11 @@ pub fn compute_video_bottom_transparent_blur_bgra(
     let h_pad = (pad_rows / 2).max(if pad_rows > 0 { 1 } else { 0 });
     let h_vis = (visible_out_h / 2).max(1);
     let h_full = h_pad + h_vis;
-    let mut half_strip = vec![0u8; hw * h_full * 4];
+    let half_len = hw * h_full * 4;
+    if scratch.half_strip.len() != half_len {
+        scratch.half_strip.resize(half_len, 0);
+    }
+    let half_strip = &mut scratch.half_strip;
     for hy in 0..h_full {
         let sy0 = (start_y + (hy * 2)).min(start_y + full_h - 1);
         let sy1 = (sy0 + 1).min(start_y + full_h - 1);
@@ -454,10 +471,29 @@ pub fn compute_video_bottom_transparent_blur_bgra(
         edge: BlurEdge::Bottom,
     };
 
-    let strip = apply_progressive_gaussian_blur(&half_strip, hw, h_full, h_pad, h_vis, &config);
+    let strip = apply_progressive_gaussian_blur(half_strip, hw, h_full, h_pad, h_vis, &config);
     let h_row_bytes = hw * 4;
     if strip.len() != h_vis * h_row_bytes {
         return None;
+    }
+
+    if scratch.lut_dims != (w, hw) {
+        let x_scale = if w > 1 {
+            (hw.saturating_sub(1)) as f32 / (w - 1) as f32
+        } else {
+            0.0
+        };
+        scratch.x_lut.clear();
+        scratch.x_lut.reserve(w);
+        for x in 0..w {
+            let fx = (x as f32 * x_scale).clamp(0.0, (hw - 1) as f32);
+            let x0 = fx.floor() as usize;
+            let x1 = (x0 + 1).min(hw - 1);
+            let wx = ((fx - x0 as f32) * 256.0).round().clamp(0.0, 256.0) as u32;
+            let iwx = 256 - wx;
+            scratch.x_lut.push((x0 * 4, x1 * 4, iwx, wx));
+        }
+        scratch.lut_dims = (w, hw);
     }
 
     let mut out = sharp_bgra.to_vec();
@@ -467,11 +503,7 @@ pub fn compute_video_bottom_transparent_blur_bgra(
     } else {
         0.0
     };
-    let x_scale = if w > 1 {
-        (hw.saturating_sub(1)) as f32 / (w - 1) as f32
-    } else {
-        0.0
-    };
+    let x_lut = &scratch.x_lut;
 
     for y in 0..visible_out_h {
         let t = y as f32 / denom;
@@ -481,70 +513,77 @@ pub fn compute_video_bottom_transparent_blur_bgra(
             continue;
         }
 
-        let (alpha_u8, rgb_scale) = if t < 0.14 {
-            (255u8, 1.0_f32)
+        let (alpha_u8, rgb_scale_256) = if t < 0.14 {
+            (255u8, 256u32)
         } else {
             let u = ((t - 0.14) / 0.42).clamp(0.0, 1.0);
             let s = u * u * (3.0 - 2.0 * u);
             let vis = (1.0 - s).powf(1.25);
+            let scale = 0.25 + 0.75 * vis;
             (
                 (vis * 255.0).round().clamp(0.0, 255.0) as u8,
-                0.25 + 0.75 * vis,
+                (scale * 256.0).round().clamp(0.0, 256.0) as u32,
             )
         };
 
-        // Bilinear row coordinates inside half-res blurred strip
+        // Fixed-point bilinear row coordinates inside half-res blurred strip
         let fy = (y as f32 * y_scale).clamp(0.0, (h_vis - 1) as f32);
         let y0 = fy.floor() as usize;
         let y1 = (y0 + 1).min(h_vis - 1);
-        let wy = fy - y0 as f32;
-        let iwy = 1.0 - wy;
+        let wy = ((fy - y0 as f32) * 256.0).round().clamp(0.0, 256.0) as u32;
+        let iwy = 256 - wy;
         let sr0 = y0 * h_row_bytes;
         let sr1 = y1 * h_row_bytes;
 
-        for x in 0..w {
-            let fx = (x as f32 * x_scale).clamp(0.0, (hw - 1) as f32);
-            let x0 = fx.floor() as usize;
-            let x1 = (x0 + 1).min(hw - 1);
-            let wx = fx - x0 as f32;
-            let iwx = 1.0 - wx;
+        let out_slice = &mut out[dst_row..dst_row + row_bytes];
+        let sharp_slice = &sharp_bgra[dst_row..dst_row + row_bytes];
+
+        for (x, &(x0_off, x1_off, iwx, wx)) in x_lut.iter().enumerate() {
             let w00 = iwx * iwy;
             let w01 = wx * iwy;
             let w10 = iwx * wy;
             let w11 = wx * wy;
 
-            let p00 = sr0 + x0 * 4;
-            let p01 = sr0 + x1 * 4;
-            let p10 = sr1 + x0 * 4;
-            let p11 = sr1 + x1 * 4;
+            let p00 = sr0 + x0_off;
+            let p01 = sr0 + x1_off;
+            let p10 = sr1 + x0_off;
+            let p11 = sr1 + x1_off;
 
-            let sb = strip[p00] as f32 * w00
-                + strip[p01] as f32 * w01
-                + strip[p10] as f32 * w10
-                + strip[p11] as f32 * w11;
-            let sg = strip[p00 + 1] as f32 * w00
-                + strip[p01 + 1] as f32 * w01
-                + strip[p10 + 1] as f32 * w10
-                + strip[p11 + 1] as f32 * w11;
-            let sr = strip[p00 + 2] as f32 * w00
-                + strip[p01 + 2] as f32 * w01
-                + strip[p10 + 2] as f32 * w10
-                + strip[p11 + 2] as f32 * w11;
-            let sa = strip[p00 + 3] as f32 * w00
-                + strip[p01 + 3] as f32 * w01
-                + strip[p10 + 3] as f32 * w10
-                + strip[p11 + 3] as f32 * w11;
+            let sb = (strip[p00] as u32 * w00
+                + strip[p01] as u32 * w01
+                + strip[p10] as u32 * w10
+                + strip[p11] as u32 * w11
+                + 32_768)
+                >> 16;
+            let sg = (strip[p00 + 1] as u32 * w00
+                + strip[p01 + 1] as u32 * w01
+                + strip[p10 + 1] as u32 * w10
+                + strip[p11 + 1] as u32 * w11
+                + 32_768)
+                >> 16;
+            let sr = (strip[p00 + 2] as u32 * w00
+                + strip[p01 + 2] as u32 * w01
+                + strip[p10 + 2] as u32 * w10
+                + strip[p11 + 2] as u32 * w11
+                + 32_768)
+                >> 16;
+            let sa = (strip[p00 + 3] as u32 * w00
+                + strip[p01 + 3] as u32 * w01
+                + strip[p10 + 3] as u32 * w10
+                + strip[p11 + 3] as u32 * w11
+                + 32_768)
+                >> 16;
 
-            let d = dst_row + x * 4;
-            let blur_a = (sa / 255.0).clamp(0.0, 1.0);
-            let inv_ba = 1.0 - blur_a;
-            let b = sb * blur_a + sharp_bgra[d] as f32 * inv_ba;
-            let g = sg * blur_a + sharp_bgra[d + 1] as f32 * inv_ba;
-            let r = sr * blur_a + sharp_bgra[d + 2] as f32 * inv_ba;
-            out[d] = (b * rgb_scale).round().clamp(0.0, 255.0) as u8;
-            out[d + 1] = (g * rgb_scale).round().clamp(0.0, 255.0) as u8;
-            out[d + 2] = (r * rgb_scale).round().clamp(0.0, 255.0) as u8;
-            out[d + 3] = alpha_u8;
+            let d = x * 4;
+            let blur_a = sa.min(255);
+            let inv_ba = 255 - blur_a;
+            let b = (sb * blur_a + sharp_slice[d] as u32 * inv_ba + 127) / 255;
+            let g = (sg * blur_a + sharp_slice[d + 1] as u32 * inv_ba + 127) / 255;
+            let r = (sr * blur_a + sharp_slice[d + 2] as u32 * inv_ba + 127) / 255;
+            out_slice[d] = ((b * rgb_scale_256 + 128) >> 8).min(255) as u8;
+            out_slice[d + 1] = ((g * rgb_scale_256 + 128) >> 8).min(255) as u8;
+            out_slice[d + 2] = ((r * rgb_scale_256 + 128) >> 8).min(255) as u8;
+            out_slice[d + 3] = alpha_u8;
         }
     }
 
@@ -556,16 +595,29 @@ pub fn compute_video_bottom_transparent_blur_bgra(
     Some(out)
 }
 
-/// Builds a GPUI [`RenderImage`] whose bottom progressively blurs and fades to transparent.
-#[cfg(target_os = "windows")]
-pub fn build_video_bottom_transparent_blur(
+#[cfg(test)]
+pub fn compute_video_bottom_transparent_blur_bgra(
     sharp_bgra: &[u8],
     w: usize,
     h: usize,
+) -> Option<Vec<u8>> {
+    let mut scratch = VideoBlurScratch::default();
+    compute_video_bottom_transparent_blur_bgra_with_scratch(sharp_bgra, w, h, &mut scratch)
+}
+
+/// Builds a GPUI [`RenderImage`] whose bottom progressively blurs and fades to transparent,
+/// reusing `scratch` buffers across frames.
+#[cfg(target_os = "windows")]
+pub fn build_video_bottom_transparent_blur_with_scratch(
+    sharp_bgra: &[u8],
+    w: usize,
+    h: usize,
+    scratch: &mut VideoBlurScratch,
 ) -> Option<Arc<RenderImage>> {
     use image::{Frame, RgbaImage};
 
-    let blurred_bgra = compute_video_bottom_transparent_blur_bgra(sharp_bgra, w, h)?;
+    let blurred_bgra =
+        compute_video_bottom_transparent_blur_bgra_with_scratch(sharp_bgra, w, h, scratch)?;
     let img_buf = RgbaImage::from_raw(w as u32, h as u32, blurred_bgra)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(img_buf)])))
 }
@@ -701,9 +753,10 @@ mod win32_mf {
     use std::time::{Duration, Instant};
 
     use super::{
-        MAX_DECODE_OUT_WIDTH, SharedVideoSlot, VideoAmbientColors, VideoPacingDecision,
-        build_video_bottom_transparent_blur, compute_video_frame_pacing,
-        downscale_bgra_from_strided_into, ema_blend_colors, sample_ambient_colors_bgra,
+        MAX_DECODE_OUT_WIDTH, SharedVideoSlot, VideoAmbientColors, VideoBlurScratch,
+        VideoPacingDecision, build_video_bottom_transparent_blur_with_scratch,
+        compute_video_frame_pacing, downscale_bgra_from_strided_into, ema_blend_colors,
+        sample_ambient_colors_bgra,
     };
 
     type HResult = i32;
@@ -796,6 +849,31 @@ mod win32_mf {
         reserved3: u16,
         hval: i64,
         pad: u64,
+    }
+
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn timeBeginPeriod(u_period: u32) -> u32;
+        fn timeEndPeriod(u_period: u32) -> u32;
+    }
+
+    pub(super) struct TimePeriodGuard(bool);
+
+    impl TimePeriodGuard {
+        pub(super) fn enable_1ms() -> Self {
+            let ok = unsafe { timeBeginPeriod(1) } == 0;
+            Self(ok)
+        }
+    }
+
+    impl Drop for TimePeriodGuard {
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe {
+                    let _ = timeEndPeriod(1);
+                }
+            }
+        }
     }
 
     #[link(name = "ole32")]
@@ -997,6 +1075,9 @@ mod win32_mf {
         slot: &Arc<Mutex<SharedVideoSlot>>,
         stop: &Arc<AtomicBool>,
     ) -> Result<(), String> {
+        // Request 1 ms Windows timer resolution so 60 fps (16.67 ms) sleeps don't snap to 15.6 ms ticks.
+        let _timer_guard = TimePeriodGuard::enable_1ms();
+
         let co_hr = unsafe { CoInitializeEx(null_mut(), COINIT_MULTITHREADED) };
         let co_inited = co_hr >= 0;
 
@@ -1109,6 +1190,7 @@ mod win32_mf {
     ) -> Result<(), String> {
         let normalized_path = super::normalize_windows_media_path(path);
         let mut downscaled_bgra: Vec<u8> = Vec::new();
+        let mut blur_scratch = VideoBlurScratch::default();
         let mut smoothed_ambient = VideoAmbientColors::default().pods;
         let mut ambient_initialized = false;
         let mut use_hw = true;
@@ -1178,11 +1260,21 @@ mod win32_mf {
                         consecutive_late_skips = consecutive_late_skips.saturating_add(1);
                         continue;
                     }
-                    VideoPacingDecision::SleepAndPublish(mut remaining) => {
-                        while !remaining.is_zero() && !stop.load(Ordering::Relaxed) {
-                            let slice = remaining.min(Duration::from_millis(5));
-                            std::thread::sleep(slice);
-                            remaining = remaining.saturating_sub(slice);
+                    VideoPacingDecision::SleepUntilAndPublish(target_time) => {
+                        while !stop.load(Ordering::Relaxed) {
+                            let now = Instant::now();
+                            if now >= target_time {
+                                break;
+                            }
+                            let left = target_time.duration_since(now);
+                            if left > Duration::from_millis(2) {
+                                std::thread::sleep(
+                                    left.saturating_sub(Duration::from_millis(1))
+                                        .min(Duration::from_millis(6)),
+                                );
+                            } else {
+                                std::thread::yield_now();
+                            }
                         }
                         if stop.load(Ordering::Relaxed) {
                             break;
@@ -1222,13 +1314,16 @@ mod win32_mf {
                     smoothed_ambient = next_ambient;
                     ambient_initialized = true;
                 } else {
-                    ema_blend_colors(&mut smoothed_ambient, &next_ambient, 0.14);
+                    ema_blend_colors(&mut smoothed_ambient, &next_ambient, 0.075);
                 }
 
                 // Publish only the single transparent-blurred frame used by all onboarding steps.
-                if let Some(bf) =
-                    build_video_bottom_transparent_blur(&downscaled_bgra, out_w, out_h)
-                    && let Ok(mut guard) = slot.lock()
+                if let Some(bf) = build_video_bottom_transparent_blur_with_scratch(
+                    &downscaled_bgra,
+                    out_w,
+                    out_h,
+                    &mut blur_scratch,
+                ) && let Ok(mut guard) = slot.lock()
                 {
                     if let Some(old_bf) = guard.latest_blurred_frame.replace(bf) {
                         guard.retired.push(old_bf);
@@ -1430,10 +1525,16 @@ mod tests {
             compute_video_frame_pacing(false, None, None, 0, t0, 0),
             VideoPacingDecision::Publish { reanchor: true }
         );
-        // Frame closer than 30ms is skipped cheaply
+        // Sub-12ms duplicate timestamp is skipped cheaply
+        assert_eq!(
+            compute_video_frame_pacing(true, Some(0), Some((t0, 0)), 50_000, t0, 0),
+            VideoPacingDecision::SkipIntermediate
+        );
+        // Standard 60fps frame (16.67ms) is NEVER skipped — paced via SleepUntilAndPublish
+        let target_60fps = t0 + Duration::from_nanos(166_667 * 100);
         assert_eq!(
             compute_video_frame_pacing(true, Some(0), Some((t0, 0)), 166_667, t0, 0),
-            VideoPacingDecision::SkipIntermediate
+            VideoPacingDecision::SleepUntilAndPublish(target_60fps)
         );
         // Late frame skips up to MAX_CONSECUTIVE_LATE_SKIPS then re-anchors instead of freezing
         let late_now = t0 + Duration::from_millis(200);
@@ -1449,8 +1550,11 @@ mod tests {
 
     #[cfg(target_os = "windows")]
     #[test]
-    fn onboarding_videos_decode_and_blur_fast_without_stalling() {
+    fn onboarding_videos_decode_and_blur_at_high_fps_without_stalling() {
         use std::time::{Duration, Instant};
+
+        let _timer = win32_mf::TimePeriodGuard::enable_1ms();
+        let min_frames = if cfg!(debug_assertions) { 25 } else { 50 };
 
         for filename in [LAUNCH_VIDEO_FILE, PAGES_VIDEO_FILE] {
             let mut player = VideoPlayer::start_onboarding_video_named(filename)
@@ -1458,8 +1562,22 @@ mod tests {
             let mut drops = Vec::new();
             let mut last_ptr: Option<usize> = None;
             let mut unique_frames = 0usize;
-            let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(2500) && unique_frames < 15 {
+            // Wait for first frame so decode startup time doesn't skew steady-state FPS measurement.
+            let boot = Instant::now();
+            while boot.elapsed() < Duration::from_secs(3) {
+                let (frame, _ambient) = player.poll_frame(&mut drops);
+                if let Some(f) = frame {
+                    last_ptr = Some(Arc::as_ptr(&f) as usize);
+                    unique_frames = 1;
+                    break;
+                }
+                drops.clear();
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(unique_frames == 1, "{filename}: first frame did not arrive");
+
+            let measure_start = Instant::now();
+            while measure_start.elapsed() < Duration::from_millis(1200) {
                 let (frame, _ambient) = player.poll_frame(&mut drops);
                 if let Some(f) = frame {
                     let p = Arc::as_ptr(&f) as usize;
@@ -1469,12 +1587,15 @@ mod tests {
                     }
                 }
                 drops.clear();
-                std::thread::sleep(Duration::from_millis(16));
+                std::thread::sleep(Duration::from_millis(4));
             }
+            let elapsed_s = measure_start.elapsed().as_secs_f64();
             player.stop_and_drain(&mut drops);
+            let measured_fps = (unique_frames.saturating_sub(1)) as f64 / elapsed_s.max(0.001);
+            eprintln!("{filename}: measured {unique_frames} frames in {elapsed_s:.2}s ({measured_fps:.1} fps)");
             assert!(
-                unique_frames >= 15,
-                "{filename}: expected >= 15 unique blurred frames within 2.5s, got {unique_frames}"
+                unique_frames >= min_frames,
+                "{filename}: expected >= {min_frames} unique blurred frames in 1.2s, got {unique_frames} ({measured_fps:.1} fps)"
             );
         }
     }

@@ -18,8 +18,9 @@ use crate::ui::squircle::{
     render_squircle_segmented_track,
 };
 use crate::ui::theme::{
-    BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER, N50, N150, N300, N700, N900,
-    TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, color_alpha, menu_shadow, radius_pill,
+    BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER, BRAND_BLUE, N50, N150, N300, N700,
+    N900, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, color_alpha, menu_shadow,
+    radius_pill,
 };
 
 const SUPPORT_URL: &str = "https://ko-fi.com/s4tw1k";
@@ -155,9 +156,57 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                         .child("Your Projects"),
                                 )
                                 .map(|d| match &app.update_state {
-                                    UpdateState::Idle => d,
-                                    UpdateState::Downloading { tag } => d.child(
+                                    UpdateState::Idle
+                                    | UpdateState::Checking
+                                    | UpdateState::UpToDate { .. }
+                                    | UpdateState::Failed { .. } => d,
+                                    UpdateState::Downloading(p) => {
+                                        let label = if p.total_bytes > 0 {
+                                            let pct = (p.overall_fraction.clamp(0.0, 1.0) * 100.0)
+                                                .round()
+                                                .clamp(0.0, 100.0)
+                                                as u32;
+                                            format!("Updating to {} · {pct}%", p.tag)
+                                        } else {
+                                            format!("Updating to {}…", p.tag)
+                                        };
+                                        d.child(
+                                            div()
+                                                .id("dash-update-progress-pill")
+                                                .h(px(28.0))
+                                                .px(px(11.0))
+                                                .rounded(radius_pill())
+                                                .bg(color(0x0c0d0e))
+                                                .flex()
+                                                .flex_row()
+                                                .items_center()
+                                                .gap(px(6.0))
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(color(N700)))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.open_settings(
+                                                            SettingsTab::General,
+                                                            window,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child(icon("refresh", 12.0, color(0x60b4ff)))
+                                                .child(
+                                                    div()
+                                                        .text_size(px(11.5))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(color(TEXT_SECONDARY))
+                                                        .child(label),
+                                                ),
+                                        )
+                                    }
+                                    UpdateState::Verifying { tag, .. } => d.child(
                                         div()
+                                            .id("dash-update-verifying-pill")
                                             .h(px(28.0))
                                             .px(px(11.0))
                                             .rounded(radius_pill())
@@ -166,13 +215,26 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                             .flex_row()
                                             .items_center()
                                             .gap(px(6.0))
-                                            .child(icon("refresh", 12.0, color(TEXT_TERTIARY)))
+                                            .cursor_pointer()
+                                            .hover(|s| s.bg(color(N700)))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.open_settings(
+                                                        SettingsTab::General,
+                                                        window,
+                                                        cx,
+                                                    );
+                                                }),
+                                            )
+                                            .child(icon("refresh", 12.0, color(0x60b4ff)))
                                             .child(
                                                 div()
                                                     .text_size(px(11.5))
                                                     .font_weight(FontWeight::MEDIUM)
-                                                    .text_color(color(TEXT_TERTIARY))
-                                                    .child(format!("Updating to {tag}…")),
+                                                    .text_color(color(TEXT_SECONDARY))
+                                                    .child(format!("Verifying {tag}…")),
                                             ),
                                     ),
                                     UpdateState::ReadyToRestart(staged) => {
@@ -270,6 +332,7 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                 .child(
                                     div()
                                         .id("dash-settings-btn")
+                                        .relative()
                                         .size(px(36.0))
                                         .rounded(radius_pill())
                                         .bg(color(0x0c0d0e))
@@ -286,7 +349,24 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                                 this.open_settings(SettingsTab::General, window, cx);
                                             }),
                                         )
-                                        .child(icon("settings", 16.0, color(TEXT_SECONDARY))),
+                                        .child(icon("settings", 16.0, color(TEXT_SECONDARY)))
+                                        .when(
+                                            matches!(
+                                                app.update_state,
+                                                UpdateState::ReadyToRestart(_)
+                                            ),
+                                            |d| {
+                                                d.child(
+                                                    div()
+                                                        .absolute()
+                                                        .top(px(6.0))
+                                                        .right(px(6.0))
+                                                        .size(px(7.0))
+                                                        .rounded(radius_pill())
+                                                        .bg(color(BRAND_BLUE)),
+                                                )
+                                            },
+                                        ),
                                 )
                                 // Search pill (borderless darker surface matching List/Grid track)
                                 .child(
