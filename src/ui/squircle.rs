@@ -8,7 +8,10 @@ use gpui::{
 };
 
 use crate::models::AiProvider;
-use crate::ui::theme::{ONBOARDING_ACCENT, ONBOARDING_ACCENT_HOVER, color, color_alpha};
+use crate::ui::theme::{
+    AI_DOCK_SEND_IDLE_BG, BRAND_BLUE, ONBOARDING_ACCENT, ONBOARDING_ACCENT_HOVER, color,
+    color_alpha,
+};
 
 const DEFAULT_SEGS_PER_CORNER: usize = 20;
 // Lamé superellipse exponent n = 3.2 (CSS superellipse(~1.68) / iOS continuous squircle):
@@ -209,6 +212,22 @@ impl SquircleButtonStyle {
             rx: 13.0,
             ry: 13.0,
             fill_color: color(ONBOARDING_ACCENT),
+            drop_shadow: true,
+            top_inner_shadow: true,
+            top_rim: true,
+        }
+    }
+
+    /// Squircle AI Send/Stop button styled to match the primary `Get started` CTA.
+    pub fn send_button(active: bool) -> Self {
+        Self {
+            rx: 13.0,
+            ry: 13.0,
+            fill_color: color(if active {
+                BRAND_BLUE
+            } else {
+                AI_DOCK_SEND_IDLE_BG
+            }),
             drop_shadow: true,
             top_inner_shadow: true,
             top_rim: true,

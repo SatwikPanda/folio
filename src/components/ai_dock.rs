@@ -20,16 +20,16 @@ use crate::models::{
 use crate::ui::anim;
 use crate::ui::assets::{icon, provider_color_image};
 use crate::ui::smooth_scroll::{SmoothScrollHandle, smooth_scroll_y};
+use crate::ui::squircle::{SquircleButtonStyle, paint_squircle_button_styled};
 use crate::ui::theme::{
     ACCENT_ERROR, ACCENT_WARNING, AI_ACCENT_BLUE, AI_ACCENT_FAST, AI_CODE_BG, AI_CODE_HEADER_BG, AI_COMPOSER_BG,
     AI_COMPOSER_BG_FOCUSED, AI_COMPOSER_BORDER, AI_COMPOSER_BORDER_FOCUSED, AI_DOCK_CARD_BG,
     AI_DOCK_CARD_BG_FOCUSED, AI_DOCK_CARD_BORDER, AI_DOCK_CARD_BORDER_FOCUSED, AI_DOCK_GHOST_HOVER,
-    AI_DOCK_SEND_IDLE_BG, AI_DOCK_SEND_IDLE_HOVER, AI_DOCK_SEND_READY_BG, AI_DOCK_SEND_READY_FG,
     AI_DOCK_SEND_READY_HOVER, AI_DOCK_TRAY_BG, AI_DOCK_TRAY_BORDER, AI_DOCK_TRAY_HOVER,
     AI_INLINE_CODE_BG, AI_POPOVER_BG, AI_SURFACE_ACTIVE, AI_SURFACE_ELEVATED, AI_SURFACE_HOVER,
-    BG_CODE, FONT_MONO, N50, SYNTAX_COMMAND, TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY,
-    TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT, color, color_alpha, composer_shadow, popover_shadow,
-    provider_accent_color, radius_pill,
+    BG_CODE, BRAND_BLUE, FONT_MONO, N50, SYNTAX_COMMAND, TEXT_PRIMARY, TEXT_SECONDARY,
+    TEXT_TERTIARY, TOOLS_BG, TOOLS_BG_HOVER, TOOLS_TEXT, color, color_alpha, composer_shadow,
+    popover_shadow, provider_accent_color, radius_pill,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -611,7 +611,7 @@ fn render_live_streaming_pill(state: &AiComposerState, actions: &AiDockActions) 
                         .px(px(9.0))
                         .py(px(2.5))
                         .rounded(radius_pill())
-                        .bg(color(TOOLS_TEXT))
+                        .bg(color(BRAND_BLUE))
                         .cursor_pointer()
                         .hover(|s| s.bg(color(AI_DOCK_SEND_READY_HOVER)))
                         .active(|s| s.opacity(0.8))
@@ -623,12 +623,12 @@ fn render_live_streaming_pill(state: &AiComposerState, actions: &AiDockActions) 
                         .flex_row()
                         .items_center()
                         .gap(px(4.5))
-                        .child(div().size(px(7.0)).rounded(px(1.5)).bg(color(TOOLS_BG)))
+                        .child(div().size(px(7.0)).rounded(px(1.5)).bg(color(N50)))
                         .child(
                             div()
                                 .text_size(px(10.5))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(color(TOOLS_BG))
+                                .text_color(color(N50))
                                 .child("Stop"),
                         ),
                 ),
@@ -1475,31 +1475,18 @@ fn render_composer_card(
                                             .into_any_element()
                                     }
                                 })
-                                .child(
+                                .child({
+                                    let send_active = is_busy || can_send;
                                     div()
                                         .id((id_prefix, 5u64))
+                                        .relative()
                                         .size(px(34.0))
-                                        .rounded(radius_pill())
-                                        .bg(color(if is_busy || can_send {
-                                            AI_DOCK_SEND_READY_BG
-                                        } else {
-                                            AI_DOCK_SEND_IDLE_BG
-                                        }))
-                                        .when(!is_busy && !can_send, |d| {
-                                            d.border_1().border_color(color_alpha(0xade8f02b))
-                                        })
                                         .flex()
                                         .items_center()
                                         .justify_center()
                                         .cursor_pointer()
-                                        .hover(|s| {
-                                            s.bg(color(if is_busy || can_send {
-                                                AI_DOCK_SEND_READY_HOVER
-                                            } else {
-                                                AI_DOCK_SEND_IDLE_HOVER
-                                            }))
-                                        })
-                                        .active(|s| s.opacity(0.75))
+                                        .hover(|s| s.opacity(0.92))
+                                        .active(|s| s.opacity(0.78))
                                         .on_mouse_down(MouseButton::Left, move |_, w, cx| {
                                             cx.stop_propagation();
                                             if is_busy {
@@ -1510,30 +1497,51 @@ fn render_composer_card(
                                                 window_focus(&focus_send_empty, w);
                                             }
                                         })
-                                        .child(if is_busy {
-                                            anim::pulse_opacity(
-                                                (id_prefix, 55u64),
-                                                950,
-                                                0.65,
-                                                1.0,
-                                                div()
-                                                    .size(px(10.5))
-                                                    .rounded(px(2.5))
-                                                    .bg(color(AI_DOCK_SEND_READY_FG)),
-                                            )
-                                        } else {
-                                            icon(
-                                                "arrow_up",
-                                                16.0,
-                                                if can_send {
-                                                    color(AI_DOCK_SEND_READY_FG)
+                                        .child(
+                                            div().absolute().inset_0().child(
+                                                canvas(
+                                                    |_, _, _| {},
+                                                    move |bounds, (), window, _| {
+                                                        paint_squircle_button_styled(
+                                                            window,
+                                                            bounds,
+                                                            SquircleButtonStyle::send_button(
+                                                                send_active,
+                                                            ),
+                                                        );
+                                                    },
+                                                )
+                                                .size_full(),
+                                            ),
+                                        )
+                                        .child(
+                                            div().relative().flex().items_center().justify_center().child(
+                                                if is_busy {
+                                                    anim::pulse_opacity(
+                                                        (id_prefix, 55u64),
+                                                        950,
+                                                        0.65,
+                                                        1.0,
+                                                        div()
+                                                            .size(px(10.5))
+                                                            .rounded(px(2.5))
+                                                            .bg(color(N50)),
+                                                    )
                                                 } else {
-                                                    color_alpha(0xade8f0cc)
+                                                    icon(
+                                                        "arrow_up",
+                                                        16.0,
+                                                        if can_send {
+                                                            color(N50)
+                                                        } else {
+                                                            color_alpha(0xffffffb8)
+                                                        },
+                                                    )
+                                                    .into_any_element()
                                                 },
-                                            )
-                                            .into_any_element()
-                                        }),
-                                ),
+                                            ),
+                                        )
+                                }),
                         ),
                 )
                 // AI-dock-only blurred drop overlay (shown only while dragging over the composer)

@@ -318,7 +318,7 @@ impl Element for MorphingText {
         };
 
         let animating = progress < 1.0 || width_moving;
-        let height_px = self.line_height_px.unwrap_or(curr_h).max(curr_h).ceil();
+        let height_px = self.line_height_px.unwrap_or(curr_h).ceil();
         let style = if self.fill_width {
             Style {
                 size: size(relative(1.0).into(), px(height_px).into()),

@@ -159,19 +159,19 @@ pub fn sample_ambient_colors_bgra(bgra: &[u8], w: usize, h: usize) -> [Hsla; 8] 
     out
 }
 
-/// Computes the separate bottom-62% GPU progressive Gaussian blur & dark-fade BGRA overlay
-/// for onboarding Steps 1–3 so the underlying video frame stays 100% sharp for Step 0.
+/// Computes a full-frame BGRA copy of `sharp_bgra` whose bottom 62% is progressively
+/// blurred via Direct3D 11 (with CPU fallback) and smoothly faded to **100% transparent**
+/// (`alpha = 0`) so no bottom edge or corner seam can ever appear on onboarding Steps 1–3.
 ///
 /// Vertical profile over normalized `t ∈ [0, 1]` of the 62% bottom strip:
-/// - `t ∈ [0.00, 0.15)`: alpha feathers `0 -> 255` over pure progressive blur
-/// - `t ∈ [0.15, 0.50)`: opaque progressive blur fades smoothly `0.0 -> 0.92` into `bg_rgb`
-/// - `t ∈ [0.50, 1.00]`: solid `bg_rgb` (`alpha = 255`, `fade -> 1.0`) so H1 text is crisp
-pub fn compute_video_bottom_blur_overlay_bgra(
+/// - `t ∈ [0.00, 0.14)`: opaque (`alpha = 255`) while progressive blur feathers in
+/// - `t ∈ [0.14, 0.56)`: smoothstep alpha fade `1.0 -> 0.0` with gentle RGB darkening
+/// - `t ∈ [0.56, 1.00]`: completely transparent (`b = g = r = a = 0`)
+pub fn compute_video_bottom_transparent_blur_bgra(
     sharp_bgra: &[u8],
     w: usize,
     h: usize,
-    bg_rgb: u32,
-) -> Option<(Vec<u8>, usize, usize)> {
+) -> Option<Vec<u8>> {
     use crate::render::blur::{BlurEdge, ProgressiveBlurConfig, apply_progressive_gaussian_blur};
 
     if w == 0 || h < 16 || sharp_bgra.len() < w * h * 4 {
@@ -190,12 +190,12 @@ pub fn compute_video_bottom_blur_overlay_bgra(
         height_px: out_h as f32,
         min_sigma: 0.0,
         max_sigma: 28.0,
-        curve_exponent: 1.4,
+        curve_exponent: 1.35,
         box_passes: 3,
         pyramid_levels: 6,
         downsample: 2,
-        edge_feather_px: 48.0,
-        tint_rgb: bg_rgb,
+        edge_feather_px: 44.0,
+        tint_rgb: 0,
         tint_opacity: 0.0,
         edge: BlurEdge::Bottom,
     };
@@ -205,61 +205,61 @@ pub fn compute_video_bottom_blur_overlay_bgra(
         return None;
     }
 
-    let bg_r = ((bg_rgb >> 16) & 0xff) as f32;
-    let bg_g = ((bg_rgb >> 8) & 0xff) as f32;
-    let bg_b = (bg_rgb & 0xff) as f32;
-
+    let mut out = sharp_bgra.to_vec();
     let out_start_y = h - out_h;
-    let mut overlay = vec![0u8; out_h * row_bytes];
     let denom = (out_h.saturating_sub(1)).max(1) as f32;
 
     for y in 0..out_h {
         let t = y as f32 / denom;
-        let (alpha_f, fade) = if t < 0.15 {
-            let u = (t / 0.15).clamp(0.0, 1.0);
-            (u.powf(1.2), 0.0)
-        } else if t < 0.50 {
-            let u = ((t - 0.15) / 0.35).clamp(0.0, 1.0);
-            (1.0, u.powf(1.25) * 0.92)
+        let dst_row = (out_start_y + y) * row_bytes;
+        let strip_row = y * row_bytes;
+
+        if t >= 0.56 {
+            out[dst_row..dst_row + row_bytes].fill(0);
+            continue;
+        }
+
+        let (alpha_u8, rgb_scale) = if t < 0.14 {
+            (255u8, 1.0_f32)
         } else {
-            let u = ((t - 0.50) / 0.08).clamp(0.0, 1.0);
-            (1.0, 0.92 + 0.08 * u)
+            let u = ((t - 0.14) / 0.42).clamp(0.0, 1.0);
+            let s = u * u * (3.0 - 2.0 * u);
+            let vis = (1.0 - s).powf(1.25);
+            (
+                (vis * 255.0).round().clamp(0.0, 255.0) as u8,
+                0.25 + 0.75 * vis,
+            )
         };
-        let alpha_u8 = (alpha_f * 255.0).round().clamp(0.0, 255.0) as u8;
-        let inv_fade = 1.0 - fade;
-        let sharp_row = (out_start_y + y) * row_bytes;
-        let dst_row = y * row_bytes;
 
         for x in 0..w {
-            let s = dst_row + x * 4;
-            let o = sharp_row + x * 4;
+            let d = dst_row + x * 4;
+            let s = strip_row + x * 4;
             let blur_a = strip[s + 3] as f32 / 255.0;
             let inv_ba = 1.0 - blur_a;
-            let b = strip[s] as f32 * blur_a + sharp_bgra[o] as f32 * inv_ba;
-            let g = strip[s + 1] as f32 * blur_a + sharp_bgra[o + 1] as f32 * inv_ba;
-            let r = strip[s + 2] as f32 * blur_a + sharp_bgra[o + 2] as f32 * inv_ba;
-            overlay[s] = (b * inv_fade + bg_b * fade).round().clamp(0.0, 255.0) as u8;
-            overlay[s + 1] = (g * inv_fade + bg_g * fade).round().clamp(0.0, 255.0) as u8;
-            overlay[s + 2] = (r * inv_fade + bg_r * fade).round().clamp(0.0, 255.0) as u8;
-            overlay[s + 3] = alpha_u8;
+            let b = strip[s] as f32 * blur_a + sharp_bgra[d] as f32 * inv_ba;
+            let g = strip[s + 1] as f32 * blur_a + sharp_bgra[d + 1] as f32 * inv_ba;
+            let r = strip[s + 2] as f32 * blur_a + sharp_bgra[d + 2] as f32 * inv_ba;
+            out[d] = (b * rgb_scale).round().clamp(0.0, 255.0) as u8;
+            out[d + 1] = (g * rgb_scale).round().clamp(0.0, 255.0) as u8;
+            out[d + 2] = (r * rgb_scale).round().clamp(0.0, 255.0) as u8;
+            out[d + 3] = alpha_u8;
         }
     }
 
-    Some((overlay, w, out_h))
+    Some(out)
 }
 
-/// Builds a GPUI [`RenderImage`] containing the bottom-62% GPU progressive blur & dark fade overlay.
+/// Builds a GPUI [`RenderImage`] whose bottom progressively blurs and fades to transparent.
 #[cfg(target_os = "windows")]
-pub fn build_video_bottom_blur_overlay(
+pub fn build_video_bottom_transparent_blur(
     sharp_bgra: &[u8],
     w: usize,
     h: usize,
-    bg_rgb: u32,
 ) -> Option<Arc<RenderImage>> {
     use image::{Frame, RgbaImage};
 
-    let (overlay_bgra, ow, oh) = compute_video_bottom_blur_overlay_bgra(sharp_bgra, w, h, bg_rgb)?;
-    let img_buf = RgbaImage::from_raw(ow as u32, oh as u32, overlay_bgra)?;
+    let blurred_bgra = compute_video_bottom_transparent_blur_bgra(sharp_bgra, w, h)?;
+    let img_buf = RgbaImage::from_raw(w as u32, h as u32, blurred_bgra)?;
     Some(Arc::new(RenderImage::new(vec![Frame::new(img_buf)])))
 }
 
@@ -281,7 +281,7 @@ pub fn ema_blend_colors(prev: &mut [Hsla; 8], next: &[Hsla; 8], alpha: f32) {
 
 struct SharedVideoSlot {
     latest: Option<Arc<RenderImage>>,
-    latest_blur_overlay: Option<Arc<RenderImage>>,
+    latest_blurred_frame: Option<Arc<RenderImage>>,
     retired: Vec<Arc<RenderImage>>,
     ambient: VideoAmbientColors,
 }
@@ -290,7 +290,7 @@ impl Default for SharedVideoSlot {
     fn default() -> Self {
         Self {
             latest: None,
-            latest_blur_overlay: None,
+            latest_blurred_frame: None,
             retired: Vec::new(),
             ambient: VideoAmbientColors::default(),
         }
@@ -302,7 +302,7 @@ pub struct VideoPlayer {
     stop: Arc<AtomicBool>,
     worker: Option<JoinHandle<()>>,
     current_frame: Option<Arc<RenderImage>>,
-    current_blur_overlay: Option<Arc<RenderImage>>,
+    current_blurred_frame: Option<Arc<RenderImage>>,
     current_ambient: VideoAmbientColors,
 }
 
@@ -340,13 +340,13 @@ impl VideoPlayer {
             stop,
             worker: Some(worker),
             current_frame: None,
-            current_blur_overlay: None,
+            current_blurred_frame: None,
             current_ambient: VideoAmbientColors::default(),
         })
     }
 
-    /// Polls for any newly decoded sharp frame & blur overlay, queueing superseded textures
-    /// into `pending_drops` so GPUI releases them safely via `cx.drop_image`.
+    /// Polls for any newly decoded sharp & transparent-blurred frames, queueing superseded
+    /// textures into `pending_drops` so GPUI releases them safely via `cx.drop_image`.
     pub fn poll_frame(
         &mut self,
         pending_drops: &mut Vec<Arc<RenderImage>>,
@@ -364,8 +364,8 @@ impl VideoPlayer {
                     pending_drops.push(old);
                 }
             }
-            if let Some(next_overlay) = guard.latest_blur_overlay.take() {
-                if let Some(old) = self.current_blur_overlay.replace(next_overlay) {
+            if let Some(next_blurred) = guard.latest_blurred_frame.take() {
+                if let Some(old) = self.current_blurred_frame.replace(next_blurred) {
                     pending_drops.push(old);
                 }
             }
@@ -373,7 +373,7 @@ impl VideoPlayer {
         }
         (
             self.current_frame.clone(),
-            self.current_blur_overlay.clone(),
+            self.current_blurred_frame.clone(),
             self.current_ambient,
         )
     }
@@ -384,14 +384,14 @@ impl VideoPlayer {
         if let Some(old) = self.current_frame.take() {
             pending_drops.push(old);
         }
-        if let Some(old) = self.current_blur_overlay.take() {
+        if let Some(old) = self.current_blurred_frame.take() {
             pending_drops.push(old);
         }
         if let Ok(mut guard) = self.slot.lock() {
             if let Some(old) = guard.latest.take() {
                 pending_drops.push(old);
             }
-            if let Some(old) = guard.latest_blur_overlay.take() {
+            if let Some(old) = guard.latest_blurred_frame.take() {
                 pending_drops.push(old);
             }
             pending_drops.append(&mut guard.retired);
@@ -420,7 +420,7 @@ mod win32_mf {
     use image::{Frame, RgbaImage};
 
     use super::{
-        SharedVideoSlot, VideoAmbientColors, build_video_bottom_blur_overlay,
+        SharedVideoSlot, VideoAmbientColors, build_video_bottom_transparent_blur,
         downscale_2x_bgra, ema_blend_colors, sample_ambient_colors_bgra,
     };
 
@@ -876,14 +876,9 @@ mod win32_mf {
                 ema_blend_colors(&mut smoothed_ambient, &next_ambient, 0.14);
             }
 
-            // Build the separate bottom-62% GPU progressive blur & dark fade overlay
-            // while keeping `out_bgra` 100% sharp for Step 0.
-            let blur_overlay = build_video_bottom_blur_overlay(
-                &out_bgra,
-                out_w,
-                out_h,
-                crate::ui::theme::ONBOARDING_BG,
-            );
+            // Build the full-frame blurred version that fades smoothly to 100% transparent
+            // at the bottom while keeping `out_bgra` 100% sharp for Step 0.
+            let blurred_frame = build_video_bottom_transparent_blur(&out_bgra, out_w, out_h);
 
             if let Some(img_buf) = RgbaImage::from_raw(out_w as u32, out_h as u32, out_bgra) {
                 let render_img = Arc::new(RenderImage::new(vec![Frame::new(img_buf)]));
@@ -891,9 +886,9 @@ mod win32_mf {
                     if let Some(old_unread) = guard.latest.replace(render_img) {
                         guard.retired.push(old_unread);
                     }
-                    if let Some(ov) = blur_overlay {
-                        if let Some(old_ov) = guard.latest_blur_overlay.replace(ov) {
-                            guard.retired.push(old_ov);
+                    if let Some(bf) = blurred_frame {
+                        if let Some(old_bf) = guard.latest_blurred_frame.replace(bf) {
+                            guard.retired.push(old_bf);
                         }
                     }
                     guard.ambient = VideoAmbientColors {
@@ -982,7 +977,7 @@ mod tests {
     }
 
     #[test]
-    fn blur_overlay_leaves_sharp_frame_untouched_and_dissolves_bottom() {
+    fn transparent_blur_frame_keeps_sharp_source_and_fades_bottom_to_zero_alpha() {
         let (w, h) = (64usize, 64usize);
         let mut bgra = vec![0u8; w * h * 4];
         for y in 0..h {
@@ -995,22 +990,20 @@ mod tests {
             }
         }
         let sharp_copy = bgra.clone();
-        let (overlay, ow, oh) =
-            compute_video_bottom_blur_overlay_bgra(&bgra, w, h, 0x151617).expect("overlay");
+        let blurred = compute_video_bottom_transparent_blur_bgra(&bgra, w, h).expect("blurred");
 
-        // Original sharp buffer is completely immutable
+        // Original sharp buffer is completely untouched
         assert_eq!(bgra, sharp_copy);
-        assert_eq!(ow, w);
-        assert_eq!(oh, ((h as f32 * 0.62) as usize).clamp(16, h));
+        assert_eq!(blurred.len(), bgra.len());
 
-        // Top row of overlay feathers smoothly from transparent (alpha = 0)
-        assert_eq!(overlay[3], 0, "top edge should start transparent");
+        // Top row stays untouched & opaque
+        assert_eq!(&blurred[0..w * 4], &sharp_copy[0..w * 4]);
 
-        // Bottom row of overlay is completely opaque solid #151617
-        let last_row = (oh - 1) * ow * 4;
-        assert_eq!(overlay[last_row], 0x17, "bottom B matches bg");
-        assert_eq!(overlay[last_row + 1], 0x16, "bottom G matches bg");
-        assert_eq!(overlay[last_row + 2], 0x15, "bottom R matches bg");
-        assert_eq!(overlay[last_row + 3], 255, "bottom row opaque");
+        // Bottom row is completely transparent (alpha = 0)
+        let last_row = (h - 1) * w * 4;
+        assert_eq!(blurred[last_row], 0);
+        assert_eq!(blurred[last_row + 1], 0);
+        assert_eq!(blurred[last_row + 2], 0);
+        assert_eq!(blurred[last_row + 3], 0, "bottom row must be transparent");
     }
 }

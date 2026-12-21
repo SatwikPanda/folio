@@ -1,15 +1,16 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use gpui::{
-    Animation, AnimationExt, Bounds, BoxShadow, Context, Corners, Div, Entity, Focusable,
-    FontWeight, MouseButton, ObjectFit, RenderImage, WindowControlArea, canvas, div,
-    ease_out_quint, img, point, prelude::*, px, size,
+    BorderStyle, Bounds, BoxShadow, ContentMask, Context, Corners, Div, Edges, Entity, Focusable,
+    FontWeight, MouseButton, ObjectFit, RenderImage, WindowControlArea, canvas, div, img, point,
+    prelude::*, px, quad, size, transparent_black,
 };
 
 use crate::app::PrismApp;
+use crate::components::ai_dock::{AiGlowAnimState, AiGlowMode, render_ai_bottom_glow};
 use crate::components::text_input::TextInput;
 use crate::models::{AiProvider, AppSettings, PageSize, PreviewLayout, TexEngine};
 use crate::render::video_player::{VideoAmbientColors, VideoPlayer};
@@ -21,13 +22,13 @@ use crate::ui::squircle::{
     provider_active_tile_style, render_squircle_segmented_track,
 };
 use crate::ui::theme::{
-    FONT_MONO, N50, N200, N300, N700, N750, N900, ONBOARDING_BG, ONBOARDING_CARD_BG,
+    BRAND_BLUE, FONT_MONO, N50, N200, N300, N700, N750, ONBOARDING_BG, ONBOARDING_CARD_BG,
     ONBOARDING_CARD_BORDER, ONBOARDING_CARD_HOVER, ONBOARDING_MUTED, ONBOARDING_STAGE_BG,
     TEXT_PRIMARY, color, color_alpha, onboarding_card_shadow, radius_pill,
 };
 
 const H1_FONT_SIZE_PX: f32 = 44.0;
-const H1_LINE_HEIGHT_PX: f32 = 49.0;
+const H1_LINE_HEIGHT_PX: f32 = H1_FONT_SIZE_PX * 0.85;
 const H1_TRACKING_RATIO: f32 = -0.03;
 const CTA_HEIGHT_PX: f32 = 36.0;
 const CTA_FONT_SIZE_PX: f32 = 13.5;
@@ -153,9 +154,10 @@ pub struct OnboardingState {
     pub show_api_key: bool,
     pub cta_hovered: bool,
     pub anim: Rc<RefCell<OnboardingAnimState>>,
+    pub ready_glow: Rc<RefCell<AiGlowAnimState>>,
     pub video: Option<VideoPlayer>,
     pub current_frame: Option<Arc<RenderImage>>,
-    pub current_blur_overlay: Option<Arc<RenderImage>>,
+    pub current_blurred_frame: Option<Arc<RenderImage>>,
     pub ambient_colors: VideoAmbientColors,
 }
 
@@ -176,18 +178,19 @@ impl OnboardingState {
             show_api_key: false,
             cta_hovered: false,
             anim: Rc::new(RefCell::new(OnboardingAnimState::default())),
+            ready_glow: Rc::new(RefCell::new(AiGlowAnimState::default())),
             video: VideoPlayer::start_onboarding_video(),
             current_frame: None,
-            current_blur_overlay: None,
+            current_blurred_frame: None,
             ambient_colors: VideoAmbientColors::default(),
         }
     }
 
     pub fn poll_video_frame(&mut self, pending_drops: &mut Vec<Arc<RenderImage>>) {
         if let Some(player) = &mut self.video {
-            let (frame, overlay, ambient) = player.poll_frame(pending_drops);
+            let (frame, blurred_frame, ambient) = player.poll_frame(pending_drops);
             self.current_frame = frame;
-            self.current_blur_overlay = overlay;
+            self.current_blurred_frame = blurred_frame;
             self.ambient_colors = ambient;
         }
     }
@@ -199,7 +202,7 @@ impl OnboardingState {
         if let Some(old) = self.current_frame.take() {
             pending_drops.push(old);
         }
-        if let Some(old) = self.current_blur_overlay.take() {
+        if let Some(old) = self.current_blurred_frame.take() {
             pending_drops.push(old);
         }
     }
@@ -221,23 +224,31 @@ pub fn render_onboarding(
     let video_h = (window_height - 320.0).clamp(240.0, 510.0);
     let video_w = (video_h * 1.6).min((window_width - 80.0).max(360.0));
     let is_welcome = step == OnboardingStep::Welcome;
-    let blur_overlay_for_step = if is_welcome {
-        None
-    } else {
-        state.current_blur_overlay.clone()
-    };
 
     // Step 0 keeps the sharp video cleanly above the text (zero overlap, zero blur).
-    // Steps 1–3 overlap their H1 text cleanly over the darkened GPU progressive-blurred bottom.
+    // Steps 1–3 overlap their H1 text cleanly over the transparent-faded blurred bottom.
     let body_top_margin = match step {
         OnboardingStep::Welcome => 20.0,
         OnboardingStep::Workspace => -((video_h * 0.36).clamp(100.0, 184.0)),
         OnboardingStep::AiSetup | OnboardingStep::Ready => -((video_h * 0.34).clamp(95.0, 174.0)),
     };
 
+    // On Step 3 (`Ready`), play the same iridescent aurora bottom gradient as AI voice speaking.
+    let ready_glow_mode = if step == OnboardingStep::Ready {
+        let phase = state.anim.borrow().phase;
+        let level = (0.42 + 0.24 * (phase * 1.9).sin() + 0.12 * (phase * 3.3).cos())
+            .clamp(0.18, 0.85);
+        AiGlowMode::Voice {
+            level,
+            live_transcribing: true,
+        }
+    } else {
+        AiGlowMode::Inactive
+    };
+
     let body_content = match step {
         OnboardingStep::Welcome => render_welcome_body(),
-        OnboardingStep::Workspace => render_workspace_body(app, state, window_height, cx),
+        OnboardingStep::Workspace => render_workspace_body(app, state, window_width, window_height, cx),
         OnboardingStep::AiSetup => render_ai_body(app, state, cx),
         OnboardingStep::Ready => render_ready_body(app, state, cx),
     };
@@ -250,6 +261,12 @@ pub fn render_onboarding(
         .overflow_hidden()
         .flex()
         .flex_col()
+        // Full-bleed non-occluding AI voice gradient glow along the bottom on Step 3 (`Ready`)
+        .child(render_ai_bottom_glow(
+            ready_glow_mode,
+            state.ready_glow.clone(),
+            None,
+        ))
         // Top minimal chrome bar (draggable, clears floating window controls on right)
         .child(render_top_bar(step, cx))
         // Main top-anchored vertical flow so the video never jumps between steps
@@ -266,10 +283,10 @@ pub fn render_onboarding(
                 .items_center()
                 .justify_start()
                 // Pixel-locked looping launch video + live frame-colored ambient glow.
-                // Blur overlay is attached only on Steps 1–3 so Step 0 stays 100% sharp.
+                // Steps 1–3 swap in the full-frame blurred version whose bottom fades to alpha 0.
                 .child(render_video_hero_stage(
                     state.current_frame.clone(),
-                    blur_overlay_for_step,
+                    state.current_blurred_frame.clone(),
                     state.ambient_colors,
                     state.anim.clone(),
                     step.index(),
@@ -399,8 +416,8 @@ fn render_top_bar(step: OnboardingStep, cx: &mut Context<PrismApp>) -> Div {
 
 #[allow(clippy::too_many_arguments)]
 fn render_video_hero_stage(
-    frame: Option<Arc<RenderImage>>,
-    blur_overlay: Option<Arc<RenderImage>>,
+    sharp_frame: Option<Arc<RenderImage>>,
+    blurred_frame: Option<Arc<RenderImage>>,
     ambient: VideoAmbientColors,
     anim_state: Rc<RefCell<OnboardingAnimState>>,
     step_idx: usize,
@@ -408,14 +425,18 @@ fn render_video_hero_stage(
     video_h: f32,
     show_blur_veil: bool,
 ) -> Div {
-    let overlay_h = video_h * 0.62;
+    let display_frame = if show_blur_veil {
+        blurred_frame.or(sharp_frame)
+    } else {
+        sharp_frame
+    };
 
     div()
         .relative()
         .w(px(video_w))
         .h(px(video_h))
         .flex_shrink_0()
-        // Subtle live GPU ambient glow driven directly by the 8 sampled edge colors
+        // Subtle live GPU ambient glow driven directly by the sampled edge colors
         // of the currently playing video frame (zero banding, zero hard edges).
         .child(
             div().absolute().inset_0().child(
@@ -433,20 +454,36 @@ fn render_video_hero_stage(
                             return;
                         }
 
-                        // Subtle glow around top and side edges; fade down bottom on Steps 1–3.
-                        let bottom_alpha = if show_blur_veil { 0.08 } else { 0.24 };
-                        let anchors: [(f32, f32, f32, f32, f32); 8] = [
-                            (0.14, 0.08, bw * 0.34, bh * 0.24, 0.30),
-                            (0.50, 0.06, bw * 0.38, bh * 0.22, 0.30),
-                            (0.86, 0.08, bw * 0.34, bh * 0.24, 0.30),
-                            (0.95, 0.44, bw * 0.20, bh * 0.46, 0.24),
-                            (0.86, 0.84, bw * 0.30, bh * 0.18, bottom_alpha),
-                            (0.50, 0.88, bw * 0.34, bh * 0.16, bottom_alpha),
-                            (0.14, 0.84, bw * 0.30, bh * 0.18, bottom_alpha),
-                            (0.05, 0.44, bw * 0.20, bh * 0.46, 0.24),
-                        ];
+                        // On Steps 1–3, skip bottom pods (4, 5, 6) and lift side pods upward so
+                        // nothing illuminates the transparent bottom edge.
+                        let anchors: [(f32, f32, f32, f32, f32); 8] = if show_blur_veil {
+                            [
+                                (0.14, 0.08, bw * 0.34, bh * 0.24, 0.30),
+                                (0.50, 0.06, bw * 0.38, bh * 0.22, 0.30),
+                                (0.86, 0.08, bw * 0.34, bh * 0.24, 0.30),
+                                (0.95, 0.30, bw * 0.20, bh * 0.34, 0.22),
+                                (0.86, 0.84, bw * 0.30, bh * 0.18, 0.0),
+                                (0.50, 0.88, bw * 0.34, bh * 0.16, 0.0),
+                                (0.14, 0.84, bw * 0.30, bh * 0.18, 0.0),
+                                (0.05, 0.30, bw * 0.20, bh * 0.34, 0.22),
+                            ]
+                        } else {
+                            [
+                                (0.14, 0.08, bw * 0.34, bh * 0.24, 0.30),
+                                (0.50, 0.06, bw * 0.38, bh * 0.22, 0.30),
+                                (0.86, 0.08, bw * 0.34, bh * 0.24, 0.30),
+                                (0.95, 0.44, bw * 0.20, bh * 0.46, 0.24),
+                                (0.86, 0.84, bw * 0.30, bh * 0.18, 0.24),
+                                (0.50, 0.88, bw * 0.34, bh * 0.16, 0.24),
+                                (0.14, 0.84, bw * 0.30, bh * 0.18, 0.24),
+                                (0.05, 0.44, bw * 0.20, bh * 0.46, 0.24),
+                            ]
+                        };
 
                         for (idx, (ux, uy, pw, ph, alpha)) in anchors.into_iter().enumerate() {
+                            if alpha <= 0.001 {
+                                continue;
+                            }
                             let col = ambient.pods[idx].opacity(alpha);
                             let cx_p = f32::from(bounds.left()) + ux * bw;
                             let cy_p = f32::from(bounds.top()) + uy * bh;
@@ -470,22 +507,34 @@ fn render_video_hero_stage(
                 .size_full(),
             ),
         )
-        // Video frame container — 100% sharp on Step 0, separate GPU blur overlay on Steps 1–3
+        // Video frame container — full 20px rounding & backing on sharp Step 0;
+        // completely transparent container on Steps 1–3 so bottom fades cleanly to alpha 0.
         .child(
             div()
                 .relative()
                 .size_full()
-                .rounded(px(20.0))
-                .bg(color(ONBOARDING_STAGE_BG))
+                .map(|d| {
+                    if show_blur_veil {
+                        d.rounded_t(px(20.0))
+                    } else {
+                        d.rounded(px(20.0)).bg(color(ONBOARDING_STAGE_BG))
+                    }
+                })
                 .overflow_hidden()
                 .flex()
                 .items_center()
                 .justify_center()
-                .map(|d| match frame {
+                .map(|d| match display_frame {
                     Some(render_img) => d.child(
                         img(render_img)
                             .size_full()
-                            .rounded(px(20.0))
+                            .map(|im| {
+                                if show_blur_veil {
+                                    im.rounded_t(px(20.0))
+                                } else {
+                                    im.rounded(px(20.0))
+                                }
+                            })
                             .object_fit(ObjectFit::Cover),
                     ),
                     None => d.child(
@@ -518,30 +567,6 @@ fn render_video_hero_stage(
                                     .child(icon("prism_logo", 28.0, color(ONBOARDING_MUTED))),
                             ),
                     ),
-                })
-                .when(show_blur_veil, |d| {
-                    if let Some(overlay_img) = blur_overlay {
-                        d.child(
-                            div()
-                                .absolute()
-                                .left_0()
-                                .right_0()
-                                .bottom_0()
-                                .h(px(overlay_h))
-                                .child(anim::fade_in(
-                                    ("onb-blur-veil", 1usize),
-                                    240,
-                                    div().size_full().child(
-                                        img(overlay_img)
-                                            .size_full()
-                                            .rounded_b(px(20.0))
-                                            .object_fit(ObjectFit::Fill),
-                                    ),
-                                )),
-                        )
-                    } else {
-                        d
-                    }
                 }),
         )
 }
@@ -581,15 +606,12 @@ fn render_welcome_body() -> Div {
 fn render_workspace_body(
     app: &PrismApp,
     state: &OnboardingState,
+    window_width: f32,
     window_height: f32,
     cx: &mut Context<PrismApp>,
 ) -> Div {
     let layouts = [
-        (
-            PreviewLayout::Segmented,
-            "Pages",
-            "Distinct page sheets.",
-        ),
+        (PreviewLayout::Segmented, "Pages", "Distinct page sheets."),
         (
             PreviewLayout::Continuous,
             "Continuous",
@@ -599,13 +621,14 @@ fn render_workspace_body(
 
     let page_size_idx = page_size_index(app.settings.default_page_size);
     let eng_idx = engine_index(app.settings.default_tex_engine);
-    let anim_seq = state.layout_anim_seq;
 
-    // Portrait cards (taller than wide), scaling gracefully on shorter windows while keeping h > w.
-    let card_h = (window_height - 650.0).clamp(186.0, 228.0);
-    let card_w = (card_h * 0.86).clamp(160.0, 196.0);
-    let vp_h = (card_h - 80.0).clamp(106.0, 148.0);
-    let sheet_w = (card_w * 0.54).clamp(88.0, 106.0);
+    // Wide card pair extending clearly beyond the `Page size` + `Engine` options row below,
+    // with minimal padding between the outer card border and the looping animation viewport.
+    let pair_w = (window_width - 120.0).clamp(500.0, 650.0);
+    let card_gap = 16.0_f32;
+    let card_w = (pair_w - card_gap) * 0.5;
+    let card_h = (window_height - 640.0).clamp(192.0, 238.0);
+    let vp_h = (card_h - 62.0).clamp(124.0, 176.0);
 
     let ps_cells = ["US Letter", "A4"]
         .into_iter()
@@ -685,7 +708,7 @@ fn render_workspace_body(
 
     div()
         .w_full()
-        .max_w(px(680.0))
+        .max_w(px(760.0))
         .flex()
         .flex_col()
         .items_center()
@@ -694,14 +717,15 @@ fn render_workspace_body(
             "Tailor your studio.",
             "Change anything anytime.",
         ))
-        // Larger portrait preview layout cards with animated Segmented / Continuous wireframes
+        // Wide preview layout cards with tight border-to-viewport padding and looping GPU animation
         .child(
             div()
+                .w(px(pair_w))
                 .flex()
                 .flex_row()
                 .items_center()
                 .justify_center()
-                .gap(px(18.0))
+                .gap(px(card_gap))
                 .children(layouts.into_iter().enumerate().map(|(idx, (layout, title, desc))| {
                     let active = app.settings.default_preview_layout == layout;
                     div()
@@ -709,7 +733,7 @@ fn render_workspace_body(
                         .w(px(card_w))
                         .h(px(card_h))
                         .flex_shrink_0()
-                        .p(px(12.0))
+                        .p(px(5.0))
                         .rounded(px(16.0))
                         .bg(color(if active {
                             N750
@@ -718,7 +742,7 @@ fn render_workspace_body(
                         }))
                         .border_1()
                         .border_color(if active {
-                            color_alpha(0xffffff42)
+                            color_alpha(0x0485f788)
                         } else {
                             color(ONBOARDING_CARD_BORDER)
                         })
@@ -737,14 +761,20 @@ fn render_workspace_body(
                         .flex()
                         .flex_col()
                         .justify_between()
-                        .child(render_animated_layout_wireframe(
-                            layout, active, anim_seq, vp_h, sheet_w,
+                        .child(render_looping_layout_wireframe(
+                            layout,
+                            active,
+                            vp_h,
+                            state.anim.clone(),
                         ))
                         .child(
                             div()
+                                .px(px(9.0))
+                                .pt(px(8.0))
+                                .pb(px(5.0))
                                 .flex()
                                 .flex_col()
-                                .gap(px(2.0))
+                                .gap(px(1.5))
                                 .child(
                                     div()
                                         .w_full()
@@ -833,144 +863,174 @@ fn render_workspace_body(
         )
 }
 
-fn onb_wireframe_bar(w: f32, active: bool) -> Div {
-    div()
-        .w(px(w))
-        .h(px(4.0))
-        .rounded(radius_pill())
-        .bg(color(if active { 0xd4d6da } else { 0x3b3e45 }))
-}
-
-/// Settings-matched portrait Segmented / Continuous wireframe artwork with smooth click animation.
-fn render_animated_layout_wireframe(
+/// Continuously looping 60fps GPU wireframe preview for `Pages` / `Continuous` cards.
+/// Active card highlights lines in brand cyan-blue (`#0485f7`); inactive card stays neutral gray.
+fn render_looping_layout_wireframe(
     layout: PreviewLayout,
     active: bool,
-    anim_seq: u64,
     vp_h: f32,
-    sheet_w: f32,
+    anim_state: Rc<RefCell<OnboardingAnimState>>,
 ) -> Div {
-    let sheet_bg = color(if active { 0x202226 } else { 0x16171a });
-    let sheet_border = if active {
-        color_alpha(0xffffff4a)
-    } else {
-        color_alpha(0xffffff18)
-    };
-
-    let viewport = div()
+    div()
         .w_full()
         .h(px(vp_h))
-        .rounded(px(10.0))
+        .rounded(px(11.0))
         .bg(color(0x101113))
         .border_1()
-        .border_color(color_alpha(0xffffff10))
+        .border_color(if active {
+            color_alpha(0x0485f738)
+        } else {
+            color_alpha(0xffffff10)
+        })
         .overflow_hidden()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_start()
-        .pt(px(12.0));
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, (), window, _| {
+                    let phase = anim_state.borrow().phase;
+                    let bw = f32::from(bounds.size.width);
+                    let bh = f32::from(bounds.size.height);
+                    if bw < 24.0 || bh < 24.0 {
+                        return;
+                    }
 
-    match layout {
-        PreviewLayout::Segmented => {
-            let content = div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(9.0))
-                .child(
-                    div()
-                        .w(px(sheet_w))
-                        .h(px((vp_h * 0.56).max(60.0)))
-                        .flex_shrink_0()
-                        .rounded(px(5.0))
-                        .bg(sheet_bg)
-                        .border_1()
-                        .border_color(sheet_border)
-                        .p(px(9.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.5))
-                        .child(onb_wireframe_bar(sheet_w * 0.48, active))
-                        .child(onb_wireframe_bar(sheet_w * 0.78, active))
-                        .child(onb_wireframe_bar(sheet_w * 0.68, active))
-                        .child(onb_wireframe_bar(sheet_w * 0.74, active))
-                        .child(onb_wireframe_bar(sheet_w * 0.54, active)),
-                )
-                .child(
-                    div()
-                        .w(px(sheet_w))
-                        .h(px((vp_h * 0.42).max(46.0)))
-                        .flex_shrink_0()
-                        .rounded(px(5.0))
-                        .bg(sheet_bg)
-                        .border_1()
-                        .border_color(sheet_border)
-                        .p(px(9.0))
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.5))
-                        .child(onb_wireframe_bar(sheet_w * 0.74, active))
-                        .child(onb_wireframe_bar(sheet_w * 0.58, active))
-                        .child(onb_wireframe_bar(sheet_w * 0.66, active)),
-                );
+                    let sheet_bg = color(if active { 0x0f1a29 } else { 0x16171a });
+                    let sheet_border = if active {
+                        color_alpha(0x0485f766)
+                    } else {
+                        color_alpha(0xffffff18)
+                    };
+                    let lead_bar = color(if active { 0x3aa0ff } else { 0x4b4f58 });
+                    let body_bar = color(if active { BRAND_BLUE } else { 0x3b3e45 });
+                    let sub_bar = if active {
+                        color_alpha(0x0485f7b8)
+                    } else {
+                        color_alpha(0x3b3e45cc)
+                    };
 
-            if active {
-                viewport.child(
-                    content.with_animation(
-                        ("onb-wf-seg", anim_seq),
-                        Animation::new(Duration::from_millis(340)).with_easing(ease_out_quint()),
-                        |this, t| {
-                            let gap_px = 2.0 + 7.0 * t;
-                            let lift_px = 7.0 * (1.0 - t);
-                            this.gap(px(gap_px)).mt(px(lift_px))
-                        },
-                    ),
-                )
-            } else {
-                viewport.child(content)
-            }
-        }
-        PreviewLayout::Continuous => {
-            let sheet = div()
-                .w(px(sheet_w))
-                .h(px(vp_h))
-                .flex_shrink_0()
-                .rounded_t(px(5.0))
-                .bg(sheet_bg)
-                .border_t_1()
-                .border_l_1()
-                .border_r_1()
-                .border_color(sheet_border)
-                .p(px(9.0))
-                .flex()
-                .flex_col()
-                .gap(px(7.5))
-                .child(onb_wireframe_bar(sheet_w * 0.48, active))
-                .child(onb_wireframe_bar(sheet_w * 0.78, active))
-                .child(onb_wireframe_bar(sheet_w * 0.66, active))
-                .child(onb_wireframe_bar(sheet_w * 0.76, active))
-                .child(onb_wireframe_bar(sheet_w * 0.56, active))
-                .child(onb_wireframe_bar(sheet_w * 0.78, active))
-                .child(onb_wireframe_bar(sheet_w * 0.62, active))
-                .child(onb_wireframe_bar(sheet_w * 0.72, active));
+                    let sheet_w = (bw * 0.62).clamp(110.0, 210.0);
+                    let sheet_x = f32::from(bounds.left()) + (bw - sheet_w) * 0.5;
+                    let top_edge = f32::from(bounds.top());
+                    let inner_pad = 12.0_f32;
+                    let content_w = (sheet_w - inner_pad * 2.0).max(20.0);
 
-            if active {
-                viewport.child(
-                    sheet.with_animation(
-                        ("onb-wf-cont", anim_seq),
-                        Animation::new(Duration::from_millis(340)).with_easing(ease_out_quint()),
-                        |this, t| {
-                            let slide_y = -8.0 * (1.0 - t);
-                            this.mt(px(slide_y)).opacity(0.82 + 0.18 * t)
-                        },
-                    ),
-                )
-            } else {
-                viewport.child(sheet)
-            }
-        }
-    }
+                    window.with_content_mask(Some(ContentMask { bounds }), |window| match layout {
+                        PreviewLayout::Segmented => {
+                            const SHEET_H: f32 = 84.0;
+                            const GAP: f32 = 12.0;
+                            const PITCH: f32 = SHEET_H + GAP;
+                            let speed = if active { 26.0 } else { 14.0 };
+                            let scroll = (phase * speed).rem_euclid(PITCH);
+
+                            for copy in -1..=3 {
+                                let sy = top_edge + (copy as f32) * PITCH - scroll;
+                                if sy + SHEET_H < top_edge - 2.0 || sy > top_edge + bh + 2.0 {
+                                    continue;
+                                }
+                                window.paint_quad(quad(
+                                    Bounds::new(
+                                        point(px(sheet_x), px(sy)),
+                                        size(px(sheet_w), px(SHEET_H)),
+                                    ),
+                                    Corners::all(px(6.0)),
+                                    sheet_bg,
+                                    Edges::all(px(1.0)),
+                                    sheet_border,
+                                    BorderStyle::Solid,
+                                ));
+                                let rows: [(f32, f32, u8); 5] = [
+                                    (0.46, 12.0, 0),
+                                    (0.84, 24.0, 1),
+                                    (0.72, 36.0, 1),
+                                    (0.80, 48.0, 2),
+                                    (0.56, 60.0, 2),
+                                ];
+                                for (frac, ry, kind) in rows {
+                                    let bar_col = match kind {
+                                        0 => lead_bar,
+                                        1 => body_bar,
+                                        _ => sub_bar,
+                                    };
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(px(sheet_x + inner_pad), px(sy + ry)),
+                                            size(px(content_w * frac), px(4.5)),
+                                        ),
+                                        Corners::all(px(2.5)),
+                                        bar_col,
+                                        Edges::all(px(0.0)),
+                                        transparent_black(),
+                                        BorderStyle::Solid,
+                                    ));
+                                }
+                            }
+                        }
+                        PreviewLayout::Continuous => {
+                            // Unbroken vertical document column with seamlessly looping text lines
+                            window.paint_quad(quad(
+                                Bounds::new(
+                                    point(px(sheet_x), px(top_edge - 6.0)),
+                                    size(px(sheet_w), px(bh + 12.0)),
+                                ),
+                                Corners::all(px(0.0)),
+                                sheet_bg,
+                                Edges {
+                                    top: px(0.0),
+                                    right: px(1.0),
+                                    bottom: px(0.0),
+                                    left: px(1.0),
+                                },
+                                sheet_border,
+                                BorderStyle::Solid,
+                            ));
+
+                            let pattern: [(f32, f32, u8); 10] = [
+                                (0.48, 0.0, 0),
+                                (0.86, 12.0, 1),
+                                (0.76, 24.0, 1),
+                                (0.82, 36.0, 2),
+                                (0.58, 48.0, 2),
+                                (0.42, 68.0, 0),
+                                (0.84, 80.0, 1),
+                                (0.68, 92.0, 1),
+                                (0.80, 104.0, 2),
+                                (0.52, 116.0, 2),
+                            ];
+                            const BLOCK_H: f32 = 136.0;
+                            let speed = if active { 26.0 } else { 14.0 };
+                            let scroll = (phase * speed).rem_euclid(BLOCK_H);
+
+                            for copy in -1..=2 {
+                                let base_y = top_edge + (copy as f32) * BLOCK_H - scroll;
+                                for (frac, ry, kind) in pattern {
+                                    let y = base_y + ry;
+                                    if y + 5.0 < top_edge - 2.0 || y > top_edge + bh + 2.0 {
+                                        continue;
+                                    }
+                                    let bar_col = match kind {
+                                        0 => lead_bar,
+                                        1 => body_bar,
+                                        _ => sub_bar,
+                                    };
+                                    window.paint_quad(quad(
+                                        Bounds::new(
+                                            point(px(sheet_x + inner_pad), px(y)),
+                                            size(px(content_w * frac), px(4.5)),
+                                        ),
+                                        Corners::all(px(2.5)),
+                                        bar_col,
+                                        Edges::all(px(0.0)),
+                                        transparent_black(),
+                                        BorderStyle::Solid,
+                                    ));
+                                }
+                            }
+                        }
+                    });
+                },
+            )
+            .size_full(),
+        )
 }
 
 // =============================================================================
@@ -1410,7 +1470,7 @@ fn render_two_tone_heading(primary: &'static str, secondary: &'static str) -> Di
         .flex()
         .flex_col()
         .items_center()
-        .gap(px(2.0))
+        .gap(px(0.0))
         .child(
             MorphingText::new("onb-h1-primary", primary)
                 .font_size(H1_FONT_SIZE_PX)
@@ -1433,7 +1493,7 @@ fn render_two_tone_heading(primary: &'static str, secondary: &'static str) -> Di
         )
 }
 
-/// Monochrome black & white selection checkmark circle.
+/// Brand cyan-blue selection checkmark circle.
 fn render_check_circle(active: bool) -> Div {
     div()
         .size(px(18.0))
@@ -1441,19 +1501,19 @@ fn render_check_circle(active: bool) -> Div {
         .rounded_full()
         .border_1()
         .border_color(if active {
-            color(N50)
+            color(BRAND_BLUE)
         } else {
             color(ONBOARDING_CARD_BORDER)
         })
         .bg(if active {
-            color(N50)
+            color(BRAND_BLUE)
         } else {
             color_alpha(0x00000000)
         })
         .flex()
         .items_center()
         .justify_center()
-        .when(active, |d| d.child(icon("check", 11.0, color(N900))))
+        .when(active, |d| d.child(icon("check", 11.0, color(N50))))
 }
 
 fn render_animated_dots(
@@ -1496,10 +1556,10 @@ fn render_animated_dots(
                             + (f32::from(bounds.size.width) - drawn_total) * 0.5;
                         for (i, w) in weights.into_iter().enumerate() {
                             let closeness = (1.0 - (i as f32 - pos).abs()).clamp(0.0, 1.0);
-                            // Smooth monochrome-to-white blend (active dot crisp white, inactive muted)
-                            let r = 0.46 + (0.98 - 0.46) * closeness;
-                            let g = 0.48 + (0.98 - 0.48) * closeness;
-                            let b = 0.52 + (0.98 - 0.52) * closeness;
+                            // Smooth neutral-to-brand-blue blend (`#0485f7` = 0.016, 0.522, 0.969)
+                            let r = 0.46 + (0.016 - 0.46) * closeness;
+                            let g = 0.48 + (0.522 - 0.48) * closeness;
+                            let b = 0.52 + (0.969 - 0.52) * closeness;
                             let a = 0.34 + (1.0 - 0.34) * closeness;
                             window.paint_quad(gpui::quad(
                                 Bounds::new(point(px(x), px(cy - DOT_H * 0.5)), size(px(w), px(DOT_H))),
@@ -1690,7 +1750,7 @@ mod tests {
         let mut st = OnboardingAnimState::default();
         let mut t = st.start;
         for _ in 0..120 {
-            t += Duration::from_millis(16);
+            t += std::time::Duration::from_millis(16);
             let _ = st.step_frame(t, 2);
         }
         assert!((st.dot_spring.pos - 2.0).abs() < 0.01);

@@ -63,10 +63,14 @@ pub const BORDER_CODE: u32 = N800;
 pub const BORDER_DIVIDER: u32 = N700;
 pub const BORDER_INPUT: u32 = N600;
 
-// Tools pill button (brand deep navy + cyan)
-pub const TOOLS_BG: u32 = 0x001348;
-pub const TOOLS_BG_HOVER: u32 = 0x092a74;
-pub const TOOLS_TEXT: u32 = 0xade8f0;
+// Primary brand blue (Recordly / Folio signature electric blue)
+pub const BRAND_BLUE: u32 = 0x0485f7;
+pub const BRAND_BLUE_HOVER: u32 = 0x1e96ff;
+
+// Tools pill button (brand deep blue + bright cyan-blue text)
+pub const TOOLS_BG: u32 = 0x082a54;
+pub const TOOLS_BG_HOVER: u32 = 0x0d3b75;
+pub const TOOLS_TEXT: u32 = 0x67b8ff;
 
 // Text colors
 pub const TEXT_PRIMARY: u32 = N50;
@@ -102,7 +106,7 @@ pub const AI_POPOVER_BG: u32 = 0x17181c;
 pub const AI_CODE_BG: u32 = 0x111215;
 pub const AI_CODE_HEADER_BG: u32 = 0x191b20;
 pub const AI_INLINE_CODE_BG: u32 = 0x25272e;
-pub const AI_ACCENT_BLUE: u32 = 0x5ea2ff;
+pub const AI_ACCENT_BLUE: u32 = BRAND_BLUE;
 pub const AI_ACCENT_FAST: u32 = 0x34d399;
 #[allow(dead_code)]
 pub const AI_ACCENT_REASON: u32 = 0xa78bfa;
@@ -114,13 +118,10 @@ pub const AI_DOCK_TRAY_HOVER: u32 = N700;
 pub const AI_DOCK_CARD_BG: u32 = 0x282a2d;
 pub const AI_DOCK_CARD_BG_FOCUSED: u32 = 0x2b2e33;
 pub const AI_DOCK_CARD_BORDER: u32 = N600;
-pub const AI_DOCK_CARD_BORDER_FOCUSED: u32 = 0x1e4c7a;
+pub const AI_DOCK_CARD_BORDER_FOCUSED: u32 = BRAND_BLUE;
 pub const AI_DOCK_GHOST_HOVER: u32 = 0x35383d;
-pub const AI_DOCK_SEND_IDLE_BG: u32 = TOOLS_BG_HOVER;
-pub const AI_DOCK_SEND_IDLE_HOVER: u32 = 0x103b96;
-pub const AI_DOCK_SEND_READY_BG: u32 = TOOLS_TEXT;
-pub const AI_DOCK_SEND_READY_HOVER: u32 = 0xc6f1f7;
-pub const AI_DOCK_SEND_READY_FG: u32 = TOOLS_BG;
+pub const AI_DOCK_SEND_IDLE_BG: u32 = 0x0b396c;
+pub const AI_DOCK_SEND_READY_HOVER: u32 = BRAND_BLUE_HOVER;
 
 // Folio onboarding palette (neutral brand black/dark surfaces + Recordly electric blue CTA)
 pub const ONBOARDING_BG: u32 = BG_APP;
@@ -128,8 +129,8 @@ pub const ONBOARDING_STAGE_BG: u32 = 0x101113;
 pub const ONBOARDING_CARD_BG: u32 = N800;
 pub const ONBOARDING_CARD_HOVER: u32 = N750;
 pub const ONBOARDING_CARD_BORDER: u32 = N700;
-pub const ONBOARDING_ACCENT: u32 = 0x0485f7;
-pub const ONBOARDING_ACCENT_HOVER: u32 = 0x1e96ff;
+pub const ONBOARDING_ACCENT: u32 = BRAND_BLUE;
+pub const ONBOARDING_ACCENT_HOVER: u32 = BRAND_BLUE_HOVER;
 pub const ONBOARDING_MUTED: u32 = N400;
 
 pub fn provider_accent_color(provider: crate::models::AiProvider) -> u32 {

@@ -1,4 +1,4 @@
-use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, WindowControlArea, div, prelude::*, px};
+use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, WindowControlArea, canvas, div, prelude::*, px};
 
 use crate::ui::anim;
 use crate::app::{ActiveMenu, ActiveModal, PrismApp};
@@ -6,7 +6,9 @@ use crate::ui::assets::icon;
 use crate::components::settings_panel::SettingsTab;
 use crate::models::{ProjectSummary, SortField, ViewMode, format_relative_time};
 use crate::ui::smooth_scroll::smooth_scroll_y;
-use crate::ui::squircle::{SquircleButtonStyle, render_squircle_segmented_track};
+use crate::ui::squircle::{
+    SquircleButtonStyle, paint_squircle_button_styled, render_squircle_segmented_track,
+};
 use crate::ui::theme::{
     BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N700, N900,
     TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, menu_shadow, radius_pill,
@@ -242,20 +244,19 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                         )
                                         .child(icon("chevron_down", 13.0, color(TEXT_SECONDARY))),
                                 )
-                                // + New white pill CTA
+                                // + New brand-blue GPU squircle CTA
                                 .child(
                                     div()
                                         .id("dash-new-btn")
+                                        .relative()
                                         .h(px(36.0))
                                         .px(px(14.0))
-                                        .rounded(radius_pill())
-                                        .bg(color(N50))
                                         .flex()
                                         .flex_row()
                                         .items_center()
                                         .gap(px(6.0))
                                         .cursor_pointer()
-                                        .hover(|s| s.bg(color(N150)))
+                                        .hover(|s| s.opacity(0.92))
                                         .active(|s| s.opacity(0.78))
                                         .on_mouse_down(
                                             MouseButton::Left,
@@ -264,15 +265,43 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                                 this.toggle_menu(ActiveMenu::DashboardNew, cx);
                                             }),
                                         )
-                                        .child(icon("plus", 14.0, color(N900)))
+                                        .child(
+                                            div().absolute().inset_0().child(
+                                                canvas(
+                                                    |_, _, _| {},
+                                                    |bounds, (), window, _| {
+                                                        paint_squircle_button_styled(
+                                                            window,
+                                                            bounds,
+                                                            SquircleButtonStyle::primary(false),
+                                                        );
+                                                    },
+                                                )
+                                                .size_full(),
+                                            ),
+                                        )
                                         .child(
                                             div()
+                                                .relative()
+                                                .flex()
+                                                .items_center()
+                                                .child(icon("plus", 14.0, color(N50))),
+                                        )
+                                        .child(
+                                            div()
+                                                .relative()
                                                 .text_size(px(13.0))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(color(N900))
+                                                .text_color(color(N50))
                                                 .child("New"),
                                         )
-                                        .child(icon("chevron_down", 13.0, color(N900))),
+                                        .child(
+                                            div()
+                                                .relative()
+                                                .flex()
+                                                .items_center()
+                                                .child(icon("chevron_down", 13.0, color(N50))),
+                                        ),
                                 ),
                         ),
                 )

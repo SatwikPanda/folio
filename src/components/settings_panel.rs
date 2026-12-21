@@ -12,8 +12,8 @@ use crate::ui::morph_text::MorphingText;
 use crate::ui::smooth_scroll::smooth_scroll_y;
 use crate::ui::squircle::{SquircleButtonStyle, render_squircle_segmented_track};
 use crate::ui::theme::{
-    ACCENT_ERROR, ACCENT_SUCCESS, ACCENT_WARNING, N50, N150, TEXT_PRIMARY, TEXT_SECONDARY,
-    TEXT_TERTIARY, color, color_alpha, menu_shadow, radius_pill,
+    ACCENT_ERROR, ACCENT_SUCCESS, ACCENT_WARNING, BRAND_BLUE, N50, N150, TEXT_PRIMARY,
+    TEXT_SECONDARY, TEXT_TERTIARY, color, color_alpha, menu_shadow, radius_pill,
 };
 
 const RAIL_BG: u32 = 0x141518;
@@ -28,8 +28,8 @@ const NAV_HOVER_BG: u32 = 0x1c1e23;
 const SEGMENT_TRACK_BG: u32 = 0x16181c;
 const SEGMENT_ACTIVE_BG: u32 = 0x2d313b;
 const SETTINGS_SEG_TRACK_BG: u32 = 0x08090b;
-const CARD_ACTIVE_BG: u32 = 0x0f1829;
-const CARD_ACTIVE_BORDER: u32 = 0x2c4a7a;
+const CARD_ACTIVE_BG: u32 = 0x0c1b2e;
+const CARD_ACTIVE_BORDER: u32 = BRAND_BLUE;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SettingsTab {
@@ -424,11 +424,11 @@ fn wireframe_bar(width: f32, active: bool) -> Div {
         .w(px(width))
         .h(px(3.0))
         .rounded(radius_pill())
-        .bg(color(if active { 0x4b6fa8 } else { 0x353945 }))
+        .bg(color(if active { BRAND_BLUE } else { 0x353945 }))
 }
 
 fn render_layout_wireframe(layout: PreviewLayout, active: bool) -> Div {
-    let sheet_bg = color(if active { 0x162238 } else { 0x17191f });
+    let sheet_bg = color(if active { 0x0e1d30 } else { 0x17191f });
     let sheet_border = color(if active {
         CARD_ACTIVE_BORDER
     } else {
