@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -28,26 +28,66 @@ impl Default for VideoAmbientColors {
     }
 }
 
-/// Resolves `assets/videos/local-prism-launch.mp4` across dev and packaged layouts.
-pub fn resolve_onboarding_video_path() -> Option<PathBuf> {
-    let rel = "assets/videos/local-prism-launch.mp4";
-    if let Ok(exe) = std::env::current_exe()
-        && let Some(dir) = exe.parent()
+pub const LAUNCH_VIDEO_FILE: &str = "local-prism-launch.mp4";
+pub const PAGES_VIDEO_FILE: &str = "folio-pages-onboarding.mp4";
+
+/// Normalizes a filesystem path for Windows Media Foundation `MFCreateSourceReaderFromURL`:
+/// strips any extended-length `\\?\` prefix and ensures native backslash separators on Windows.
+pub fn normalize_windows_media_path(path: &Path) -> PathBuf {
+    #[cfg(target_os = "windows")]
     {
-        let beside_exe = dir.join(rel);
-        if beside_exe.exists() {
-            return Some(beside_exe);
-        }
+        let raw = path.to_string_lossy();
+        let stripped = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+        PathBuf::from(stripped.replace('/', r"\"))
     }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(rel);
-    if manifest.exists() {
-        return Some(manifest);
+    #[cfg(not(target_os = "windows"))]
+    {
+        path.to_path_buf()
     }
-    let cwd = PathBuf::from(rel);
-    if cwd.exists() {
-        return Some(cwd);
+}
+
+/// Resolves an onboarding video file across installed, portable, dev workspace, and LocalAppData layouts.
+pub fn resolve_video_path_with_exe_dir(exe_dir: Option<&Path>, filename: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::with_capacity(5);
+    if let Some(dir) = exe_dir {
+        candidates.push(dir.join("assets").join("videos").join(filename));
+        candidates.push(dir.join("videos").join(filename));
     }
-    None
+    candidates.push(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("assets")
+            .join("videos")
+            .join(filename),
+    );
+    candidates.push(PathBuf::from("assets").join("videos").join(filename));
+    if let Some(local_dir) = dirs::data_local_dir() {
+        candidates.push(
+            local_dir
+                .join("prism-local")
+                .join("assets")
+                .join("videos")
+                .join(filename),
+        );
+    }
+
+    candidates
+        .into_iter()
+        .find(|p| p.is_file())
+        .map(|p| normalize_windows_media_path(&p))
+}
+
+/// Resolves an onboarding video filename relative to the running executable and fallbacks.
+pub fn resolve_video_path(filename: &str) -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    resolve_video_path_with_exe_dir(exe_dir.as_deref(), filename)
+}
+
+/// Resolves `assets/videos/local-prism-launch.mp4` across dev and packaged layouts.
+#[cfg(test)]
+pub fn resolve_onboarding_video_path() -> Option<PathBuf> {
+    resolve_video_path(LAUNCH_VIDEO_FILE)
 }
 
 /// Fast 2×2 box-filter downscale of a BGRA buffer (writes opaque alpha = 255).
@@ -307,9 +347,9 @@ pub struct VideoPlayer {
 }
 
 impl VideoPlayer {
-    /// Starts decoding `assets/videos/local-prism-launch.mp4` in a looping background thread.
-    pub fn start_onboarding_video() -> Option<Self> {
-        let path = resolve_onboarding_video_path()?;
+    /// Starts decoding the requested onboarding video filename (falling back to the launch video).
+    pub fn start_onboarding_video_named(filename: &str) -> Option<Self> {
+        let path = resolve_video_path(filename).or_else(|| resolve_video_path(LAUNCH_VIDEO_FILE))?;
         Self::start_path(path)
     }
 
@@ -728,7 +768,8 @@ mod win32_mf {
             let _ = attr_set_uint32(attr_ptr, &MF_SOURCE_READER_ENABLE_VIDEO_PROCESSING, 1);
         }
 
-        let wide_url: Vec<u16> = path
+        let normalized_path = super::normalize_windows_media_path(path);
+        let wide_url: Vec<u16> = normalized_path
             .as_os_str()
             .encode_wide()
             .chain(std::iter::once(0))
@@ -738,7 +779,7 @@ mod win32_mf {
         if hr < 0 || reader_ptr.is_null() {
             return Err(format!(
                 "MFCreateSourceReaderFromURL({}) failed: 0x{hr:08x}",
-                path.display()
+                normalized_path.display()
             ));
         }
         let _reader_guard = ComGuard(reader_ptr);
@@ -913,7 +954,36 @@ mod tests {
         let path = resolve_onboarding_video_path();
         assert!(path.is_some(), "expected local-prism-launch.mp4 to exist");
         let p = path.unwrap();
-        assert!(p.ends_with("local-prism-launch.mp4"));
+        assert!(p.ends_with(LAUNCH_VIDEO_FILE));
+    }
+
+    #[test]
+    fn resolves_folio_pages_onboarding_video_in_workspace() {
+        let path = resolve_video_path(PAGES_VIDEO_FILE);
+        assert!(path.is_some(), "expected folio-pages-onboarding.mp4 to exist");
+        let p = path.unwrap();
+        assert!(p.ends_with(PAGES_VIDEO_FILE));
+    }
+
+    #[test]
+    fn resolve_video_path_prefers_installed_beside_exe_over_manifest() {
+        let tmp = std::env::temp_dir().join(format!("folio_vid_test_{}", std::process::id()));
+        let vid_dir = tmp.join("assets").join("videos");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&vid_dir).expect("create temp vid dir");
+        let fake_mp4 = vid_dir.join(PAGES_VIDEO_FILE);
+        std::fs::write(&fake_mp4, b"fake").expect("write temp mp4");
+
+        let resolved =
+            resolve_video_path_with_exe_dir(Some(&tmp), PAGES_VIDEO_FILE).expect("should resolve");
+        assert_eq!(resolved, normalize_windows_media_path(&fake_mp4));
+        #[cfg(target_os = "windows")]
+        {
+            let s = resolved.to_string_lossy();
+            assert!(!s.contains('/'), "expected backslash path, got {s}");
+            assert!(!s.starts_with(r"\\?\"), "expected stripped prefix, got {s}");
+        }
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

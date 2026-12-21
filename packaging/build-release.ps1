@@ -143,6 +143,19 @@ try {
     Copy-Item -LiteralPath $exeSrc -Destination (Join-Path $stageDir "prism-local.exe") -Force
     Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination (Join-Path $stageDir "README.md") -Force
 
+    $videosSrc = Join-Path $Root "assets\videos"
+    if (Test-Path -LiteralPath $videosSrc) {
+        $mp4Files = Get-ChildItem -LiteralPath $videosSrc -Filter "*.mp4" -File -ErrorAction SilentlyContinue
+        if ($mp4Files) {
+            $videosStage = Join-Path $stageDir "assets\videos"
+            New-Item -ItemType Directory -Path $videosStage -Force | Out-Null
+            foreach ($mp4 in $mp4Files) {
+                Copy-Item -LiteralPath $mp4.FullName -Destination (Join-Path $videosStage $mp4.Name) -Force
+            }
+            Write-Host "Bundling $($mp4Files.Count) onboarding video(s) into portable zip..." -ForegroundColor Cyan
+        }
+    }
+
     $eloquentSrc = Join-Path $Root "runtime\eloquent"
     if (Test-Path -LiteralPath $eloquentSrc) {
         Write-Host "Bundling Eloquent offline GPU runtime from $eloquentSrc..." -ForegroundColor Cyan
@@ -152,7 +165,7 @@ try {
 
     $zipName = "prism-local-$Tag-windows-x86_64.zip"
     $zipPath = Join-Path $distDir $zipName
-    Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -Force
+    Compress-Archive -Path "$stageDir\*" -DestinationPath $zipPath -CompressionLevel Fastest -Force
     Remove-Item -LiteralPath $stageDir -Recurse -Force
 
     $checksums = @()

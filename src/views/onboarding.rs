@@ -13,7 +13,9 @@ use crate::app::PrismApp;
 use crate::components::ai_dock::{AiGlowAnimState, AiGlowMode, render_ai_bottom_glow};
 use crate::components::text_input::TextInput;
 use crate::models::{AiProvider, AppSettings, PageSize, PreviewLayout, TexEngine};
-use crate::render::video_player::{VideoAmbientColors, VideoPlayer};
+use crate::render::video_player::{
+    LAUNCH_VIDEO_FILE, PAGES_VIDEO_FILE, VideoAmbientColors, VideoPlayer,
+};
 use crate::ui::anim;
 use crate::ui::assets::{folio_logo_image, icon, provider_color_image};
 use crate::ui::morph_text::MorphingText;
@@ -87,6 +89,13 @@ impl OnboardingStep {
             Self::Ready => Some(Self::AiSetup),
         }
     }
+
+    pub fn video_filename(self) -> &'static str {
+        match self {
+            Self::Workspace => PAGES_VIDEO_FILE,
+            _ => LAUNCH_VIDEO_FILE,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -156,6 +165,7 @@ pub struct OnboardingState {
     pub anim: Rc<RefCell<OnboardingAnimState>>,
     pub ready_glow: Rc<RefCell<AiGlowAnimState>>,
     pub video: Option<VideoPlayer>,
+    pub active_video_name: &'static str,
     pub current_frame: Option<Arc<RenderImage>>,
     pub current_blurred_frame: Option<Arc<RenderImage>>,
     pub ambient_colors: VideoAmbientColors,
@@ -179,11 +189,26 @@ impl OnboardingState {
             cta_hovered: false,
             anim: Rc::new(RefCell::new(OnboardingAnimState::default())),
             ready_glow: Rc::new(RefCell::new(AiGlowAnimState::default())),
-            video: VideoPlayer::start_onboarding_video(),
+            video: VideoPlayer::start_onboarding_video_named(OnboardingStep::Welcome.video_filename()),
+            active_video_name: OnboardingStep::Welcome.video_filename(),
             current_frame: None,
             current_blurred_frame: None,
             ambient_colors: VideoAmbientColors::default(),
         }
+    }
+
+    pub fn switch_video_if_needed(
+        &mut self,
+        next_step: OnboardingStep,
+        pending_drops: &mut Vec<Arc<RenderImage>>,
+    ) {
+        let wanted = next_step.video_filename();
+        if wanted == self.active_video_name {
+            return;
+        }
+        self.stop_video(pending_drops);
+        self.active_video_name = wanted;
+        self.video = VideoPlayer::start_onboarding_video_named(wanted);
     }
 
     pub fn poll_video_frame(&mut self, pending_drops: &mut Vec<Arc<RenderImage>>) {
@@ -1683,5 +1708,13 @@ mod tests {
             let _ = st.step_frame(t, 2);
         }
         assert!((st.dot_spring.pos - 2.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn onboarding_step_selects_pages_video_on_second_step() {
+        assert_eq!(OnboardingStep::Welcome.video_filename(), LAUNCH_VIDEO_FILE);
+        assert_eq!(OnboardingStep::Workspace.video_filename(), PAGES_VIDEO_FILE);
+        assert_eq!(OnboardingStep::AiSetup.video_filename(), LAUNCH_VIDEO_FILE);
+        assert_eq!(OnboardingStep::Ready.video_filename(), LAUNCH_VIDEO_FILE);
     }
 }

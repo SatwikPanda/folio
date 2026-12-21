@@ -17,7 +17,8 @@ All binary/vector assets bundled into `prism-local.exe` at compile time.
   - AI provider icons: monochrome SVGs (`provider_*.svg`) and color PNG badges (`provider_*_color.png` for Gemini, OpenAI, Anthropic, Ollama).
   - `logo/`: Folio logomark master (`logo-mark@3x.png`, 2567×2567 transparent ARGB) and premultiplied-alpha mip PNGs (`logo-mark-32.png`, `logo-mark-64.png`, `logo-mark-128.png`, `logo-mark-256.png`) embedded via `src/ui/assets.rs::folio_logo_image`. Multi-size Windows `prism_logo.ico` (`16, 24, 32, 48, 64, 128, 256` px) is generated from this master.
 - **`videos/`**:
-  - `local-prism-launch.mp4`: 1920×1200 60fps H.264 onboarding launch showcase video decoded natively via Windows Media Foundation (`src/render/video_player.rs`).
+  - `local-prism-launch.mp4`: 1920×1200 60fps H.264 onboarding launch showcase video (Steps 1, 3, 4) decoded natively via Windows Media Foundation (`src/render/video_player.rs`).
+  - `folio-pages-onboarding.mp4`: Step 2 (`Workspace`) onboarding video. Both MP4s are bundled into `{app}\assets\videos\` by `packaging/prism-local.iss` and `packaging/build-release.ps1`.
 
 ## Adding or Replacing Assets
 

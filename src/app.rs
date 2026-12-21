@@ -994,6 +994,7 @@ impl PrismApp {
             onb.direction = if next.index() >= current.index() { 1 } else { -1 };
             onb.step = next;
             onb.transition_seq = onb.transition_seq.wrapping_add(1);
+            onb.switch_video_if_needed(next, &mut self.pending_dropped_images);
         }
         cx.notify();
     }
