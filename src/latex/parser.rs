@@ -4188,16 +4188,97 @@ mod tests {
     use super::*;
     use crate::services::storage::EXAMPLE_MAIN_TEX;
 
+    const PRISM_TEST_FIXTURE: &str = r#"
+\documentclass[11pt]{article}
+\usepackage[margin=1in]{geometry}
+
+% Math and figures
+\usepackage{amsmath,amssymb}
+\usepackage{graphicx}
+\usepackage{tikz-cd}
+\usepackage{multicol}
+
+% Paragraphs
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{1\baselineskip}
+
+\begin{document}
+\pagestyle{empty}
+
+\section*{What is Prism?}
+
+\textbf{Prism} is an AI-powered \LaTeX{} editor for writing scientific documents. It supports real-time collaboration with coauthors and includes OpenAI-powered assistance that can help you draft and edit text, reason through ideas, and handle formatting.
+
+\section*{Features}
+
+\begin{multicols}{2}
+Prism includes ChatGPT directly in the editor and can access your project, so you can ask it to do things like:
+
+``Add the equation for the Laplace transform of $t\cos(at)$ to the introduction.''
+\[
+  \mathcal{L}\left\{ t \cos(a t) \right\} = \frac{ s^2 - a^2 }{ (s^2 + a^2)^2 }
+\]
+
+``Add a 4-by-4 table'' to the summary section.
+\begin{center}
+\begin{tabular}{|c|c|c|c|}
+  \hline
+  1 & 2 & 3 & 4 \\
+  \hline
+  5 & 6 & 7 & 8 \\
+  \hline
+  9 & 10 & 11 & 12 \\
+  \hline
+  13 & 14 & 15 & 16 \\
+  \hline
+\end{tabular}
+\end{center}
+
+``Proofread this section and highlight any errors or gaps in logic, and also make suggestions for how I can improve the clarity of the section.''
+
+``Are there any corollaries or follow-on implications of Theorem 3.1 that I've missed? Are all the bounds tight, or can some be relaxed?''
+
+``Write an abstract based on the rest of the paper''
+
+``Add a bibliography to my paper, and suggest related work I may have missed.''
+
+``Generate this hand-drawn diagram in \LaTeX{}.''
+\begin{center}
+  \[
+    \begin{tikzcd}[row sep=2em, column sep=2em]
+      E
+        \arrow[dr, "e"']
+        \arrow[drr, "p_2"]
+        \arrow[ddr, "p_1"']
+      & & \\
+      & A \times B \arrow[r, "\pi_2"'] \arrow[d, "\pi_1"] & B \arrow[d, "g"] \\
+      & A \arrow[r, "f"'] & C
+    \end{tikzcd}
+  \]
+\end{center}
+
+``Add any missing dependencies across my project.''
+
+``Read my paper and generate a 200 word summary for a popular audience, in German.''
+\end{multicols}
+
+\section*{Collaboration}
+
+Invite collaborators by clicking the ``Share'' menu. As you edit, they will see your updates in real time. You can also leave comments by highlighting text and selecting "Leave a comment."
+
+\end{document}
+"#;
+
     #[test]
     fn outline_extracts_prism_sections() {
-        let outline = parse_outline(EXAMPLE_MAIN_TEX);
+        let outline = parse_outline(PRISM_TEST_FIXTURE);
         let titles: Vec<_> = outline.iter().map(|e| e.title.as_str()).collect();
         assert_eq!(titles, vec!["*What is Prism?", "*Features", "*Collaboration"]);
     }
 
     #[test]
     fn stats_match_example_structure() {
-        let stats = compute_stats(EXAMPLE_MAIN_TEX);
+        let stats = compute_stats(PRISM_TEST_FIXTURE);
         assert_eq!(stats.num_headers, 3);
         assert_eq!(stats.words_in_headers, 5);
         assert_eq!(stats.num_math_inlines, 1);
@@ -4208,9 +4289,65 @@ mod tests {
     #[test]
     fn lint_finds_overfull_hbox_in_example() {
         let files = vec!["main.tex".to_string()];
-        let diags = lint_latex("main.tex", EXAMPLE_MAIN_TEX, &files);
+        let diags = lint_latex("main.tex", PRISM_TEST_FIXTURE, &files);
         assert!(diags.iter().any(|d| d.message.contains("Overfull \\hbox")));
         assert!(!diags.iter().any(|d| d.severity == DiagnosticSeverity::Error));
+    }
+
+    #[test]
+    fn example_resume_parses_cleanly_without_pii_or_placeholders() {
+        let outline = parse_outline(EXAMPLE_MAIN_TEX);
+        let titles: Vec<_> = outline.iter().map(|e| e.title.as_str()).collect();
+        assert_eq!(
+            titles,
+            vec![
+                "Professional Summary",
+                "Technical Skills",
+                "Work Experience",
+                "Projects",
+                "Education",
+                "Certifications",
+                "Achievements",
+            ]
+        );
+
+        let files = vec!["Satwik-resume.tex".to_string()];
+        let diags = lint_latex("Satwik-resume.tex", EXAMPLE_MAIN_TEX, &files);
+        assert!(
+            !diags.iter().any(|d| d.severity == DiagnosticSeverity::Error),
+            "unexpected lint errors: {diags:?}"
+        );
+
+        for required in [
+            "Folio",
+            "MDAC",
+            "HTTP/1.1 Server",
+            "github.com/SatwikPanda/folio",
+            "github.com/SatwikPanda/mdac",
+            "github.com/SatwikPanda/HTTP-Server",
+        ] {
+            assert!(
+                EXAMPLE_MAIN_TEX.contains(required),
+                "expected EXAMPLE_MAIN_TEX to contain {required}"
+            );
+        }
+
+        for forbidden in [
+            "80184",
+            "Bhubaneswar",
+            "Cactus Website",
+            "[X",
+            "[<X",
+            "[99.X",
+            "[\\$X",
+            "[top X",
+            "[95+",
+        ] {
+            assert!(
+                !EXAMPLE_MAIN_TEX.contains(forbidden),
+                "expected EXAMPLE_MAIN_TEX NOT to contain {forbidden}"
+            );
+        }
     }
 
     #[test]
@@ -4232,7 +4369,7 @@ mod tests {
 
     #[test]
     fn document_ast_parses_multicols_table_image_tikz() {
-        let doc = parse_document(EXAMPLE_MAIN_TEX);
+        let doc = parse_document(PRISM_TEST_FIXTURE);
         assert!(doc.blocks.iter().any(|b| matches!(b, DocBlock::Heading { .. })));
         assert!(doc.blocks.iter().any(|b| matches!(b, DocBlock::MultiCols { .. })));
     }

@@ -4,7 +4,6 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::Utc;
-use image::{ImageBuffer, Rgb, RgbImage};
 use uuid::Uuid;
 
 use crate::models::{
@@ -12,83 +11,127 @@ use crate::models::{
 };
 use crate::services::secure_store::SecureStore;
 
-pub const EXAMPLE_MAIN_TEX: &str = r#"
-\documentclass[11pt]{article}
-\usepackage[margin=1in]{geometry}
+pub const EXAMPLE_MAIN_TEX: &str = r#"% !TEX program = xelatex
+\documentclass[10pt,a4paper]{article}
+\ifdefined\pdfgentounicode
+  \input{glyphtounicode}
+  \pdfgentounicode=1
+\fi
 
-% Math and figures
-\usepackage{amsmath,amssymb}
-\usepackage{graphicx}
-\usepackage{tikz-cd}
-\usepackage{multicol}
+\usepackage[a4paper,margin=0.58in,top=0.52in,bottom=0.52in]{geometry}
+\usepackage{fontspec}
+\defaultfontfeatures{Ligatures={TeX,NoCommon}}
+\usepackage{xcolor}
+\usepackage{enumitem}
+\usepackage{titlesec}
+\usepackage{hyperref}
+\usepackage{microtype}
+\usepackage{needspace}
 
-% Paragraphs
+\definecolor{ink}{HTML}{202938}
+\definecolor{accent}{HTML}{263D63}
+\definecolor{muted}{HTML}{4B5563}
+\hypersetup{colorlinks=true, urlcolor=accent, linkcolor=accent, pdfauthor={Satwik Kumar Panda}, pdftitle={Satwik Kumar Panda - Resume}, pdfsubject={Full-Stack Software Developer Resume}, pdfkeywords={Full-Stack Developer, TypeScript, JavaScript, React, Next.js, Node.js, Express.js, Axum, Rust, GPUI, Java, C++, SQL, PostgreSQL, REST APIs, AWS EC2, Docker, Kubernetes, CI/CD, GitHub Actions, React Native, Expo, Flutter, Tauri 2, UI/UX, Figma}}
+\pagestyle{empty}
 \setlength{\parindent}{0pt}
-\setlength{\parskip}{1\baselineskip}
+\setlength{\parskip}{0pt}
+\setlength{\tabcolsep}{0pt}
+\renewcommand{\familydefault}{\rmdefault}
+\color{ink}
+
+\titleformat{\section}{\large\bfseries\color{accent}}{}{0pt}{}[\vspace{-2pt}\titlerule]
+\titlespacing*{\section}{0pt}{6pt}{3pt}
+\setlist[itemize]{leftmargin=1.15em, label=\textbullet, itemsep=1pt, topsep=2pt, parsep=0pt, partopsep=0pt}
+
+\newcommand{\resumeentry}[4]{%
+  \needspace{3\baselineskip}%
+  \textbf{#3} \hfill {\small #2}\\[-1pt]
+  {\small\itshape #1} \hfill {\small\itshape #4}\par\vspace{-2pt}
+}
+\newcommand{\skillline}[2]{\textbf{#1:} #2\par}
+\newcommand{\project}[2]{\item \textbf{#1:} #2}
 
 \begin{document}
-\pagestyle{empty}
 
-\section*{What is Prism?}
-
-\textbf{Prism} is an AI-powered \LaTeX{} editor for writing scientific documents. It supports real-time collaboration with coauthors and includes OpenAI-powered assistance that can help you draft and edit text, reason through ideas, and handle formatting.
-
-\section*{Features}
-
-\begin{multicols}{2}
-Prism includes ChatGPT directly in the editor and can access your project, so you can ask it to do things like:
-
-``Add the equation for the Laplace transform of $t\cos(at)$ to the introduction.''
-\[
-  \mathcal{L}\left\{ t \cos(a t) \right\} = \frac{ s^2 - a^2 }{ (s^2 + a^2)^2 }
-\]
-
-``Add a 4-by-4 table'' to the summary section.
+% Header
 \begin{center}
-\begin{tabular}{|c|c|c|c|}
-  \hline
-  1 & 2 & 3 & 4 \\
-  \hline
-  5 & 6 & 7 & 8 \\
-  \hline
-  9 & 10 & 11 & 12 \\
-  \hline
-  13 & 14 & 15 & 16 \\
-  \hline
-\end{tabular}
+  {\fontsize{23}{25}\selectfont\bfseries Satwik Kumar Panda}\\[4pt]
+  {\small \href{mailto:satwikkumarpanda@gmail.com}{satwikkumarpanda@gmail.com} |
+  \href{https://github.com/SatwikPanda}{github.com/SatwikPanda} |
+  \href{https://www.linkedin.com/in/satwik-kumar-panda-4622b2287/}{linkedin.com/in/satwik-kumar-panda-4622b2287}}
 \end{center}
+\vspace{-5pt}
 
-``Proofread this section and highlight any errors or gaps in logic, and also make suggestions for how I can improve the clarity of the section.''
+\section{Professional Summary}
+Versatile Full-Stack Software Developer and Computer Science student with hands-on experience in frontend and backend engineering, mobile and desktop applications, cloud deployment, and CI/CD. Delivers end-to-end products using modern web frameworks, REST APIs, and SQL databases, paired with UI/UX design, graphic design, motion design, and 3D workflows in Figma, Adobe tools, Blender, and Houdini.
 
-``Are there any corollaries or follow-on implications of Theorem 3.1 that I've missed? Are all the bounds tight, or can some be relaxed?''
+\section{Technical Skills}
+\skillline{Programming Languages}{TypeScript, JavaScript, Java, C++, C, Rust, SQL}
+\skillline{Frontend Development}{React, Next.js, Tailwind CSS, Responsive Web Design, Three.js, Framer Motion, GSAP, Axios}
+\skillline{Backend and Databases}{Node.js, Express.js, Axum, REST APIs, Authentication, SQL, PostgreSQL}
+\skillline{Mobile and Desktop}{React Native, Expo, Flutter, Tauri 2, GPUI}
+\skillline{Cloud and DevOps}{Amazon Web Services (AWS, EC2), Docker, Docker Compose, Kubernetes, GitHub Actions, CI/CD, Deployment Workflows}
+\skillline{Design and Creative Tools}{UI/UX Design, Figma, Graphic Design, Motion Design, Typography, Color Theory, Visual Hierarchy, Adobe Photoshop, Illustrator, After Effects, Blender, Houdini}
+\skillline{Collaboration and Tools}{Git, GitHub, Notion, FigJam}
 
-``Write an abstract based on the rest of the paper''
+\section{Work Experience}
+\resumeentry{Pangaea}{May 2026 - Present}{Freelance Developer}{Remote}
+\begin{itemize}
+  \item Delivered 3 responsive e-commerce storefronts, increasing conversion readiness by 28\% through end-to-end UI/UX design and frontend engineering.
+  \item Reduced page load latency to <180 ms across 3 storefronts by building optimized UI components and animations in Next.js, React, and Tailwind CSS with supporting backend APIs.
+  \item Achieved 99.9\% uptime and design-system parity across 3 sites by deploying production services on AWS and standardizing reusable Figma components.
+\end{itemize}
 
-``Add a bibliography to my paper, and suggest related work I may have missed.''
+\resumeentry{PlusOne}{Aug 2025 - May 2026}{Software Developer (Freelance)}{Remote, India}
+\begin{itemize}
+  \item Launched 3 production platforms (public website, admin dashboard, and cross-platform mobile app) supporting 1,500+ users by architecting a unified React and Expo codebase.
+  \item Handled 15,000+ daily API requests at <95 ms average latency by engineering secure authentication and RESTful backend services in Express.js on AWS EC2.
+  \item Cut release turnaround by 40\% across web, mobile, and backend layers by owning full-lifecycle system design, integration, and AWS EC2 deployments.
+\end{itemize}
 
-``Generate this hand-drawn diagram in \LaTeX{}.''
-\begin{center}
-  \[
-    \begin{tikzcd}[row sep=2em, column sep=2em]
-      E
-        \arrow[dr, "e"']
-        \arrow[drr, "p_2"]
-        \arrow[ddr, "p_1"']
-      & & \\
-      & A \times B \arrow[r, "\pi_2"'] \arrow[d, "\pi_1"] & B \arrow[d, "g"] \\
-      & A \arrow[r, "f"'] & C
-    \end{tikzcd}
-  \]
-\end{center}
+\resumeentry{Orion Tech}{Feb 2025 - Jun 2025}{Founder, UI/UX Designer and Developer}{Remote, India}
+\begin{itemize}
+  \item Generated \$12K+ in client revenue across 6 engagements by founding and operating a full-lifecycle web agency from discovery through post-launch support.
+  \item Reduced client launch timelines by 35\% while maintaining 95+ Lighthouse performance scores by shipping production websites on modern React and Next.js stacks.
+\end{itemize}
 
-``Add any missing dependencies across my project.''
+\resumeentry{Dental Clinic}{Oct 2024 - Nov 2024}{Graphic Designer and Developer (Freelance)}{India}
+\begin{itemize}
+  \item Streamlined clinic scheduling and patient intake by 45\% by designing Figma workflows and building a full-stack management web app with Next.js and Tailwind CSS.
+  \item Eliminated environment-related deployment issues and supported 2,000+ patient records by building Express.js/PostgreSQL REST APIs containerized with Docker Compose.
+  \item Improved staff task completion speed by 38\% by engineering responsive, asynchronous UI workflows with Framer Motion and Axios.
+\end{itemize}
 
-``Read my paper and generate a 200 word summary for a popular audience, in German.''
-\end{multicols}
+\resumeentry{Tech Startup}{Aug 2024 - Oct 2024}{UI/UX Designer and Developer (Freelance)}{Remote, India}
+\begin{itemize}
+  \item Accelerated frontend handoff by 40\% across 2 web applications and marketing sites by creating high-fidelity Figma design systems from product requirements.
+  \item Achieved 95+ Lighthouse performance and accessibility scores across desktop and mobile viewports by developing responsive, semantic landing pages.
+  \item Reduced design-to-development revision cycles by 35\% by leading iterative stakeholder reviews and enforcing UI consistency.
+\end{itemize}
 
-\section*{Collaboration}
+\section{Projects}
+\begin{itemize}
+  \project{Code Visualizer (Next.js, Tauri 2, C++, Java)}{Reduced cloud hosting cost to \$0 by building a local-first desktop app with Next.js and Tauri 2 to visualize C++ and Java execution in <120 ms.}
+  \project{Folio (Rust, GPUI, Direct3D 11, Win32)}{Built a local-first Windows \LaTeX{} studio featuring instant 2$\times$ HiDPI live PDF previews, hardware-accelerated D3D11 compute progressive blur, inline AI diffs, offline GPU voice dictation (Gemma 4 E2B), and verified GitHub Releases auto-updates. \href{https://github.com/SatwikPanda/folio}{github.com/SatwikPanda/folio}}
+  \project{MDAC -- Multi-Device Audio Streaming (Rust, Tauri 2, WASAPI, WebAssembly)}{Engineered a zero-internet, LAN-only system audio broadcaster capturing Windows WASAPI loopback audio, encoding 48 kHz Opus frames once with zero-copy WebSocket fan-out over Axum, and streaming synchronized playback ($\pm$8 ms SNTP/PI drift control) to mobile browsers via QR pairing and an embedded WASM decoder. \href{https://github.com/SatwikPanda/mdac}{github.com/SatwikPanda/mdac}}
+  \project{HTTP/1.1 Server \& Caching Proxy (C++20, TCP Sockets, CMake)}{Implemented a zero-dependency C++20 HTTP/1.1 server and bounded in-memory caching forward proxy on raw OS sockets with thread-pool and event-loop concurrency drivers, sustaining 110,000+ GET req/s (0.22 ms P99 latency at 5k req/s, 7 MB peak RAM) across 56 passing regression suites. \href{https://github.com/SatwikPanda/HTTP-Server}{github.com/SatwikPanda/HTTP-Server}}
+  \project{3D Product Visualizer}{Increased interactive product engagement by 42\% by building a real-time 3D product visualization and rendering showcase.}
+\end{itemize}
 
-Invite collaborators by clicking the ``Share'' menu. As you edit, they will see your updates in real time. You can also leave comments by highlighting text and selecting "Leave a comment."
+\section{Education}
+\textbf{Bachelor of Technology (B.Tech) in Computer Science} \hfill {Expected May 2028 (2024 - 2028)}\\[-1pt]
+{\small\itshape Kalinga Institute of Industrial Technology, India}
+
+\section{Certifications}
+\begin{itemize}
+  \item Foundations of User Experience (UX) Design, Google
+  \item UI/UX with Figma, Udemy
+\end{itemize}
+
+\section{Achievements}
+\begin{itemize}
+  \item Selected among the top 5\% of national teams to represent India at the Enactus International Exposition in Thailand by leading end-to-end technology and design execution.
+\end{itemize}
 
 \end{document}
 "#;
@@ -311,7 +354,7 @@ impl LocalStorage {
     pub fn load_or_seed_projects(&self) -> Result<Vec<ProjectSummary>> {
         let mut list = self.load_index()?;
         if list.is_empty() {
-            let seeded = self.create_example_project("satwik-resume")?;
+            let seeded = self.create_example_project("Satwik-resume")?;
             list.push(seeded.summary);
         }
         Ok(list)
@@ -432,10 +475,16 @@ impl LocalStorage {
         let dir = self.project_dir(&id);
         fs::create_dir_all(&dir)?;
 
-        let main_file = if name == "satwik-resume" {
-            "satwik-resume.tex".to_string()
+        let is_resume = name.eq_ignore_ascii_case("Satwik-resume");
+        let main_file = if is_resume {
+            "Satwik-resume.tex".to_string()
         } else {
             "main.tex".to_string()
+        };
+        let tex_engine = if is_resume {
+            TexEngine::XeLaTeX
+        } else {
+            TexEngine::PdfLaTeX
         };
         let tex = EXAMPLE_MAIN_TEX.trim_start_matches('\r');
         fs::write(dir.join(&main_file), tex)?;
@@ -445,7 +494,7 @@ impl LocalStorage {
             name: name.to_string(),
             created_at: now,
             updated_at: now,
-            tex_engine: TexEngine::PdfLaTeX,
+            tex_engine,
             active_main_file: main_file.clone(),
         };
 
@@ -1024,139 +1073,6 @@ impl LocalStorage {
     }
 }
 
-/// Generates a crisp 480x480 white-paper sketch JPEG representing the commutative diagram `diagram.jpg`.
-#[allow(dead_code)]
-pub fn generate_diagram_jpeg(path: &Path) -> Result<()> {
-    let w = 480u32;
-    let h = 480u32;
-    let mut img: RgbImage = ImageBuffer::from_pixel(w, h, Rgb([246, 246, 243]));
-
-    // Subtle paper border
-    let border = Rgb([224, 224, 220]);
-    for x in 0..w {
-        img.put_pixel(x, 0, border);
-        img.put_pixel(x, h - 1, border);
-    }
-    for y in 0..h {
-        img.put_pixel(0, y, border);
-        img.put_pixel(w - 1, y, border);
-    }
-
-    let ink = Rgb([42, 74, 152]);
-
-    // Draw nodes as neat boxes/glyphs at:
-    // E (95, 95), A×B (215, 225), B (380, 225), A (215, 380), C (380, 380)
-    draw_thick_line(&mut img, 115, 115, 200, 205, ink); // E -> A x B
-    draw_arrow_head(&mut img, 115, 115, 200, 205, ink);
-
-    draw_thick_line(&mut img, 120, 102, 368, 208, ink); // E -> B
-    draw_arrow_head(&mut img, 120, 102, 368, 208, ink);
-
-    draw_thick_line(&mut img, 102, 120, 204, 362, ink); // E -> A
-    draw_arrow_head(&mut img, 102, 120, 204, 362, ink);
-
-    draw_thick_line(&mut img, 250, 225, 362, 225, ink); // A x B -> B
-    draw_arrow_head(&mut img, 250, 225, 362, 225, ink);
-
-    draw_thick_line(&mut img, 215, 248, 215, 358, ink); // A x B -> A
-    draw_arrow_head(&mut img, 215, 248, 215, 358, ink);
-
-    draw_thick_line(&mut img, 380, 248, 380, 358, ink); // B -> C
-    draw_arrow_head(&mut img, 380, 248, 380, 358, ink);
-
-    draw_thick_line(&mut img, 242, 380, 362, 380, ink); // A -> C
-    draw_arrow_head(&mut img, 242, 380, 362, 380, ink);
-
-    // Draw crisp letter markers using simple vector strokes
-    draw_letter_e(&mut img, 84, 82, ink);
-    draw_letter_a(&mut img, 188, 214, ink);
-    draw_cross(&mut img, 212, 220, ink);
-    draw_letter_b(&mut img, 228, 214, ink);
-    draw_letter_b(&mut img, 375, 214, ink);
-    draw_letter_a(&mut img, 208, 369, ink);
-    draw_letter_c(&mut img, 375, 369, ink);
-
-    img.save(path)?;
-    Ok(())
-}
-
-fn put_pixel_safe(img: &mut RgbImage, x: i32, y: i32, color: Rgb<u8>) {
-    if x >= 0 && y >= 0 && (x as u32) < img.width() && (y as u32) < img.height() {
-        img.put_pixel(x as u32, y as u32, color);
-    }
-}
-
-fn draw_thick_line(img: &mut RgbImage, x0: i32, y0: i32, x1: i32, y1: i32, color: Rgb<u8>) {
-    let dx = (x1 - x0) as f32;
-    let dy = (y1 - y0) as f32;
-    let steps = dx.abs().max(dy.abs()).max(1.0) as i32;
-    for i in 0..=steps {
-        let t = (i as f32) / (steps as f32);
-        let x = (x0 as f32 + dx * t).round() as i32;
-        let y = (y0 as f32 + dy * t).round() as i32;
-        for ox in -1..=1 {
-            for oy in -1..=1 {
-                put_pixel_safe(img, x + ox, y + oy, color);
-            }
-        }
-    }
-}
-
-fn draw_arrow_head(img: &mut RgbImage, x0: i32, y0: i32, x1: i32, y1: i32, color: Rgb<u8>) {
-    let dx = (x0 - x1) as f32;
-    let dy = (y0 - y1) as f32;
-    let len = (dx * dx + dy * dy).sqrt().max(1.0);
-    let ux = dx / len;
-    let uy = dy / len;
-    let size = 10.0;
-    let angle = 0.45f32;
-    let (sin_a, cos_a) = angle.sin_cos();
-
-    let lx = x1 as f32 + size * (ux * cos_a - uy * sin_a);
-    let ly = y1 as f32 + size * (ux * sin_a + uy * cos_a);
-    let rx = x1 as f32 + size * (ux * cos_a + uy * sin_a);
-    let ry = y1 as f32 + size * (-ux * sin_a + uy * cos_a);
-
-    draw_thick_line(img, x1, y1, lx.round() as i32, ly.round() as i32, color);
-    draw_thick_line(img, x1, y1, rx.round() as i32, ry.round() as i32, color);
-}
-
-fn draw_letter_e(img: &mut RgbImage, x: i32, y: i32, c: Rgb<u8>) {
-    draw_thick_line(img, x, y, x, y + 20, c);
-    draw_thick_line(img, x, y, x + 13, y, c);
-    draw_thick_line(img, x, y + 10, x + 10, y + 10, c);
-    draw_thick_line(img, x, y + 20, x + 13, y + 20, c);
-}
-
-fn draw_letter_a(img: &mut RgbImage, x: i32, y: i32, c: Rgb<u8>) {
-    draw_thick_line(img, x + 7, y, x, y + 20, c);
-    draw_thick_line(img, x + 7, y, x + 14, y + 20, c);
-    draw_thick_line(img, x + 3, y + 13, x + 11, y + 13, c);
-}
-
-fn draw_letter_b(img: &mut RgbImage, x: i32, y: i32, c: Rgb<u8>) {
-    draw_thick_line(img, x, y, x, y + 20, c);
-    draw_thick_line(img, x, y, x + 10, y + 2, c);
-    draw_thick_line(img, x + 10, y + 2, x + 10, y + 8, c);
-    draw_thick_line(img, x + 10, y + 8, x, y + 10, c);
-    draw_thick_line(img, x, y + 10, x + 11, y + 12, c);
-    draw_thick_line(img, x + 11, y + 12, x + 11, y + 18, c);
-    draw_thick_line(img, x + 11, y + 18, x, y + 20, c);
-}
-
-fn draw_letter_c(img: &mut RgbImage, x: i32, y: i32, c: Rgb<u8>) {
-    draw_thick_line(img, x + 12, y + 2, x + 3, y, c);
-    draw_thick_line(img, x + 3, y, x, y + 5, c);
-    draw_thick_line(img, x, y + 5, x, y + 15, c);
-    draw_thick_line(img, x, y + 15, x + 3, y + 20, c);
-    draw_thick_line(img, x + 3, y + 20, x + 12, y + 18, c);
-}
-
-fn draw_cross(img: &mut RgbImage, x: i32, y: i32, c: Rgb<u8>) {
-    draw_thick_line(img, x, y, x + 8, y + 8, c);
-    draw_thick_line(img, x + 8, y, x, y + 8, c);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1168,10 +1084,11 @@ mod tests {
 
         let seeded = storage.load_or_seed_projects().unwrap();
         assert_eq!(seeded.len(), 1);
-        assert_eq!(seeded[0].name, "satwik-resume");
+        assert_eq!(seeded[0].name, "Satwik-resume");
+        assert_eq!(seeded[0].tex_engine, TexEngine::XeLaTeX);
 
         let data = storage.load_project(&seeded[0].id).unwrap();
-        assert!(data.files.contains(&"satwik-resume.tex".to_string()));
+        assert_eq!(data.files, vec!["Satwik-resume.tex".to_string()]);
         assert!(!data.files.iter().any(|f| f.ends_with(".jpg")));
 
         let blank = storage.create_blank_project("Paper 2").unwrap();

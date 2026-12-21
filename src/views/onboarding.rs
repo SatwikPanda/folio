@@ -1212,7 +1212,7 @@ fn render_ready_body(
         .projects
         .first()
         .map(|p| p.name.clone())
-        .unwrap_or_else(|| "Sample Paper".to_string());
+        .unwrap_or_else(|| "Satwik-resume".to_string());
 
     let summary = format!(
         "{}  ·  {}  ·  {}  ·  {}",
@@ -1226,7 +1226,7 @@ fn render_ready_body(
         (
             OnboardingStartAction::OpenSampleProject,
             "file_tex",
-            "Open Sample Paper",
+            "Open Sample Project",
             sample_name,
         ),
         (
@@ -1552,7 +1552,7 @@ fn render_footer(state: &OnboardingState, cx: &mut Context<PrismApp>) -> Div {
         OnboardingStep::Welcome => "Get started",
         OnboardingStep::Workspace | OnboardingStep::AiSetup => "Continue",
         OnboardingStep::Ready => match state.start_action {
-            OnboardingStartAction::OpenSampleProject => "Open Sample Paper",
+            OnboardingStartAction::OpenSampleProject => "Open Sample Project",
             OnboardingStartAction::OpenDashboard => "Go to Dashboard",
         },
     };
