@@ -433,6 +433,168 @@ impl Element for MorphingText {
     }
 }
 
+/// GPU-rendered single-line text element with externally driven optical blur, opacity, and
+/// vertical offset. Reuses `paint_glyph_line_blurred` (9-tap two-ring Gaussian) so parent
+/// `.with_animation` closures can choreograph blur-to-unblur reveals with zero idle frames.
+pub struct BlurRevealText {
+    text: String,
+    font_size_px: f32,
+    tracking_ratio: f32,
+    weight: FontWeight,
+    text_color: Hsla,
+    line_height_px: Option<f32>,
+    blur_px: f32,
+    alpha: f32,
+    dy_px: f32,
+}
+
+impl BlurRevealText {
+    pub fn new(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            font_size_px: 13.0,
+            tracking_ratio: 0.0,
+            weight: FontWeight::NORMAL,
+            text_color: Hsla::default(),
+            line_height_px: None,
+            blur_px: 0.0,
+            alpha: 1.0,
+            dy_px: 0.0,
+        }
+    }
+
+    pub fn font_size(mut self, size_px: f32) -> Self {
+        self.font_size_px = size_px;
+        self
+    }
+
+    pub fn tracking(mut self, ratio: f32) -> Self {
+        self.tracking_ratio = ratio;
+        self
+    }
+
+    pub fn weight(mut self, weight: FontWeight) -> Self {
+        self.weight = weight;
+        self
+    }
+
+    pub fn color(mut self, color: Hsla) -> Self {
+        self.text_color = color;
+        self
+    }
+
+    pub fn line_height(mut self, height_px: f32) -> Self {
+        self.line_height_px = Some(height_px);
+        self
+    }
+
+    pub fn blur(mut self, blur_px: f32) -> Self {
+        self.blur_px = blur_px.max(0.0);
+        self
+    }
+
+    pub fn alpha(mut self, alpha: f32) -> Self {
+        self.alpha = alpha.clamp(0.0, 1.0);
+        self
+    }
+
+    pub fn dy(mut self, dy_px: f32) -> Self {
+        self.dy_px = dy_px;
+        self
+    }
+}
+
+impl IntoElement for BlurRevealText {
+    type Element = Self;
+
+    fn into_element(self) -> Self::Element {
+        self
+    }
+}
+
+pub struct BlurRevealLayoutState {
+    layout: Arc<LineLayout>,
+    line_h: f32,
+}
+
+impl Element for BlurRevealText {
+    type RequestLayoutState = BlurRevealLayoutState;
+    type PrepaintState = ();
+
+    fn id(&self) -> Option<ElementId> {
+        None
+    }
+
+    fn source_location(&self) -> Option<&'static Location<'static>> {
+        None
+    }
+
+    fn request_layout(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> (LayoutId, Self::RequestLayoutState) {
+        let (layout, tracked_w, line_h) = measure_tracked_line(
+            window,
+            &self.text,
+            self.font_size_px,
+            self.tracking_ratio,
+            self.weight,
+            self.text_color,
+        );
+        let style = Style {
+            size: size(
+                px(tracked_w.ceil()).into(),
+                px(self.line_height_px.unwrap_or(line_h)).into(),
+            ),
+            ..Default::default()
+        };
+        let layout_id = window.request_layout(style, [], cx);
+        (layout_id, BlurRevealLayoutState { layout, line_h })
+    }
+
+    fn prepaint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        _bounds: Bounds<Pixels>,
+        _state: &mut Self::RequestLayoutState,
+        _window: &mut Window,
+        _cx: &mut App,
+    ) {
+    }
+
+    fn paint(
+        &mut self,
+        _id: Option<&GlobalElementId>,
+        _inspector_id: Option<&InspectorElementId>,
+        bounds: Bounds<Pixels>,
+        state: &mut Self::RequestLayoutState,
+        _prepaint: &mut Self::PrepaintState,
+        window: &mut Window,
+        _cx: &mut App,
+    ) {
+        let bh = f32::from(bounds.size.height);
+        let baseline_y = f32::from(bounds.top())
+            + (bh - state.line_h) * 0.5
+            + f32::from(state.layout.ascent)
+            + self.dy_px;
+        paint_glyph_line_blurred(
+            window,
+            &state.layout,
+            f32::from(bounds.left()),
+            baseline_y,
+            self.font_size_px,
+            self.tracking_ratio,
+            self.text_color,
+            self.blur_px,
+            self.alpha,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

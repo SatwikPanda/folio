@@ -1,18 +1,80 @@
-use gpui::{AnyElement, Context, Div, FontWeight, MouseButton, WindowControlArea, canvas, div, prelude::*, px};
+use std::time::Duration;
+
+use gpui::{
+    Animation, AnimationExt, AnyElement, BoxShadow, Context, Corners, Div, FontWeight, MouseButton,
+    ObjectFit, WindowControlArea, canvas, div, img, point, prelude::*, px,
+};
 
 use crate::ui::anim;
 use crate::app::{ActiveMenu, ActiveModal, PrismApp};
-use crate::ui::assets::icon;
+use crate::ui::assets::{folio_logo_image, icon};
 use crate::components::settings_panel::SettingsTab;
 use crate::models::{ProjectSummary, SortField, ViewMode, format_relative_time};
+use crate::ui::morph_text::BlurRevealText;
 use crate::ui::smooth_scroll::smooth_scroll_y;
 use crate::ui::squircle::{
-    SquircleButtonStyle, paint_squircle_button_styled, render_squircle_segmented_track,
+    SquircleButtonStyle, paint_squircle_button_styled, paint_squircle_tile,
+    render_squircle_segmented_track,
 };
 use crate::ui::theme::{
-    BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER, N50, N150, N700, N900,
-    TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, menu_shadow, radius_pill,
+    BG_ACTIVE, BG_APP, BG_HOVER, BG_PANEL, BORDER_DIVIDER, N50, N150, N300, N700, N900,
+    TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, color_alpha, menu_shadow, radius_pill,
 };
+
+const SUPPORT_URL: &str = "https://github.com/SatwikPanda";
+
+#[derive(Debug, Clone, Copy)]
+struct SupportBannerAnimFrame {
+    card_spring: f32,
+    card_alpha: f32,
+    logo_spring: f32,
+    logo_alpha: f32,
+    title_blur: f32,
+    title_alpha: f32,
+    title_dy: f32,
+    line1_blur: f32,
+    line1_alpha: f32,
+    line1_dy: f32,
+    line2_blur: f32,
+    line2_alpha: f32,
+    line2_dy: f32,
+}
+
+fn blur_reveal(t: f32, start: f32, span: f32, max_blur: f32, max_dy: f32) -> (f32, f32, f32) {
+    let u = ((t - start) / span).clamp(0.0, 1.0);
+    let e = 1.0 - (1.0 - u).powi(3);
+    (max_blur * (1.0 - e), e, max_dy * (1.0 - e))
+}
+
+fn eval_support_banner_anim(t: f32) -> SupportBannerAnimFrame {
+    let u_card = (t / 0.53).clamp(0.0, 1.0);
+    let card_spring = anim::underdamped_spring(u_card, 5.4, 9.2);
+    let card_alpha = (u_card * 3.2).clamp(0.0, 1.0);
+
+    let u_logo = ((t - 0.22) / 0.53).clamp(0.0, 1.0);
+    let logo_spring = anim::underdamped_spring(u_logo, 5.2, 9.6);
+    let logo_alpha = (u_logo * 3.5).clamp(0.0, 1.0);
+
+    let (title_blur, title_alpha, title_dy) = blur_reveal(t, 0.24, 0.52, 6.5, 5.0);
+    let (line1_blur, line1_alpha, line1_dy) = blur_reveal(t, 0.29, 0.54, 6.0, 4.0);
+    let (line2_blur, line2_alpha, line2_dy) = blur_reveal(t, 0.34, 0.56, 6.0, 4.0);
+
+    SupportBannerAnimFrame {
+        card_spring,
+        card_alpha,
+        logo_spring,
+        logo_alpha,
+        title_blur,
+        title_alpha,
+        title_dy,
+        line1_blur,
+        line1_alpha,
+        line1_dy,
+        line2_blur,
+        line2_alpha,
+        line2_dy,
+    }
+}
 
 fn contains_ascii_case_insensitive(haystack: &str, needle: &str) -> bool {
     if needle.is_empty() {
@@ -58,6 +120,7 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
         // Main Dashboard Content Panel
         .child(
             div()
+                .relative()
                 .flex_1()
                 .h_full()
                 .bg(color(BG_PANEL))
@@ -316,8 +379,140 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                         .flex_col()
                         .overflow_hidden()
                         .child(render_projects_body(app, &visible_projects, cx)),
-                )),
+                ))
+                // Bottom-center floating support banner (replays on every Dashboard open)
+                .child(render_dashboard_support_banner(app.screen_transition_seq)),
         )
+}
+
+fn render_dashboard_support_banner(seq: u64) -> AnyElement {
+    div()
+        .absolute()
+        .left_0()
+        .right_0()
+        .flex()
+        .justify_center()
+        .with_animation(
+            ("dash-support-banner", seq),
+            Animation::new(Duration::from_millis(980)),
+            move |wrapper, t| {
+                let f = eval_support_banner_anim(t);
+                let logo_px = (26.0 + 22.0 * f.logo_spring).clamp(20.0, 54.0);
+                wrapper
+                    .bottom(px(22.0 - (1.0 - f.card_spring) * 68.0))
+                    .opacity(f.card_alpha)
+                    .child(
+                        div()
+                            .id("dash-support-card")
+                            .relative()
+                            .pl(px(18.0))
+                            .pr(px(22.0))
+                            .py(px(15.0))
+                            .flex()
+                            .flex_row()
+                            .items_center()
+                            .gap(px(14.0))
+                            .cursor_pointer()
+                            .hover(|s| s.opacity(0.94))
+                            .active(|s| s.opacity(0.84))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                                cx.open_url(SUPPORT_URL);
+                            })
+                            // Deep obsidian squircle card with subtle black drop shadow
+                            .child(
+                                div().absolute().inset_0().child(
+                                    canvas(
+                                        |_, _, _| {},
+                                        |bounds, (), window, _| {
+                                            window.paint_shadows(
+                                                bounds,
+                                                Corners::all(px(18.0)),
+                                                &[BoxShadow {
+                                                    color: color_alpha(0x00000088),
+                                                    offset: point(px(0.0), px(10.0)),
+                                                    blur_radius: px(28.0),
+                                                    spread_radius: px(0.0),
+                                                }],
+                                            );
+                                            paint_squircle_tile(
+                                                window,
+                                                bounds,
+                                                18.0,
+                                                color(0x050607),
+                                                Some(color_alpha(0xffffff10)),
+                                            );
+                                        },
+                                    )
+                                    .size_full(),
+                                ),
+                            )
+                            // Folio logomark springs in after the card arrives
+                            .child(
+                                div()
+                                    .relative()
+                                    .size(px(48.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .child(
+                                        img(folio_logo_image(48.0))
+                                            .size(px(logo_px))
+                                            .mt(px((1.0 - f.logo_spring) * 10.0))
+                                            .opacity(f.logo_alpha)
+                                            .object_fit(ObjectFit::Contain),
+                                    ),
+                            )
+                            // 3-line message blurs -> unblurs simultaneously with the logo
+                            .child(
+                                div()
+                                    .relative()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0))
+                                    .child(
+                                        BlurRevealText::new("Hi this is Satwik")
+                                            .font_size(13.5)
+                                            .tracking(-0.02)
+                                            .weight(FontWeight::SEMIBOLD)
+                                            .color(color(N50))
+                                            .line_height(18.0)
+                                            .blur(f.title_blur)
+                                            .alpha(f.title_alpha)
+                                            .dy(f.title_dy),
+                                    )
+                                    .child(
+                                        div().mt(px(2.0)).child(
+                                            BlurRevealText::new(
+                                                "Enjoying folio? Your support means a lot!",
+                                            )
+                                            .font_size(11.5)
+                                            .weight(FontWeight::NORMAL)
+                                            .color(color(N300))
+                                            .line_height(15.5)
+                                            .blur(f.line1_blur)
+                                            .alpha(f.line1_alpha)
+                                            .dy(f.line1_dy),
+                                        ),
+                                    )
+                                    .child(
+                                        BlurRevealText::new(
+                                            "Click the button to support me and keep the project going.",
+                                        )
+                                        .font_size(11.5)
+                                        .weight(FontWeight::NORMAL)
+                                        .color(color(N300))
+                                        .line_height(15.5)
+                                        .blur(f.line2_blur)
+                                        .alpha(f.line2_alpha)
+                                        .dy(f.line2_dy),
+                                    ),
+                            ),
+                    )
+            },
+        )
+        .into_any_element()
 }
 
 fn render_projects_body(
@@ -454,7 +649,8 @@ fn render_projects_body(
                     "projects-list-scroll",
                     app.smooth_scrolls.get("projects-list-scroll"),
                     div()
-                        .py(px(6.0))
+                        .pt(px(6.0))
+                        .pb(px(120.0))
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
@@ -557,7 +753,8 @@ fn render_projects_body(
             app.smooth_scrolls.get("projects-grid-scroll"),
             div()
                 .px(px(24.0))
-                .py(px(14.0))
+                .pt(px(14.0))
+                .pb(px(120.0))
                 .flex()
                 .flex_row()
                 .flex_wrap()
@@ -804,4 +1001,48 @@ pub fn menu_row(
                 .text_color(color(TEXT_PRIMARY))
                 .child(label),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dashboard_support_banner_choreography_stages_card_then_logo_and_blur() {
+        let f0 = eval_support_banner_anim(0.0);
+        assert_eq!(f0.card_spring, 0.0);
+        assert_eq!(f0.card_alpha, 0.0);
+        assert_eq!(f0.logo_spring, 0.0);
+        assert_eq!(f0.logo_alpha, 0.0);
+        assert_eq!(f0.title_alpha, 0.0);
+        assert!(f0.title_blur > 6.0);
+
+        // Card enters first while logo & text are still hidden
+        let f_early = eval_support_banner_anim(0.14);
+        assert!(f_early.card_spring > 0.25 && f_early.card_alpha > 0.5);
+        assert_eq!(f_early.logo_alpha, 0.0);
+        assert_eq!(f_early.title_alpha, 0.0);
+        assert_eq!(f_early.line1_alpha, 0.0);
+        assert_eq!(f_early.line2_alpha, 0.0);
+
+        // Mid-sequence: logo pops in simultaneously with text unblurring
+        let f_mid = eval_support_banner_anim(0.45);
+        assert!(f_mid.logo_spring > 0.5 && f_mid.logo_alpha > 0.9);
+        assert!(f_mid.title_alpha > 0.5 && f_mid.title_blur > 0.1 && f_mid.title_blur < 6.5);
+        assert!(f_mid.line1_alpha > 0.3 && f_mid.line1_blur > 0.1 && f_mid.line1_blur < 6.0);
+        assert!(f_mid.line2_alpha > 0.1 && f_mid.line2_blur > 0.1 && f_mid.line2_blur < 6.0);
+
+        // Settled cleanly at crisp 100% alpha and zero blur
+        let f_end = eval_support_banner_anim(1.0);
+        assert_eq!(f_end.card_spring, 1.0);
+        assert_eq!(f_end.card_alpha, 1.0);
+        assert_eq!(f_end.logo_spring, 1.0);
+        assert_eq!(f_end.logo_alpha, 1.0);
+        assert_eq!(f_end.title_blur, 0.0);
+        assert_eq!(f_end.title_alpha, 1.0);
+        assert_eq!(f_end.line1_blur, 0.0);
+        assert_eq!(f_end.line1_alpha, 1.0);
+        assert_eq!(f_end.line2_blur, 0.0);
+        assert_eq!(f_end.line2_alpha, 1.0);
+    }
 }

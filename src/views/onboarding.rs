@@ -523,7 +523,7 @@ fn render_welcome_body() -> Div {
                 .text_center()
                 .text_color(color(ONBOARDING_MUTED))
                 .child(
-                    "A local-first LaTeX studio built for Windows — pairing instant HiDPI PDF previews, inline AI diffs, and offline GPU voice dictation.",
+                    "A local-first LaTeX studio built for Windows, pairing instant HiDPI PDF previews, inline AI diffs, and offline GPU voice dictation.",
                 ),
         )
 }

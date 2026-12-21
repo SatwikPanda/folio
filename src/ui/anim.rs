@@ -14,6 +14,20 @@ pub fn pulse_wave_opacity(t: f32, min_opacity: f32, max_opacity: f32) -> f32 {
     lerp(min_opacity, max_opacity, wave)
 }
 
+/// Normalized underdamped spring curve pinned strictly to `0.0` at `u <= 0` and `1.0` at `u >= 1`,
+/// with natural spring overshoot in `(0, 1)`. Safe to evaluate inside GPUI `.with_animation` closures.
+pub fn underdamped_spring(u: f32, decay: f32, omega: f32) -> f32 {
+    if u <= 0.0 {
+        return 0.0;
+    }
+    if u >= 1.0 {
+        return 1.0;
+    }
+    let raw = 1.0 - (-decay * u).exp() * (omega * u).cos();
+    let end = 1.0 - (-decay).exp() * omega.cos();
+    if end.abs() > 1e-4 { raw / end } else { raw }
+}
+
 pub const LENIS_LERP: f32 = 0.1;
 pub const SCROLL_SETTLE_EPSILON: f32 = 0.25;
 
@@ -271,5 +285,17 @@ mod tests {
             }
         }
         panic!("lenis_damp_step did not converge within 180 frames (pos={pos})");
+    }
+
+    #[test]
+    fn underdamped_spring_starts_at_zero_overshoots_and_settles_at_one() {
+        assert_eq!(underdamped_spring(-0.2, 5.4, 9.2), 0.0);
+        assert_eq!(underdamped_spring(0.0, 5.4, 9.2), 0.0);
+        assert_eq!(underdamped_spring(1.0, 5.4, 9.2), 1.0);
+        assert_eq!(underdamped_spring(1.3, 5.4, 9.2), 1.0);
+        let peak = (0..=100)
+            .map(|i| underdamped_spring(i as f32 / 100.0, 5.4, 9.2))
+            .fold(0.0_f32, f32::max);
+        assert!(peak > 1.05, "expected noticeable spring overshoot, got {peak}");
     }
 }
