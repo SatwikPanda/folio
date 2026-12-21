@@ -5,6 +5,8 @@ use anyhow::{Context, Result, bail};
 use serde_json::Value;
 
 pub const GITHUB_LATEST_RELEASE_API: &str =
+    "https://api.github.com/repos/SatwikPanda/folio/releases/latest";
+pub const GITHUB_LEGACY_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/SatwikPanda/local-prism/releases/latest";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,7 +172,7 @@ pub fn parse_github_release_json(
     let release_page_url = parsed
         .get("html_url")
         .and_then(Value::as_str)
-        .unwrap_or("https://github.com/SatwikPanda/local-prism/releases/latest")
+        .unwrap_or("https://github.com/SatwikPanda/folio/releases/latest")
         .to_string();
 
     let assets = parsed
@@ -721,17 +723,23 @@ mod winhttp_upd {
 
 /// Queries GitHub Releases (`releases/latest`) for a newer Windows release matching this install.
 pub fn check_for_update() -> Result<Option<ReleaseAssetInfo>> {
-    let api_url = std::env::var("FOLIO_UPDATE_API_URL")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| GITHUB_LATEST_RELEASE_API.to_string());
     let current = current_app_version();
     let mode = std::env::current_exe()
         .map(|p| detect_install_mode_for_exe(&p))
         .unwrap_or(UpdateInstallMode::PortableExe);
 
-    let json_bytes = winhttp_upd::fetch_bytes(&api_url, true)?;
+    let json_bytes = if let Some(override_url) = std::env::var("FOLIO_UPDATE_API_URL")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        winhttp_upd::fetch_bytes(&override_url, true)?
+    } else {
+        match winhttp_upd::fetch_bytes(GITHUB_LATEST_RELEASE_API, true) {
+            Ok(bytes) => bytes,
+            Err(_) => winhttp_upd::fetch_bytes(GITHUB_LEGACY_LATEST_RELEASE_API, true)?,
+        }
+    };
     parse_github_release_json(&json_bytes, &current, mode)
 }
 
@@ -962,7 +970,7 @@ mod tests {
     fn parse_github_release_selects_expected_asset_per_mode() {
         let payload = serde_json::json!({
             "tag_name": "v0.0.2",
-            "html_url": "https://github.com/SatwikPanda/local-prism/releases/tag/v0.0.2",
+            "html_url": "https://github.com/SatwikPanda/folio/releases/tag/v0.0.2",
             "draft": false,
             "prerelease": false,
             "assets": [

@@ -1,4 +1,4 @@
-; Inno Setup 6 installer script for Prism Local
+; Inno Setup 6 installer script for Folio
 #ifndef MyAppVersion
   #define MyAppVersion "0.0.1"
 #endif
@@ -6,10 +6,10 @@
   #define MyAppTag "v" + MyAppVersion
 #endif
 
-#define MyAppName "Prism Local"
+#define MyAppName "Folio"
 #define MyAppPublisher "Satwik Panda"
-#define MyAppURL "https://github.com/SatwikPanda/local-prism"
-#define MyAppIssuesURL "https://github.com/SatwikPanda/local-prism/issues"
+#define MyAppURL "https://github.com/SatwikPanda/folio"
+#define MyAppIssuesURL "https://github.com/SatwikPanda/folio/issues"
 #define MyAppExeName "prism-local.exe"
 
 [Setup]
@@ -21,8 +21,8 @@ AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppIssuesURL}
 AppUpdatesURL={#MyAppURL}/releases
-DefaultDirName={autopf}\Prism Local
-DefaultGroupName=Prism Local
+DefaultDirName={autopf}\Folio
+DefaultGroupName=Folio
 PrivilegesRequired=lowest
 PrivilegesRequiredOverridesAllowed=dialog
 ArchitecturesAllowed=x64compatible

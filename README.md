@@ -1,6 +1,6 @@
 <div align="center">
-  <img src="assets/prism_logo.png" alt="Prism Local Logo" width="96" height="96" />
-  <h1>Prism Local</h1>
+  <img src="assets/icons/logo/logo-mark-256.png" alt="Folio Logo" width="96" height="96" />
+  <h1>Folio</h1>
   <p>A local-first desktop LaTeX editor and live HiDPI PDF preview workspace built with <strong>Rust</strong> and <strong>GPUI</strong>.</p>
 </div>
 
@@ -21,10 +21,13 @@
 - **Refresh Button**: Manually re-saves, reloads project files, recompiles, and clears preview/blur caches for a fresh render.
 - **Flexible Viewing**: Segmented or Continuous layouts, Letter/A4/A3/A5/Legal page sizes, zoom (`Fit`, `50%`–`400%`), 90° rotation, in-PDF text search, and fullscreen reader mode (`F11`).
 
-### Project Workspace & Tools
+### Project Workspace, AI & Updates
+- **First-Run Onboarding**: Guided setup with live launch video preview, workspace layout selection, page size/TeX engine defaults, and optional API key setup.
 - **Local Project Management**: Dashboard with list/grid views, search, sorting, project import/export, duplication, and local storage persistence.
+- **Inline AI Diffs & Offline GPU Voice**: Multi-provider AI editing (Gemini, OpenAI, Anthropic, Ollama) with DPAPI-encrypted local secret storage and optional offline GPU dictation (LiteRT-LM + Gemma 4 E2B).
 - **Tools Panel**: Document outline, word/math/figure statistics, LaTeX diagnostics & linting, version snapshots, and line-anchored comments.
-- **PDF Export & External TeX Engines**: Built-in PDF export plus optional external `pdflatex`, `xelatex`, or `lualatex` compilation when installed on `PATH`.
+- **PDF Export & External TeX Engines**: Built-in PDF export (native Save As dialog) plus optional external `pdflatex`, `xelatex`, or `lualatex` compilation when installed on `PATH`.
+- **Automatic Updates**: Background update checks against GitHub Releases with SHA-256 verification and a one-click **Restart to update** button in the Dashboard (supports both Inno Setup installs and portable executables).
 
 ## Keyboard Shortcuts
 
@@ -89,3 +92,5 @@ Each directory contains an `AGENTS.md` context file describing its purpose, file
   - `prism-local-<tag>-windows-x86_64.zip` (`prism-local.exe` + `README.md`)
   - `prism-local.exe`
   - `SHA256SUMS.txt`
+
+  *(Published on `SatwikPanda/folio`, keeping legacy `prism-local-*` artifact filenames for seamless auto-updates across the rename.)*
