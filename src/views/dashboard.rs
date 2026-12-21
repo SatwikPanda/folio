@@ -1,8 +1,8 @@
 use std::time::Duration;
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, BoxShadow, Context, Corners, Div, FontWeight, MouseButton,
-    ObjectFit, WindowControlArea, canvas, div, img, point, prelude::*, px,
+    Animation, AnimationExt, AnyElement, Bounds, BoxShadow, Context, Corners, Div, FontWeight,
+    MouseButton, ObjectFit, WindowControlArea, canvas, div, img, point, prelude::*, px, size,
 };
 
 use crate::ui::anim;
@@ -10,6 +10,7 @@ use crate::app::{ActiveMenu, ActiveModal, PrismApp};
 use crate::ui::assets::{folio_logo_image, icon};
 use crate::components::settings_panel::SettingsTab;
 use crate::models::{ProjectSummary, SortField, ViewMode, format_relative_time};
+use crate::services::updater::UpdateState;
 use crate::ui::morph_text::BlurRevealText;
 use crate::ui::smooth_scroll::smooth_scroll_y;
 use crate::ui::squircle::{
@@ -21,7 +22,7 @@ use crate::ui::theme::{
     TEXT_PRIMARY, TEXT_SECONDARY, TEXT_TERTIARY, color, color_alpha, menu_shadow, radius_pill,
 };
 
-const SUPPORT_URL: &str = "https://github.com/SatwikPanda";
+const SUPPORT_URL: &str = "https://ko-fi.com/s4tw1k";
 
 #[derive(Debug, Clone, Copy)]
 struct SupportBannerAnimFrame {
@@ -152,7 +153,105 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .text_color(color(TEXT_PRIMARY))
                                         .child("Your Projects"),
-                                ),
+                                )
+                                .map(|d| match &app.update_state {
+                                    UpdateState::Idle => d,
+                                    UpdateState::Downloading { tag } => d.child(
+                                        div()
+                                            .h(px(28.0))
+                                            .px(px(11.0))
+                                            .rounded(radius_pill())
+                                            .bg(color(0x0c0d0e))
+                                            .flex()
+                                            .flex_row()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(icon("refresh", 12.0, color(TEXT_TERTIARY)))
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(color(TEXT_TERTIARY))
+                                                    .child(format!("Updating to {tag}…")),
+                                            ),
+                                    ),
+                                    UpdateState::ReadyToRestart(staged) => {
+                                        let tag = staged.tag.clone();
+                                        d.child(anim::fade_in(
+                                            ("dash-update-ready", 1usize),
+                                            220,
+                                            div().child(
+                                                div()
+                                                    .id("dash-restart-update-btn")
+                                                    .relative()
+                                                    .h(px(32.0))
+                                                    .px(px(12.0))
+                                                    .flex()
+                                                    .flex_row()
+                                                    .items_center()
+                                                    .gap(px(6.0))
+                                                    .cursor_pointer()
+                                                    .hover(|s| s.opacity(0.92))
+                                                    .active(|s| s.opacity(0.80))
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            cx.stop_propagation();
+                                                            this.apply_staged_update_and_restart(
+                                                                cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child(
+                                                        div().absolute().inset_0().child(
+                                                            canvas(
+                                                                |_, _, _| {},
+                                                                |bounds, (), window, _| {
+                                                                    paint_squircle_tile(
+                                                                        window,
+                                                                        bounds,
+                                                                        11.0,
+                                                                        color(0x0b2540),
+                                                                        Some(color_alpha(
+                                                                            0x0485f799,
+                                                                        )),
+                                                                    );
+                                                                },
+                                                            )
+                                                            .size_full(),
+                                                        ),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .flex()
+                                                            .items_center()
+                                                            .child(icon(
+                                                                "refresh",
+                                                                13.0,
+                                                                color(0x60b4ff),
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .text_size(px(12.5))
+                                                            .font_weight(FontWeight::SEMIBOLD)
+                                                            .text_color(color(N50))
+                                                            .child("Restart to update"),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .relative()
+                                                            .text_size(px(11.5))
+                                                            .font_weight(FontWeight::MEDIUM)
+                                                            .text_color(color(0x7cc4ff))
+                                                            .child(tag),
+                                                    ),
+                                            ),
+                                        ))
+                                    }
+                                }),
                         )
                         .child(
                             div()
@@ -405,9 +504,9 @@ fn render_dashboard_support_banner(seq: u64) -> AnyElement {
                         div()
                             .id("dash-support-card")
                             .relative()
-                            .pl(px(18.0))
-                            .pr(px(22.0))
-                            .py(px(15.0))
+                            .pl(px(22.0))
+                            .pr(px(26.0))
+                            .py(px(16.0))
                             .flex()
                             .flex_row()
                             .items_center()
@@ -419,28 +518,39 @@ fn render_dashboard_support_banner(seq: u64) -> AnyElement {
                                 cx.stop_propagation();
                                 cx.open_url(SUPPORT_URL);
                             })
-                            // Deep obsidian squircle card with subtle black drop shadow
+                            // Deep obsidian squircle card with subtle bottom-only drop shadow
                             .child(
                                 div().absolute().inset_0().child(
                                     canvas(
                                         |_, _, _| {},
                                         |bounds, (), window, _| {
-                                            window.paint_shadows(
-                                                bounds,
-                                                Corners::all(px(18.0)),
-                                                &[BoxShadow {
-                                                    color: color_alpha(0x00000088),
-                                                    offset: point(px(0.0), px(10.0)),
-                                                    blur_radius: px(28.0),
-                                                    spread_radius: px(0.0),
-                                                }],
-                                            );
+                                            let bw = f32::from(bounds.size.width);
+                                            let bh = f32::from(bounds.size.height);
+                                            if bw > 32.0 && bh > 24.0 {
+                                                let shadow_bounds = Bounds::new(
+                                                    point(
+                                                        px(f32::from(bounds.left()) + 16.0),
+                                                        px(f32::from(bounds.top()) + bh * 0.48),
+                                                    ),
+                                                    size(px(bw - 32.0), px(bh * 0.52)),
+                                                );
+                                                window.paint_shadows(
+                                                    shadow_bounds,
+                                                    Corners::all(px(22.0)),
+                                                    &[BoxShadow {
+                                                        color: color_alpha(0x0000004a),
+                                                        offset: point(px(0.0), px(7.0)),
+                                                        blur_radius: px(14.0),
+                                                        spread_radius: px(-2.0),
+                                                    }],
+                                                );
+                                            }
                                             paint_squircle_tile(
                                                 window,
                                                 bounds,
-                                                18.0,
+                                                32.0,
                                                 color(0x050607),
-                                                Some(color_alpha(0xffffff10)),
+                                                Some(color_alpha(0xffffff12)),
                                             );
                                         },
                                     )

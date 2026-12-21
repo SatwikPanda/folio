@@ -52,6 +52,7 @@ use crate::models::{
     SidebarTab, SortField, TexEngine, ToolsTab, ViewMode, ZoomLevel, is_image_file,
 };
 use crate::services::storage::LocalStorage;
+use crate::services::updater::{self, UpdateState};
 use crate::ui::theme::{
     BG_ACTIVE, BG_APP, BG_PANEL, BORDER_DIVIDER, BORDER_INPUT, N50, N150, N900, TEXT_PRIMARY,
     TEXT_SECONDARY, color, color_alpha, menu_shadow, radius_pill, ui_font_family,
@@ -680,6 +681,8 @@ pub struct PrismApp {
     pub voice_download_error: Option<String>,
     pub voice_prewarming: bool,
     voice_download_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub update_state: UpdateState,
+    _update_task: Option<Task<()>>,
     pub projects: Vec<ProjectSummary>,
     pub screen: AppScreen,
     pub dashboard_view: ViewMode,
@@ -813,6 +816,44 @@ impl PrismApp {
                 (AppScreen::Dashboard, None)
             };
 
+        updater::cleanup_stale_old_exe();
+        let update_task = cx.spawn(async move |this, cx| {
+            let check = cx
+                .background_executor()
+                .spawn(async { updater::check_for_update() })
+                .await;
+            let info = match check {
+                Ok(Some(info)) => info,
+                Ok(None) => return,
+                Err(_) => return,
+            };
+            let tag = info.tag.clone();
+            if this
+                .update(cx, |this, cx| {
+                    this.update_state = UpdateState::Downloading { tag };
+                    cx.notify();
+                })
+                .is_err()
+            {
+                return;
+            }
+            let staged_res = cx
+                .background_executor()
+                .spawn(async move { updater::download_and_verify_update(&info) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match staged_res {
+                    Ok(staged) => {
+                        this.update_state = UpdateState::ReadyToRestart(staged);
+                    }
+                    Err(_) => {
+                        this.update_state = UpdateState::Idle;
+                    }
+                }
+                cx.notify();
+            });
+        });
+
         Self {
             storage,
             settings,
@@ -841,6 +882,8 @@ impl PrismApp {
             voice_download_error: None,
             voice_prewarming: false,
             voice_download_cancel: None,
+            update_state: UpdateState::Idle,
+            _update_task: Some(update_task),
             projects,
             screen: initial_screen,
             dashboard_view: ViewMode::List,
@@ -1811,6 +1854,22 @@ impl PrismApp {
         self.screen = AppScreen::Dashboard;
         self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
         cx.notify();
+    }
+
+    pub fn apply_staged_update_and_restart(&mut self, cx: &mut Context<Self>) {
+        let staged = match &self.update_state {
+            UpdateState::ReadyToRestart(s) => s.clone(),
+            _ => return,
+        };
+        self.save_active_buffer(cx);
+        match updater::launch_apply_update_helper(&staged) {
+            Ok(()) => {
+                cx.quit();
+            }
+            Err(e) => {
+                self.show_toast(format!("Failed to launch update: {e}"), cx);
+            }
+        }
     }
 
     pub fn open_project(&mut self, project_id: &str, window: &mut Window, cx: &mut Context<Self>) {
