@@ -292,6 +292,12 @@ pub struct LocalStorage {
 
 impl LocalStorage {
     pub fn default_root() -> PathBuf {
+        if let Ok(override_dir) = std::env::var("FOLIO_DATA_DIR") {
+            let trimmed = override_dir.trim();
+            if !trimmed.is_empty() {
+                return PathBuf::from(trimmed);
+            }
+        }
         dirs::data_local_dir()
             .unwrap_or_else(|| PathBuf::from("."))
             .join("prism-local")
@@ -454,6 +460,7 @@ impl LocalStorage {
             }],
             comments: Vec::new(),
             chats: Vec::new(),
+            file_tex_engines: BTreeMap::new(),
         };
 
         let mut list = self.load_index()?;
@@ -511,6 +518,7 @@ impl LocalStorage {
             }],
             comments: Vec::new(),
             chats: Vec::new(),
+            file_tex_engines: BTreeMap::new(),
         };
 
         let mut list = self.load_index()?;
@@ -973,6 +981,7 @@ impl LocalStorage {
             }],
             comments: Vec::new(),
             chats: Vec::new(),
+            file_tex_engines: BTreeMap::new(),
         };
 
         let mut list = self.load_index()?;
@@ -1030,6 +1039,7 @@ impl LocalStorage {
             }],
             comments: Vec::new(),
             chats: Vec::new(),
+            file_tex_engines: BTreeMap::new(),
         };
 
         let mut list = self.load_index()?;

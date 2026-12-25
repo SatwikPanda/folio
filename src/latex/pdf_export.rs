@@ -1,7 +1,6 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use anyhow::{Context, Result};
 use image::codecs::jpeg::JpegEncoder;
@@ -1751,6 +1750,62 @@ fn render_block_into_pdf(
             }
             pdf.y -= 4.0;
         }
+        DocBlock::Diagram {
+            kind,
+            title,
+            labels,
+        } => {
+            let box_h = 26.0
+                + if title.is_some() { 14.0 } else { 0.0 }
+                + labels.len() as f32 * 12.0;
+            pdf.ensure_space(box_h + 6.0);
+            let y_top = pdf.y;
+            pdf.draw_rect_fill(x, y_top - box_h, w, box_h, 0.965, 0.969, 0.976);
+            pdf.y -= 12.0;
+            let hdr_runs = encode_text_runs(
+                &kind.to_uppercase(),
+                PdfFont::TimesBold,
+                (body_fs * 0.78).max(7.0),
+                (0.28, 0.33, 0.40),
+                false,
+                false,
+                false,
+                false,
+                None,
+            );
+            pdf.draw_styled_runs(x + 8.0, pdf.y, &hdr_runs);
+            if let Some(t) = title {
+                pdf.y -= 13.0;
+                let t_runs = encode_text_runs(
+                    t,
+                    PdfFont::TimesBold,
+                    body_fs * 0.94,
+                    black,
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                );
+                pdf.draw_styled_runs(x + 8.0, pdf.y, &t_runs);
+            }
+            for lbl in labels {
+                pdf.y -= 12.0;
+                let l_runs = encode_text_runs(
+                    lbl,
+                    PdfFont::Courier,
+                    (body_fs * 0.80).max(7.0),
+                    (0.32, 0.35, 0.40),
+                    false,
+                    false,
+                    false,
+                    false,
+                    None,
+                );
+                pdf.draw_styled_runs(x + 8.0, pdf.y, &l_runs);
+            }
+            pdf.y = y_top - box_h - 6.0;
+        }
     }
 }
 
@@ -1908,7 +1963,7 @@ pub fn generate_builtin_pdf_bytes_with_page_size(
 }
 
 fn command_exists(cmd: &str) -> bool {
-    Command::new(cmd)
+    crate::latex::packages::hidden_command(cmd)
         .arg("--version")
         .output()
         .map(|o| o.status.success())
@@ -1931,8 +1986,14 @@ pub fn export_project_pdf(
     if command_exists(engine.command_name()) {
         let build_dir = project_dir.join("build");
         let _ = fs::create_dir_all(&build_dir);
-        let output = Command::new(engine.command_name())
+        let cache_root = crate::latex::packages::package_cache_dir();
+        let texinputs = crate::latex::packages::build_texinputs_env(
+            &cache_root,
+            std::env::var("TEXINPUTS").ok().as_deref(),
+        );
+        let output = crate::latex::packages::hidden_command(engine.command_name())
             .current_dir(project_dir)
+            .env("TEXINPUTS", texinputs)
             .arg("-interaction=nonstopmode")
             .arg("-output-directory=build")
             .arg(main_file)

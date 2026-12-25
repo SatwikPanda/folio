@@ -269,6 +269,8 @@ pub struct ProjectMeta {
     pub versions: Vec<VersionSnapshot>,
     pub comments: Vec<CommentItem>,
     pub chats: Vec<ChatThread>,
+    #[serde(default)]
+    pub file_tex_engines: BTreeMap<String, TexEngine>,
 }
 
 impl Default for ProjectMeta {
@@ -277,6 +279,7 @@ impl Default for ProjectMeta {
             versions: Vec::new(),
             comments: Vec::new(),
             chats: Vec::new(),
+            file_tex_engines: BTreeMap::new(),
         }
     }
 }
@@ -504,10 +507,18 @@ fn default_true() -> bool {
     true
 }
 
+/// Returns `true` for development builds (`debug_assertions` or `dev-tools` feature).
+/// Release builds hide debug options and the Replay Onboarding control.
+pub const fn is_dev_build() -> bool {
+    cfg!(any(debug_assertions, feature = "dev-tools"))
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
     // App defaults
+    #[serde(default = "default_true")]
+    pub auto_select_tex_engine: bool,
     pub default_tex_engine: TexEngine,
     pub default_page_size: PageSize,
     pub default_preview_layout: PreviewLayout,
@@ -531,14 +542,17 @@ pub struct AppSettings {
     pub default_export_dir: String,
     pub pdf_download_dir: String,
 
-    // First-run onboarding state
+    // First-run onboarding & changelog state
     #[serde(default)]
     pub onboarding_completed: bool,
+    #[serde(default)]
+    pub last_seen_changelog_version: String,
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
+            auto_select_tex_engine: true,
             default_tex_engine: TexEngine::PdfLaTeX,
             default_page_size: PageSize::Letter,
             default_preview_layout: PreviewLayout::Segmented,
@@ -555,11 +569,15 @@ impl Default for AppSettings {
             default_export_dir: String::new(),
             pdf_download_dir: String::new(),
             onboarding_completed: false,
+            last_seen_changelog_version: String::new(),
         }
     }
 }
 
 impl AppSettings {
+    pub fn effective_show_diagnostics(&self) -> bool {
+        is_dev_build() && self.show_diagnostics
+    }
     fn default_user_output_dir() -> std::path::PathBuf {
         dirs::download_dir()
             .or_else(dirs::desktop_dir)
@@ -721,5 +739,29 @@ mod tests {
         let json = serde_json::to_string(&updated).expect("serialize settings");
         let roundtrip: AppSettings = serde_json::from_str(&json).expect("deserialize roundtrip");
         assert!(roundtrip.onboarding_completed);
+    }
+
+    #[test]
+    fn dev_build_and_new_settings_defaults_behave_correctly() {
+        assert!(is_dev_build(), "unit tests run with debug_assertions enabled");
+        let mut s = AppSettings::default();
+        assert!(s.auto_select_tex_engine);
+        assert!(s.last_seen_changelog_version.is_empty());
+        assert!(s.effective_show_diagnostics());
+        s.show_diagnostics = false;
+        assert!(!s.effective_show_diagnostics());
+
+        let legacy = r#"{"default_tex_engine":"PdfLaTeX"}"#;
+        let parsed: AppSettings = serde_json::from_str(legacy).expect("legacy json should parse");
+        assert!(parsed.auto_select_tex_engine);
+        assert_eq!(parsed.last_seen_changelog_version, "");
+
+        let mut updated = parsed;
+        updated.last_seen_changelog_version = "0.0.7".to_string();
+        updated.auto_select_tex_engine = false;
+        let json = serde_json::to_string(&updated).expect("serialize");
+        let rt: AppSettings = serde_json::from_str(&json).expect("roundtrip");
+        assert_eq!(rt.last_seen_changelog_version, "0.0.7");
+        assert!(!rt.auto_select_tex_engine);
     }
 }

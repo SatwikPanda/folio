@@ -178,6 +178,11 @@ pub enum DocBlock {
         arrows: Vec<(usize, usize, String, String)>,
         raw: String,
     },
+    Diagram {
+        kind: String,
+        title: Option<String>,
+        labels: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]
@@ -486,6 +491,7 @@ enum FloatKind {
 struct MacroDef {
     name: String,
     num_args: usize,
+    default_arg: Option<String>,
     body: String,
 }
 
@@ -999,11 +1005,18 @@ fn extract_metadata(source: &str) -> DocMetadata {
                 let cmd_name = rest[1..name_end].trim().to_string();
                 let mut after_name = rest[name_end + 1..].trim_start();
                 let mut num_args = 0usize;
+                let mut default_arg: Option<String> = None;
                 if let Some(after_open) = after_name.strip_prefix('[')
                     && let Some(close) = after_open.find(']')
                 {
                     num_args = after_open[..close].trim().parse::<usize>().unwrap_or(0).min(9);
                     after_name = after_open[close + 1..].trim_start();
+                    if let Some(after_def) = after_name.strip_prefix('[')
+                        && let Some(def_close) = after_def.find(']')
+                    {
+                        default_arg = Some(after_def[..def_close].to_string());
+                        after_name = after_def[def_close + 1..].trim_start();
+                    }
                 }
                 if after_name.starts_with('{')
                     && let Some(body_end) = find_matching_brace(after_name, 0)
@@ -1017,7 +1030,39 @@ fn extract_metadata(source: &str) -> DocMetadata {
                         meta.macros.push(MacroDef {
                             name: cmd_name,
                             num_args,
+                            default_arg,
                             body,
+                        });
+                    }
+                }
+            }
+            search_from = pos;
+        }
+    }
+
+    // Collect `\DeclareMathOperator{\Foo}{Foo}` and `\DeclareMathOperator*{\argmax}{arg\,max}`
+    {
+        let kw = "\\DeclareMathOperator";
+        let mut search_from = 0usize;
+        while let Some(rel) = cleaned[search_from..].find(kw) {
+            let pos = search_from + rel + kw.len();
+            let rest = cleaned[pos..].trim_start();
+            let rest = rest.strip_prefix('*').unwrap_or(rest).trim_start();
+            if rest.starts_with('{')
+                && let Some(name_end) = find_matching_brace(rest, 0)
+            {
+                let cmd_name = rest[1..name_end].trim().to_string();
+                let after_name = rest[name_end + 1..].trim_start();
+                if after_name.starts_with('{')
+                    && let Some(body_end) = find_matching_brace(after_name, 0)
+                {
+                    let op_text = after_name[1..body_end].trim();
+                    if cmd_name.starts_with('\\') && cmd_name.len() > 1 && !op_text.is_empty() {
+                        meta.macros.push(MacroDef {
+                            name: cmd_name,
+                            num_args: 0,
+                            default_arg: None,
+                            body: format!("\\operatorname{{{op_text}}}"),
                         });
                     }
                 }
@@ -1122,9 +1167,23 @@ fn expand_macros(body: &str, macros: &[MacroDef]) -> String {
                         let mut cursor = after;
                         let mut args = Vec::with_capacity(m.num_args);
                         let mut ok = true;
-                        for _ in 0..m.num_args {
+                        for arg_i in 0..m.num_args {
                             while cursor < out.len() && bytes[cursor].is_ascii_whitespace() {
                                 cursor += 1;
+                            }
+                            if arg_i == 0
+                                && let Some(ref def_val) = m.default_arg
+                            {
+                                if cursor < out.len()
+                                    && bytes[cursor] == b'['
+                                    && let Some(rel_close) = out[cursor..].find(']')
+                                {
+                                    args.push(out[cursor + 1..cursor + rel_close].to_string());
+                                    cursor += rel_close + 1;
+                                } else {
+                                    args.push(def_val.clone());
+                                }
+                                continue;
                             }
                             if cursor < out.len()
                                 && bytes[cursor] == b'{'
@@ -1531,6 +1590,24 @@ fn parse_block_slice(
             continue;
         }
 
+        // Skip multi-line TikZ/PGFPlots/tcolorbox configuration blocks in body
+        if trimmed.starts_with("\\makeatletter") {
+            idx += 1;
+            while idx < lines.len() {
+                if strip_comment(lines[idx].1).contains("\\makeatother") {
+                    idx += 1;
+                    break;
+                }
+                idx += 1;
+            }
+            continue;
+        }
+        if is_multiline_config_command(trimmed) {
+            flush_para(&mut para_buf, &mut blocks, block_size_scale);
+            idx = skip_balanced_braced_lines(lines, idx);
+            continue;
+        }
+
         // `\maketitle`
         if trimmed == "\\maketitle" || trimmed.starts_with("\\maketitle ") {
             flush_para(&mut para_buf, &mut blocks, block_size_scale);
@@ -1729,7 +1806,12 @@ fn parse_block_slice(
                 continue;
             }
 
-            if env_name == "itemize" || env_name == "enumerate" || env_name == "description" {
+            if env_name == "itemize"
+                || env_name == "enumerate"
+                || env_name == "description"
+                || env_name == "descitemize"
+                || env_name == "listitemize"
+            {
                 flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let (list_block, next_idx) =
                     parse_list_env(lines, idx, &env_name, meta, counters);
@@ -1740,7 +1822,7 @@ fn parse_block_slice(
 
             if let Some((display_kind, italic_body, is_proof)) = theorem_env_info(&env_name) {
                 flush_para(&mut para_buf, &mut blocks, block_size_scale);
-                let opt_title = extract_optional_after_begin(trimmed, &env_name);
+                let opt_title = extract_env_title_after_begin(trimmed, &env_name);
                 let (inner, next_idx) =
                     parse_block_slice(lines, idx + 1, Some(&env_name), meta, counters);
                 let number = if is_proof {
@@ -1765,6 +1847,7 @@ fn parse_block_slice(
                 || env_name == "figure*"
                 || env_name == "table"
                 || env_name == "table*"
+                || env_name == "subfigure"
             {
                 flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let kind = if env_name.starts_with("table") {
@@ -1867,7 +1950,14 @@ fn parse_block_slice(
                 continue;
             }
 
-            if env_name == "tabular" || env_name == "tabular*" {
+            if env_name == "tabular"
+                || env_name == "tabular*"
+                || env_name == "NiceTabular"
+                || env_name == "tabularx"
+                || env_name == "longtable"
+                || env_name == "tblr"
+                || env_name == "longtblr"
+            {
                 flush_para(&mut para_buf, &mut blocks, block_size_scale);
                 let (table_block, trailing_vspace, next_idx) =
                     parse_tabular_env(lines, idx, &env_name);
@@ -1880,6 +1970,14 @@ fn parse_block_slice(
                     blocks.push(DocBlock::VSpace(pt));
                 }
                 idx = next_idx;
+                continue;
+            }
+
+            if env_name == "tikzpicture" || env_name == "axis" {
+                flush_para(&mut para_buf, &mut blocks, block_size_scale);
+                let (raw_tikz, next_idx) = collect_raw_env_nested(lines, idx, &env_name, true);
+                idx = next_idx;
+                blocks.push(parse_tikz_or_axis_block(&env_name, &raw_tikz));
                 continue;
             }
 
@@ -2014,8 +2112,257 @@ fn theorem_env_info(env: &str) -> Option<(&'static str, bool, bool)> {
         "definition" | "defn" => Some(("Definition", false, false)),
         "example" | "ex" => Some(("Example", false, false)),
         "remark" | "rem" => Some(("Remark", false, false)),
+        "note" => Some(("Note", false, false)),
+        "challenge" => Some(("Challenge", false, false)),
+        "exercise" => Some(("Exercise", false, false)),
+        "tcolorbox" => Some(("Box", false, false)),
         "proof" => Some(("Proof", false, true)),
         _ => None,
+    }
+}
+
+fn is_multiline_config_command(trimmed: &str) -> bool {
+    const CONFIG_CMDS: &[&str] = &[
+        "\\pgfkeys",
+        "\\pgfplotsset",
+        "\\tikzset",
+        "\\pgfkeyssetvalue",
+        "\\usetikzlibrary",
+        "\\usepgfplotslibrary",
+        "\\usepgfmodule",
+        "\\tcbset",
+        "\\tikzoption",
+        "\\newtcolorbox",
+        "\\NewTColorBox",
+        "\\newenvironment",
+        "\\renewenvironment",
+    ];
+    CONFIG_CMDS.iter().any(|p| {
+        trimmed.strip_prefix(p).is_some_and(|rest| {
+            rest.is_empty()
+                || rest.starts_with('{')
+                || rest.starts_with('[')
+                || rest.starts_with('*')
+                || rest.starts_with(' ')
+                || rest.starts_with('\t')
+        })
+    })
+}
+
+fn skip_balanced_braced_lines(lines: &[(usize, &str)], start_idx: usize) -> usize {
+    let mut depth = 0i32;
+    let mut saw_brace = false;
+    let mut idx = start_idx;
+    while idx < lines.len() {
+        let s = strip_comment(lines[idx].1);
+        let bytes = s.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'\\' => i += 2,
+                b'{' => {
+                    depth += 1;
+                    saw_brace = true;
+                    i += 1;
+                }
+                b'}' => {
+                    depth -= 1;
+                    i += 1;
+                }
+                _ => i += 1,
+            }
+        }
+        idx += 1;
+        if (saw_brace && depth <= 0) || (!saw_brace && !s.trim_end().ends_with('\\')) {
+            break;
+        }
+    }
+    idx
+}
+
+fn extract_env_title_after_begin(trimmed: &str, env: &str) -> Option<String> {
+    if let Some(opt) = extract_optional_after_begin(trimmed, env) {
+        return Some(opt);
+    }
+    let prefix = format!("\\begin{{{env}}}");
+    let mut rest = trimmed.strip_prefix(&prefix)?.trim_start();
+    if rest.starts_with('[')
+        && let Some(close) = rest.find(']')
+    {
+        rest = rest[close + 1..].trim_start();
+    }
+    if rest.starts_with('{')
+        && let Some(end) = find_matching_brace(rest, 0)
+    {
+        let inner = rest[1..end].trim();
+        if !inner.is_empty() {
+            return Some(inner.to_string());
+        }
+    }
+    None
+}
+
+fn collect_raw_env_nested(
+    lines: &[(usize, &str)],
+    start_idx: usize,
+    env_name: &str,
+    strip_comments: bool,
+) -> (String, usize) {
+    let begin_pat = format!("\\begin{{{env_name}}}");
+    let end_pat = format!("\\end{{{env_name}}}");
+    let mut depth = 1usize;
+    let first_line = if strip_comments {
+        strip_comment(lines[start_idx].1)
+    } else {
+        lines[start_idx].1
+    };
+    let after_begin = first_line
+        .find(&begin_pat)
+        .map(|p| &first_line[p + begin_pat.len()..])
+        .unwrap_or("");
+    if let Some(end_pos) = after_begin.find(&end_pat)
+        && !after_begin[..end_pos].contains(&begin_pat)
+    {
+        return (after_begin[..end_pos].trim().to_string(), start_idx + 1);
+    }
+
+    let mut out = Vec::new();
+    if !after_begin.trim().is_empty() {
+        out.push(after_begin.trim_end().to_string());
+    }
+    let mut idx = start_idx + 1;
+    while idx < lines.len() {
+        let raw = if strip_comments {
+            strip_comment(lines[idx].1)
+        } else {
+            lines[idx].1
+        };
+        let begins = raw.matches(&begin_pat).count();
+        let ends = raw.matches(&end_pat).count();
+        if depth + begins <= ends {
+            if let Some(end_pos) = raw.rfind(&end_pat) {
+                let before = &raw[..end_pos];
+                if !before.trim().is_empty() {
+                    out.push(before.trim_end().to_string());
+                }
+            }
+            return (out.join("\n"), idx + 1);
+        }
+        depth = depth + begins - ends;
+        out.push(raw.trim_end().to_string());
+        idx += 1;
+    }
+    (out.join("\n"), idx)
+}
+
+fn extract_key_value_from_tikz(raw: &str, key: &str) -> Option<String> {
+    let needle = format!("{key}=");
+    let pos = raw.find(&needle)?;
+    let rest = raw[pos + needle.len()..].trim_start();
+    if rest.starts_with('{')
+        && let Some(end) = find_matching_brace(rest, 0)
+    {
+        let val = rest[1..end].trim();
+        if !val.is_empty() {
+            return Some(spans_plain_text(&parse_inline_spans(val)));
+        }
+    } else {
+        let val = rest
+            .split([',', ']', '\n'])
+            .next()
+            .unwrap_or("")
+            .trim();
+        if !val.is_empty() {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+fn parse_tikz_or_axis_block(env_name: &str, raw: &str) -> DocBlock {
+    let is_plot = env_name == "axis" || raw.contains("\\begin{axis}") || raw.contains("\\addplot");
+    let kind = if is_plot {
+        "PGFPlots Graph".to_string()
+    } else {
+        "TikZ Diagram".to_string()
+    };
+    let title = extract_key_value_from_tikz(raw, "title");
+    let mut labels = Vec::new();
+    if let Some(xl) = extract_key_value_from_tikz(raw, "xlabel") {
+        labels.push(format!("x-axis: {xl}"));
+    }
+    if let Some(yl) = extract_key_value_from_tikz(raw, "ylabel") {
+        labels.push(format!("y-axis: {yl}"));
+    }
+
+    // Extract up to 3 readable \addplot expressions
+    let mut plot_count = 0usize;
+    let mut cursor = 0usize;
+    while plot_count < 3 {
+        let Some(rel) = raw[cursor..].find("\\addplot") else {
+            break;
+        };
+        let mut p = cursor + rel + "\\addplot".len();
+        while p < raw.len() {
+            let rest = raw[p..].trim_start();
+            p = raw.len() - rest.len();
+            if rest.starts_with('+') {
+                p += 1;
+            } else if rest.starts_with('[') {
+                if let Some(c) = rest.find(']') {
+                    p += c + 1;
+                } else {
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+        if raw[p..].starts_with('{')
+            && let Some(end) = find_matching_brace(raw, p)
+        {
+            let expr = raw[p + 1..end].trim();
+            if !expr.is_empty() && expr.len() <= 80 {
+                labels.push(format!("f(x) = {}", pretty_math(expr)));
+                plot_count += 1;
+            }
+            cursor = end + 1;
+        } else {
+            cursor = p + 1;
+        }
+    }
+
+    // If no axis/plot labels, grab up to 4 short readable node labels
+    if labels.is_empty() {
+        let mut n_cursor = 0usize;
+        while labels.len() < 4 {
+            let Some(rel) = raw[n_cursor..].find("\\node") else {
+                break;
+            };
+            let after = n_cursor + rel + "\\node".len();
+            let line_end = raw[after..].find(';').map(|e| after + e).unwrap_or(raw.len());
+            let stmt = &raw[after..line_end];
+            if let Some(brace_pos) = stmt.rfind('{')
+                && let Some(end) = find_matching_brace(stmt, brace_pos)
+            {
+                let txt = spans_plain_text(&parse_inline_spans(stmt[brace_pos + 1..end].trim()));
+                let cleaned = txt.trim();
+                if !cleaned.is_empty()
+                    && cleaned.len() <= 60
+                    && !cleaned.contains("/.style")
+                    && !labels.iter().any(|l| l == cleaned)
+                {
+                    labels.push(cleaned.to_string());
+                }
+            }
+            n_cursor = line_end + 1;
+        }
+    }
+
+    DocBlock::Diagram {
+        kind,
+        title,
+        labels,
     }
 }
 
@@ -2385,7 +2732,7 @@ fn parse_tabular_env(
     {
         rest = rest[c + 1..].trim_start();
     }
-    if env_name == "tabular*"
+    if (env_name == "tabular*" || env_name == "tabularx" || env_name == "tblr" || env_name == "longtblr")
         && rest.starts_with('{')
         && let Some(end) = find_matching_brace(rest, 0)
     {
@@ -3236,6 +3583,57 @@ fn parse_inline_into(text: &str, spans: &mut Vec<InlineSpan>, mut scope: InlineS
                             i = next_i;
                             continue;
                         }
+                        "cancel" | "bcancel" | "xcancel" => {
+                            flush_plain(&mut plain, spans, scope);
+                            let nested = parse_inline_spans(arg);
+                            spans.push(InlineSpan::Strikethrough(spans_plain_text(&nested)));
+                            i = next_i;
+                            continue;
+                        }
+                        "nth" => {
+                            let n = arg.trim();
+                            plain.push_str(n);
+                            let suffix = match n {
+                                "1" => "st",
+                                "2" => "nd",
+                                "3" => "rd",
+                                _ if n.ends_with("11") || n.ends_with("12") || n.ends_with("13") => "th",
+                                _ if n.ends_with('1') => "st",
+                                _ if n.ends_with('2') => "nd",
+                                _ if n.ends_with('3') => "rd",
+                                _ => "th",
+                            };
+                            plain.push_str(suffix);
+                            i = next_i;
+                            continue;
+                        }
+                        "SI" | "qty" => {
+                            let val = arg.trim();
+                            let after_ws = skip_leading_space(text, next_i);
+                            if after_ws < len
+                                && bytes[after_ws] == b'{'
+                                && let Some(u_end) = find_matching_brace(text, after_ws)
+                            {
+                                plain.push_str(val);
+                                plain.push(' ');
+                                plain.push_str(text[after_ws + 1..u_end].trim());
+                                i = u_end + 1;
+                                continue;
+                            }
+                            plain.push_str(val);
+                            i = next_i;
+                            continue;
+                        }
+                        "ce" => {
+                            plain.push_str(arg.trim());
+                            i = next_i;
+                            continue;
+                        }
+                        "xref" => {
+                            plain.push_str(arg.trim());
+                            i = next_i;
+                            continue;
+                        }
                         "cite" | "citep" | "citet" | "autocite" | "parencite" | "ref"
                         | "pageref" | "autoref" | "cref" => {
                             plain.push('[');
@@ -3597,6 +3995,103 @@ fn expand_math_structures(s: &str, depth: usize) -> String {
                 }
             }
 
+            if matches!(cmd, "textcolor" | "cancelcol") {
+                let mut cursor = skip_leading_space(s, cmd_end);
+                if cursor < len
+                    && bytes[cursor] == b'['
+                    && let Some(c) = s[cursor..].find(']')
+                {
+                    cursor += c + 1;
+                } else if cmd == "textcolor" {
+                    let (_, after_col) = read_script_arg(s, cursor);
+                    cursor = after_col;
+                }
+                let (arg_raw, after_arg) = read_script_arg(s, cursor);
+                out.push_str(&pretty_math_inner(&arg_raw, depth));
+                i = after_arg;
+                continue;
+            }
+            if cmd == "color" {
+                let (_, after_col) = read_script_arg(s, cmd_end);
+                i = after_col;
+                continue;
+            }
+            if matches!(cmd, "cancel" | "bcancel" | "xcancel") {
+                let (arg_raw, after_arg) = read_script_arg(s, cmd_end);
+                out.push_str(&pretty_math_inner(&arg_raw, depth));
+                i = after_arg;
+                continue;
+            }
+            if matches!(cmd, "dv" | "pdv") {
+                let sym = if cmd == "pdv" { "∂" } else { "d" };
+                let (a_raw, after_a) = read_script_arg(s, cmd_end);
+                let after_ws = skip_leading_space(s, after_a);
+                if after_ws < len && bytes[after_ws] == b'{' {
+                    let (b_raw, after_b) = read_script_arg(s, after_ws);
+                    out.push_str(&format!(
+                        "{sym}({})/{sym}({})",
+                        pretty_math_inner(&a_raw, depth),
+                        pretty_math_inner(&b_raw, depth)
+                    ));
+                    i = after_b;
+                } else {
+                    out.push_str(&format!("{sym}/{sym}{}", pretty_math_inner(&a_raw, depth)));
+                    i = after_a;
+                }
+                continue;
+            }
+            if matches!(cmd, "abs" | "norm" | "bra" | "ket" | "braket" | "SI" | "qty" | "num" | "unit" | "ce" | "vb" | "vu") {
+                let (a_raw, after_a) = read_script_arg(s, cmd_end);
+                let a = pretty_math_inner(&a_raw, depth);
+                match cmd {
+                    "abs" => {
+                        out.push_str(&format!("|{a}|"));
+                        i = after_a;
+                    }
+                    "norm" => {
+                        out.push_str(&format!("‖{a}‖"));
+                        i = after_a;
+                    }
+                    "bra" => {
+                        out.push_str(&format!("⟨{a}|"));
+                        i = after_a;
+                    }
+                    "ket" => {
+                        out.push_str(&format!("|{a}⟩"));
+                        i = after_a;
+                    }
+                    "braket" => {
+                        let (b_raw, after_b) = read_script_arg(s, after_a);
+                        let b = pretty_math_inner(&b_raw, depth);
+                        out.push_str(&format!("⟨{a}|{b}⟩"));
+                        i = after_b;
+                    }
+                    "SI" | "qty" => {
+                        let (u_raw, after_u) = read_script_arg(s, after_a);
+                        out.push_str(&format!("{a} {}", pretty_math_inner(&u_raw, depth)));
+                        i = after_u;
+                    }
+                    "vu" => {
+                        out.push_str(&format!("{a}\u{0302}"));
+                        i = after_a;
+                    }
+                    _ => {
+                        out.push_str(&a);
+                        i = after_a;
+                    }
+                }
+                continue;
+            }
+            if matches!(cmd, "grad" | "curl" | "dd") {
+                out.push_str(match cmd {
+                    "grad" => "∇",
+                    "curl" => "∇×",
+                    _ => "d",
+                });
+                i = cmd_end;
+                continue;
+            }
+
             if matches!(cmd, "frac" | "dfrac" | "tfrac" | "cfrac") {
                 let (num_raw, after_num) = read_script_arg(s, cmd_end);
                 let (den_raw, after_den) = read_script_arg(s, after_num);
@@ -3734,15 +4229,31 @@ fn expand_math_structures(s: &str, depth: usize) -> String {
 
 fn format_math_env(env: &str, body: &str, depth: usize) -> String {
     let (open, close) = match env {
-        "pmatrix" => ("(", ")"),
-        "bmatrix" => ("[", "]"),
-        "Bmatrix" => ("{", "}"),
-        "vmatrix" => ("|", "|"),
-        "Vmatrix" => ("‖", "‖"),
+        "pmatrix" | "pNiceMatrix" | "pNiceArray" => ("(", ")"),
+        "bmatrix" | "bNiceMatrix" | "bNiceMatrixAug" | "bNiceArray" | "NiceMatrix" => ("[", "]"),
+        "Bmatrix" | "BNiceMatrix" => ("{", "}"),
+        "vmatrix" | "vNiceMatrix" => ("|", "|"),
+        "Vmatrix" | "VNiceMatrix" => ("‖", "‖"),
         "cases" => ("{ ", ""),
         _ => ("[", "]"),
     };
-    let rows: Vec<String> = body
+    let mut cleaned_body = body.trim_start();
+    if let Some(pos) = cleaned_body.find("\\CodeAfter") {
+        cleaned_body = &cleaned_body[..pos];
+    }
+    if cleaned_body.starts_with('[')
+        && let Some(c) = cleaned_body.find(']')
+    {
+        cleaned_body = cleaned_body[c + 1..].trim_start();
+    }
+    if env.contains("NiceMatrixAug") || env.contains("NiceArray") {
+        if cleaned_body.starts_with('{')
+            && let Some(end) = find_matching_brace(cleaned_body, 0)
+        {
+            cleaned_body = cleaned_body[end + 1..].trim_start();
+        }
+    }
+    let rows: Vec<String> = cleaned_body
         .split("\\\\")
         .map(|r| {
             let cols: Vec<String> = r
@@ -4542,5 +5053,89 @@ A & 1 \\
             }
         });
         assert!(found_big_name, "expected 23pt bold title run");
+    }
+
+    #[test]
+    fn parses_real_world_maths_book_environments_and_macros() {
+        let tex = r#"
+\documentclass{book}
+\newcommand{\Rs}[1][]{\mathbb{R}^{#1}}
+\DeclareMathOperator{\Null}{Null}
+\begin{document}
+\pgfkeys{
+  /pgfplots/Interval/.style={
+    axis x line=middle,
+  }
+}
+\begin{note}{Heads Up}{}
+Consider $\Rs[3]$ and $\Null(A)$.
+\end{note}
+\begin{example}{Truth Table}{}
+\begin{bNiceMatrix} 1 & 2 \\ 3 & 4 \end{bNiceMatrix}
+\end{example}
+\begin{tikzpicture}
+\begin{axis}[title=Quadratic,xlabel=x,ylabel=y]
+\addplot {x^2};
+\end{axis}
+\end{tikzpicture}
+\end{document}
+"#;
+        let doc = parse_document(tex);
+        let debug_all = format!("{:?}", doc.blocks);
+        assert!(
+            !debug_all.contains("/pgfplots/Interval/.style"),
+            "pgfkeys leaked into AST: {debug_all}"
+        );
+        assert!(
+            doc.blocks.iter().any(|b| matches!(
+                b,
+                DocBlock::Theorem { kind, title: Some(t), .. }
+                    if kind == "Note" && t == "Heads Up"
+            )),
+            "expected Note box with title: {debug_all}"
+        );
+        assert!(
+            doc.blocks.iter().any(|b| matches!(
+                b,
+                DocBlock::Theorem { kind, title: Some(t), .. }
+                    if kind == "Example" && t == "Truth Table"
+            )),
+            "expected Example box with title: {debug_all}"
+        );
+        assert!(
+            doc.blocks.iter().any(|b| matches!(
+                b,
+                DocBlock::Diagram { kind, title: Some(t), .. }
+                    if kind == "PGFPlots Graph" && t == "Quadratic"
+            )),
+            "expected PGFPlots Graph diagram block: {debug_all}"
+        );
+    }
+
+    #[test]
+    fn maths_book_200p_parses_cleanly_without_tikz_leakage() {
+        let path = std::path::Path::new("examples/maths-book-200p.tex");
+        let content = std::fs::read_to_string(path).expect("maths-book-200p.tex exists");
+        let doc = parse_document(&content);
+        assert!(doc.blocks.len() > 500, "got {} blocks", doc.blocks.len());
+        let diagram_count = doc
+            .blocks
+            .iter()
+            .filter(|b| matches!(b, DocBlock::Diagram { .. }))
+            .count();
+        assert!(diagram_count > 50, "expected >50 Diagram blocks, got {diagram_count}");
+        for b in &doc.blocks {
+            if let DocBlock::Paragraph(spans) = b {
+                let txt = spans_plain_text(spans);
+                assert!(
+                    !txt.contains("/pgfplots/Interval/.style="),
+                    "raw pgfkeys leaked: {txt}"
+                );
+                assert!(
+                    !txt.contains("prp/.style="),
+                    "raw TikZ style leaked: {txt}"
+                );
+            }
+        }
     }
 }

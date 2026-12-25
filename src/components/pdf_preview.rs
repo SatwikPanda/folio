@@ -59,9 +59,12 @@ pub struct PdfPreviewViewState<'a> {
     pub viewport_size: Rc<Cell<[f32; 2]>>,
     pub zoom_slider_bounds: Rc<Cell<[f32; 2]>>,
     pub effective_zoom_pct: u32,
+    pub scrollbar_track_bounds: Rc<Cell<[f32; 2]>>,
+    pub dragging_scrollbar: bool,
     pub page_placements: Rc<RefCell<Vec<PagePlacement>>>,
     pub selection_highlights: Option<(usize, &'a [[f32; 4]])>,
     pub inline_edit: Option<PreviewInlineEditView<'a>>,
+    pub fast_scroll_active: bool,
 }
 
 pub struct PdfPreviewActions {
@@ -84,6 +87,8 @@ pub struct PdfPreviewActions {
     pub on_next_page: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_go_to_pdf: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
     pub on_scroll_wheel_preview: Rc<dyn Fn(&ScrollWheelEvent, &mut gpui::Window, &mut gpui::App)>,
+    pub on_pdf_scrollbar_mouse_down:
+        Rc<dyn Fn(&MouseDownEvent, f32, f32, &mut gpui::Window, &mut gpui::App)>,
     pub on_preview_page_mouse_down:
         Rc<dyn Fn(usize, &MouseDownEvent, &mut gpui::Window, &mut gpui::App)>,
     pub on_commit_preview_edit: Rc<dyn Fn(&mut gpui::Window, &mut gpui::App)>,
@@ -97,6 +102,40 @@ pub fn zoom_percent_from_slider_x(mouse_x: f32, track_x: f32, track_w: f32) -> u
     }
     let t = ((mouse_x - track_x) / track_w).clamp(0.0, 1.0);
     (50.0 + t * 350.0).round().clamp(50.0, 400.0) as u32
+}
+
+/// Computes `(thumb_top, thumb_height)` in pixels inside a PDF preview scrollbar track.
+pub fn compute_pdf_scrollbar_geometry(
+    track_h: f32,
+    viewport_h: f32,
+    content_h: f32,
+    scroll_y: f32,
+) -> Option<(f32, f32)> {
+    if track_h <= 16.0 || viewport_h <= 16.0 || content_h <= viewport_h + 1.0 {
+        return None;
+    }
+    let min_thumb = 32.0_f32.min(track_h);
+    let thumb_h = ((viewport_h / content_h) * track_h).clamp(min_thumb, track_h);
+    let max_scroll = (content_h - viewport_h).max(1.0);
+    let t = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let thumb_top = t * (track_h - thumb_h);
+    Some((thumb_top, thumb_h))
+}
+
+/// Maps a pointer Y coordinate inside the PDF scrollbar track to a vertical scroll offset.
+pub fn pdf_scroll_y_for_thumb_drag(
+    local_y_in_track: f32,
+    grab_offset_y: f32,
+    track_h: f32,
+    max_scroll_y: f32,
+    thumb_h: f32,
+) -> f32 {
+    if max_scroll_y <= 0.0 || track_h <= 1.0 {
+        return 0.0;
+    }
+    let usable = (track_h - thumb_h).max(1.0);
+    let desired_top = (local_y_in_track - grab_offset_y).clamp(0.0, usable);
+    ((desired_top / usable) * max_scroll_y).clamp(0.0, max_scroll_y)
 }
 
 /// Computes the vertical scroll offset (logical px) needed to bring `page_1based` to the top
@@ -128,6 +167,37 @@ pub fn page_for_scroll_y(page_heights: &[f32], scroll_y: f32, page_gap: f32) -> 
         top = bottom + page_gap;
     }
     page_heights.len()
+}
+
+/// Returns the inclusive 0-based page range `(first_visible, last_visible)` intersecting the
+/// scroll viewport `[scroll_y, scroll_y + viewport_h]`.
+pub fn visible_page_range(
+    page_heights: &[f32],
+    scroll_y: f32,
+    viewport_h: f32,
+    page_gap: f32,
+) -> (usize, usize) {
+    if page_heights.is_empty() {
+        return (0, 0);
+    }
+    let vp_top = scroll_y.max(0.0);
+    let vp_bottom = vp_top + viewport_h.max(100.0);
+    let mut top = 18.0f32;
+    let mut first: Option<usize> = None;
+    let mut last = page_heights.len() - 1;
+    for (idx, h) in page_heights.iter().enumerate() {
+        let bottom = top + *h;
+        if first.is_none() && bottom >= vp_top {
+            first = Some(idx);
+        }
+        if first.is_some() && top > vp_bottom {
+            last = idx.saturating_sub(1);
+            break;
+        }
+        top = bottom + page_gap;
+    }
+    let first_idx = first.unwrap_or(page_heights.len() - 1);
+    (first_idx, last.max(first_idx).min(page_heights.len() - 1))
 }
 
 /// Computes total scrollable content height (logical px) for the preview viewport.
@@ -268,7 +338,8 @@ fn count_matches_in_block(block: &DocBlock, q: &str) -> usize {
         | DocBlock::VSpace(_)
         | DocBlock::PageBreak
         | DocBlock::Image { .. }
-        | DocBlock::TikzCd { .. } => 0,
+        | DocBlock::TikzCd { .. }
+        | DocBlock::Diagram { .. } => 0,
     }
 }
 
@@ -379,10 +450,74 @@ pub fn render_pdf_preview(
     let show_page_footer = state.preview_layout == PreviewLayout::Segmented && total_pages > 1;
     let placements = state.page_placements.clone();
     placements.borrow_mut().clear();
-    let mut page_cards: Vec<AnyElement> = Vec::with_capacity(page_slices.len());
+
+    let footer_h_est = if show_page_footer { 24.0 } else { 0.0 };
+    let est_page_h = paper_min_h + footer_h_est;
+    let page_gap = 20.0f32;
+    let page_heights: Vec<f32> = if let Some(ref snapshot) = state.rendered_snapshot
+        && snapshot.page_sizes.len() == page_slices.len()
+        && !snapshot.page_sizes.is_empty()
+    {
+        snapshot
+            .page_sizes
+            .iter()
+            .map(|&(lw, lh)| {
+                let ratio = if lw > 0.0 { paper_w / lw } else { 1.0 };
+                lh * ratio
+            })
+            .collect()
+    } else {
+        vec![est_page_h; page_slices.len().max(1)]
+    };
+
+    let [_, vp_h_raw] = state.viewport_size.get();
+    let vp_h = if vp_h_raw > 20.0 { vp_h_raw } else { 800.0 };
+    let (vis_start, vis_end) = visible_page_range(&page_heights, state.scroll_y, vp_h, page_gap);
+    let cull_range = crate::render::pdf_raster::compute_cull_window(
+        vis_start,
+        vis_end,
+        page_slices.len().max(1),
+    );
+    let mount_start = *cull_range.start();
+    let mount_end = *cull_range.end();
+
+    let top_spacer_h: f32 = if mount_start > 0 {
+        page_heights[..mount_start.min(page_heights.len())]
+            .iter()
+            .map(|h| h + page_gap)
+            .sum::<f32>()
+    } else {
+        0.0
+    };
+    let bottom_spacer_h: f32 = if mount_end + 1 < page_heights.len() {
+        page_heights[mount_end + 1..]
+            .iter()
+            .map(|h| h + page_gap)
+            .sum::<f32>()
+    } else {
+        0.0
+    };
+
+    let mut page_cards: Vec<AnyElement> = Vec::with_capacity((mount_end - mount_start + 3).max(1));
+    if top_spacer_h > 0.5 {
+        page_cards.push(div().w(px(paper_w)).h(px(top_spacer_h - page_gap.min(top_spacer_h))).flex_shrink_0().into_any_element());
+    }
 
     if let Some(snapshot) = state.rendered_snapshot.clone() {
-        for (p_idx, page_asset) in snapshot.pages.iter().enumerate() {
+        let count = page_slices.len().max(snapshot.pages.len());
+        let clamped_end = mount_end.min(count.saturating_sub(1));
+        for p_idx in mount_start..=clamped_end {
+            let Some(page_asset) = snapshot.page(p_idx).cloned() else {
+                let ph = page_heights.get(p_idx).copied().unwrap_or(est_page_h);
+                page_cards.push(render_placeholder_page_card(
+                    paper_w,
+                    ph,
+                    show_page_footer,
+                    p_idx + 1,
+                    total_pages,
+                ));
+                continue;
+            };
             let display_w = paper_w;
             let ratio = if page_asset.logical_w > 0.0 {
                 display_w / page_asset.logical_w
@@ -531,6 +666,18 @@ pub fn render_pdf_preview(
                 .into_any_element();
             page_cards.push(tile);
         }
+    } else if page_slices.len() > 8 {
+        let clamped_end = mount_end.min(page_slices.len().saturating_sub(1));
+        for p_idx in mount_start..=clamped_end {
+            let ph = page_heights.get(p_idx).copied().unwrap_or(est_page_h);
+            page_cards.push(render_placeholder_page_card(
+                paper_w,
+                ph,
+                show_page_footer,
+                p_idx + 1,
+                total_pages,
+            ));
+        }
     } else {
         let mut doc_ctx = DocRenderCtx {
             project_dir,
@@ -540,7 +687,11 @@ pub fn render_pdf_preview(
             search: &mut search_state,
             next_heading_id: &mut next_heading_id,
         };
+        let clamped_end = mount_end.min(page_slices.len().saturating_sub(1));
         for (p_idx, page_blocks) in page_slices.iter().enumerate() {
+            if p_idx < mount_start || p_idx > clamped_end {
+                continue;
+            }
             let page_num = p_idx + 1;
             let mut rendered_blocks: Vec<AnyElement> = Vec::with_capacity(page_blocks.len());
             for b in *page_blocks {
@@ -558,6 +709,10 @@ pub fn render_pdf_preview(
                 rendered_blocks,
             ));
         }
+    }
+
+    if bottom_spacer_h > 0.5 {
+        page_cards.push(div().w(px(paper_w)).h(px(bottom_spacer_h - page_gap.min(bottom_spacer_h))).flex_shrink_0().into_any_element());
     }
 
     let layout_anim_key = (state.page_size as usize) * 16
@@ -612,6 +767,68 @@ pub fn render_pdf_preview(
     };
 
     let on_scroll_wheel_preview = actions.on_scroll_wheel_preview.clone();
+    let total_content_h = preview_content_height(&page_heights, page_gap, bottom_scroll_pad);
+    let scrollbar_track_h = (vp_h - 16.0).max(24.0);
+    let scrollbar_geom = compute_pdf_scrollbar_geometry(
+        scrollbar_track_h,
+        vp_h,
+        total_content_h,
+        state.scroll_y,
+    );
+    let scrollbar_overlay = scrollbar_geom.map(|(thumb_top, thumb_h)| {
+        let track_probe = state.scrollbar_track_bounds.clone();
+        let on_sb_down = actions.on_pdf_scrollbar_mouse_down.clone();
+        let dragging = state.dragging_scrollbar;
+        div()
+            .id("pdf-vertical-scrollbar")
+            .absolute()
+            .top(px(54.0))
+            .bottom(px(10.0))
+            .right(px(4.0))
+            .w(px(14.0))
+            .cursor(CursorStyle::PointingHand)
+            .on_mouse_down(MouseButton::Left, move |ev, w, cx| {
+                cx.stop_propagation();
+                on_sb_down(ev, thumb_top, thumb_h, w, cx);
+            })
+            .child(
+                canvas(
+                    move |bounds, _, _| {
+                        track_probe.set([
+                            f32::from(bounds.origin.y),
+                            f32::from(bounds.size.height),
+                        ]);
+                    },
+                    |_, _, _, _| {},
+                )
+                .absolute()
+                .inset_0(),
+            )
+            // Track pill
+            .child(
+                div()
+                    .absolute()
+                    .top_0()
+                    .bottom_0()
+                    .right(px(3.0))
+                    .w(px(6.0))
+                    .rounded(radius_pill())
+                    .bg(color_alpha(if dragging { 0x00000022 } else { 0x00000012 })),
+            )
+            // Thumb pill
+            .child(
+                div()
+                    .absolute()
+                    .top(px(thumb_top))
+                    .right(px(3.0))
+                    .w(px(6.0))
+                    .h(px(thumb_h))
+                    .rounded(radius_pill())
+                    .bg(color_alpha(if dragging { 0x00000099 } else { 0x00000058 }))
+                    .border_1()
+                    .border_color(color_alpha(0xffffff40)),
+            )
+    });
     let viewport_size_probe = state.viewport_size.clone();
     let content_w_px = if paper_w > avail_w {
         Some(paper_w + 32.0)
@@ -677,12 +894,88 @@ pub fn render_pdf_preview(
                         )),
                 ),
         )
+        // Floating fast-scroll page badge on long documents
+        .when(state.fast_scroll_active && total_pages > 5, |d| {
+            d.child(
+                div()
+                    .absolute()
+                    .top(px(68.0))
+                    .right(px(26.0))
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .rounded(radius_pill())
+                    .bg(color_alpha(0x111216e0))
+                    .border_1()
+                    .border_color(color(N700))
+                    .shadow(paper_shadow())
+                    .text_size(px(12.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(color(TEXT_PRIMARY))
+                    .child(format!("Page {active_page} / {total_pages}")),
+            )
+        })
         // Bottom progressive Gaussian blur behind floating controls (scroll-through)
         .when_some(blur_overlay, |d, blur_el| d.child(blur_el))
+        // Interactive vertical scrollbar (above bottom blur so dragging works end-to-end)
+        .when_some(scrollbar_overlay, |d, sb| d.child(sb))
         // Floating PDF Search Bar (when search is active)
         .when_some(search_bar, |d, bar| d.child(bar))
         // Bottom floating dark pill controls: Rotate | Zoom - / Reset / + | Search | Prev / Page / Next
         .child(bottom_island)
+}
+
+#[inline(never)]
+fn render_placeholder_page_card(
+    sheet_w: f32,
+    total_h: f32,
+    show_page_footer: bool,
+    page_num: usize,
+    total_pages: usize,
+) -> AnyElement {
+    let footer_h = if show_page_footer { 24.0 } else { 0.0 };
+    let sheet_h = (total_h - footer_h).max(160.0);
+    let sheet = div()
+        .w(px(sheet_w))
+        .h(px(sheet_h))
+        .flex_shrink_0()
+        .bg(color(N50))
+        .px(px((sheet_w * 0.1).clamp(18.0, 56.0)))
+        .py(px((sheet_w * 0.09).clamp(18.0, 52.0)))
+        .flex()
+        .flex_col()
+        .gap(px(14.0))
+        .child(div().w(px(sheet_w * 0.42)).h(px(12.0)).rounded(px(4.0)).bg(color(N200)))
+        .child(div().w(px(sheet_w * 0.78)).h(px(7.0)).rounded(px(3.0)).bg(color(0xededf0)))
+        .child(div().w(px(sheet_w * 0.74)).h(px(7.0)).rounded(px(3.0)).bg(color(0xededf0)))
+        .child(div().w(px(sheet_w * 0.68)).h(px(7.0)).rounded(px(3.0)).bg(color(0xededf0)))
+        .child(
+            div()
+                .flex_1()
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_size(px(12.0))
+                .text_color(color(N450))
+                .child(format!("Page {page_num}")),
+        );
+
+    if show_page_footer {
+        div()
+            .flex()
+            .flex_col()
+            .items_center()
+            .gap(px(6.0))
+            .child(sheet)
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .text_color(color(N450))
+                    .child(format!("Page {page_num} of {total_pages}")),
+            )
+            .into_any_element()
+    } else {
+        sheet.into_any_element()
+    }
 }
 
 #[inline(never)]
@@ -1278,12 +1571,12 @@ fn render_preview_bottom_progressive_blur(
             let pyramids: Vec<Option<&GaussianPyramid>> = snapshot
                 .pages
                 .iter()
-                .map(|p| p.blur_pyramid.as_deref())
+                .map(|p| p.as_ref().and_then(|asset| asset.blur_pyramid.as_deref()))
                 .collect();
-            let bases: Vec<&PageBaseBitmap> = snapshot
+            let bases: Vec<Option<&PageBaseBitmap>> = snapshot
                 .pages
                 .iter()
-                .map(|p| p.base_bitmap.as_ref())
+                .map(|p| p.as_ref().map(|asset| asset.base_bitmap.as_ref()))
                 .collect();
             if let Some(img) = blur_cache.borrow_mut().composite_from_snapshot(
                 bounds,
@@ -1597,6 +1890,9 @@ fn estimate_block_height(
         }
         DocBlock::Image { .. } => 140.0,
         DocBlock::TikzCd { rows, .. } => rows.len().max(1) as f32 * 16.0 + 8.0,
+        DocBlock::Diagram { title, labels, .. } => {
+            34.0 + if title.is_some() { 18.0 } else { 0.0 } + labels.len() as f32 * 14.0
+        }
     }
 }
 
@@ -2123,6 +2419,46 @@ fn render_doc_block(
         DocBlock::TikzCd { rows, arrows, .. } => {
             render_tikzcd_preview(rows, arrows, scale).into_any_element()
         }
+        DocBlock::Diagram {
+            kind,
+            title,
+            labels,
+        } => div()
+            .w_full()
+            .my(px(4.0 * scale))
+            .px(px(12.0 * scale))
+            .py(px(9.0 * scale))
+            .rounded(px(4.0 * scale))
+            .bg(color(0xf6f7f9))
+            .border_1()
+            .border_color(color(0xd0d5dd))
+            .flex()
+            .flex_col()
+            .gap(px(3.0 * scale))
+            .child(
+                div()
+                    .text_size(px((7.2 * scale).clamp(5.8, 12.0)))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(color(0x475467))
+                    .child(kind.to_uppercase()),
+            )
+            .when_some(title.clone(), |d, t| {
+                d.child(
+                    div()
+                        .text_size(px((8.8 * scale).clamp(6.8, 15.0)))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(N950))
+                        .child(t),
+                )
+            })
+            .children(labels.iter().map(|lbl| {
+                div()
+                    .font_family(FONT_MONO)
+                    .text_size(px((7.6 * scale).clamp(6.0, 13.0)))
+                    .text_color(color(N600))
+                    .child(lbl.clone())
+            }))
+            .into_any_element(),
     }
 }
 
@@ -3181,5 +3517,46 @@ mod tests {
         assert_eq!(zoom_percent_from_slider_x(20.0, 100.0, 100.0), 50);
         assert_eq!(zoom_percent_from_slider_x(400.0, 100.0, 100.0), 400);
         assert_eq!(zoom_percent_from_slider_x(50.0, 100.0, 0.0), 100);
+    }
+
+    #[test]
+    fn visible_page_range_handles_200_page_document() {
+        let heights = vec![700.0f32; 200];
+        assert_eq!(visible_page_range(&heights, 0.0, 800.0, 20.0), (0, 1));
+        let mid_scroll = 100.0 * 720.0;
+        let (s, e) = visible_page_range(&heights, mid_scroll, 800.0, 20.0);
+        assert!(s <= 100 && e >= 100, "got ({s}, {e})");
+        let end_scroll = 199.0 * 720.0;
+        let (es, ee) = visible_page_range(&heights, end_scroll, 800.0, 20.0);
+        assert_eq!(ee, 199);
+        assert!(es >= 198);
+    }
+
+    #[test]
+    fn pdf_scrollbar_geometry_and_drag_mapping_185_pages() {
+        assert_eq!(compute_pdf_scrollbar_geometry(600.0, 620.0, 500.0, 0.0), None);
+        assert_eq!(compute_pdf_scrollbar_geometry(600.0, 620.0, 620.5, 0.0), None);
+
+        let track_h = 600.0;
+        let vp_h = 616.0;
+        let content_h = 185.0 * 740.0;
+        let max_scroll = content_h - vp_h;
+        let (top0, th) = compute_pdf_scrollbar_geometry(track_h, vp_h, content_h, 0.0).unwrap();
+        assert!((top0 - 0.0).abs() < 0.01);
+        assert!((th - 32.0).abs() < 0.01);
+
+        let (top_end, _) =
+            compute_pdf_scrollbar_geometry(track_h, vp_h, content_h, max_scroll).unwrap();
+        assert!((top_end - (track_h - th)).abs() < 0.01);
+
+        let s0 = pdf_scroll_y_for_thumb_drag(0.0, 0.0, track_h, max_scroll, th);
+        assert!(s0.abs() < 0.1);
+
+        let usable = track_h - th;
+        let smid = pdf_scroll_y_for_thumb_drag(usable * 0.5 + 16.0, 16.0, track_h, max_scroll, th);
+        assert!((smid - max_scroll * 0.5).abs() < 10.0);
+
+        let send = pdf_scroll_y_for_thumb_drag(track_h + 40.0, 0.0, track_h, max_scroll, th);
+        assert!((send - max_scroll).abs() < 0.1);
     }
 }

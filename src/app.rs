@@ -25,20 +25,22 @@ use crate::components::ai_dock::{AiComposerState, AiDockPopover, AiModelOption};
 use crate::ui::anim;
 use crate::render::blur::{PagePlacement, PreviewBlurCache, ProgressiveBlurConfig};
 use crate::render::pdf_raster::{
-    PreviewRenderCache, PreviewZoomKey, RenderedDocumentSnapshot, quantize_paper_width,
-    render_document_snapshot_incremental,
+    PreviewRenderCache, PreviewZoomKey, compute_cull_window, quantize_paper_width,
+    render_document_snapshot_windowed,
 };
 use crate::ui::smooth_scroll::SmoothScrollRegistry;
 
+use crate::components::changelog_modal::{ChangelogPopupState, render_changelog_popup};
 use crate::components::code_editor::{CodeEditorEvent, LatexCodeEditor};
 use crate::components::pdf_preview::{
     count_pdf_search_matches_in_blocks, count_pdf_search_matches_in_pages, page_for_scroll_y,
-    page_scroll_y_offset, paginate_blocks, preview_content_height,
+    page_scroll_y_offset, paginate_blocks, preview_content_height, visible_page_range,
 };
 use crate::components::settings_panel::{SettingsTab, render_settings_modal};
 use crate::components::text_input::{TextInput, TextInputEvent};
 use crate::components::titlebar::render_floating_window_controls;
-use crate::latex::compiler::{CompileResult, CompileStatus, compile_project};
+use crate::latex::compiler::{CompileResult, CompileStatus, compile_project_with_reason};
+use crate::latex::packages::{detect_tex_engine_for_source, download_package_on_demand};
 use crate::latex::diff::{
     DiffHunk, accept_hunk_in_hunks, compute_diff_hunks, format_change_log_message,
     parse_ai_latex_edit_response, reject_all_remaining_hunks, reject_hunk_in_text,
@@ -170,6 +172,7 @@ pub enum ActiveMenu {
     DashboardNew,
     DashboardImport,
     ProjectRow(String),
+    #[allow(dead_code)]
     ProjectMenu,
     PageStyleOptions,
     PreviewMoreOptions,
@@ -181,8 +184,6 @@ pub enum ActiveMenu {
 pub enum ActiveModal {
     RenameProject(String),
     RenameSidebarItem { rel_path: String, is_folder: bool },
-    ImportFolder,
-    ImportTexFile,
     ExportProject(String),
 }
 
@@ -204,6 +205,42 @@ pub const MIN_EDITOR_WIDTH: f32 = 320.0;
 pub const MIN_RIGHT_PANE_WIDTH: f32 = 520.0;
 pub const MAX_RIGHT_PANE_WIDTH: f32 = 760.0;
 pub const DEFAULT_RIGHT_PANE_WIDTH: f32 = 520.0;
+pub const FAST_SCROLL_VELOCITY_PX_S: f32 = 2200.0;
+pub const FAST_SCROLL_RESUME_VELOCITY_PX_S: f32 = 1100.0;
+pub const FAST_SCROLL_DISTANCE_PAGES: f32 = 2.5;
+
+/// Returns `true` when scrolling is fast enough or jumping far enough that intermediate PDF
+/// page rasterization should be deferred until scrolling slows down or settles.
+pub fn is_fast_scrolling(velocity_px_s: f32, target_delta_px: f32, avg_page_h: f32) -> bool {
+    let page_h = avg_page_h.max(200.0);
+    velocity_px_s >= FAST_SCROLL_VELOCITY_PX_S
+        || target_delta_px >= page_h * FAST_SCROLL_DISTANCE_PAGES
+}
+
+fn resolve_effective_engine_for_file(
+    settings: &AppSettings,
+    meta: &mut crate::models::ProjectMeta,
+    summary: &mut ProjectSummary,
+    file_name: &str,
+    source: &str,
+) -> (TexEngine, String) {
+    if settings.auto_select_tex_engine {
+        let detected = detect_tex_engine_for_source(source);
+        meta.file_tex_engines
+            .insert(file_name.to_string(), detected.engine);
+        if file_name == summary.active_main_file {
+            summary.tex_engine = detected.engine;
+        }
+        (detected.engine, detected.reason)
+    } else {
+        let eng = meta
+            .file_tex_engines
+            .get(file_name)
+            .copied()
+            .unwrap_or(summary.tex_engine);
+        (eng, "Manual selection".to_string())
+    }
+}
 
 pub fn clamp_right_pane_width(
     desired: f32,
@@ -380,12 +417,28 @@ pub struct WorkspaceState {
     pub pdf_viewport_size: Rc<Cell<[f32; 2]>>,
     pub pdf_zoom_slider_bounds: Rc<Cell<[f32; 2]>>,
     pub dragging_zoom_slider: bool,
+    pub pdf_scrollbar_track_bounds: Rc<Cell<[f32; 2]>>,
+    pub dragging_pdf_scrollbar: bool,
+    pub pdf_scrollbar_grab_offset_y: f32,
+    pub pdf_scrollbar_thumb_h: f32,
     pub preview_zoom_debounce_active: bool,
     pub pdf_scroll_target_x: Option<f32>,
     pub pdf_scroll_target_y: Option<f32>,
     pub pdf_scroll_from_page_jump: bool,
     pub pdf_scroll_last_frame: Option<Instant>,
     pub pdf_scroll_frame_scheduled: bool,
+    pub pdf_scroll_velocity_px_s: f32,
+    pub pdf_fast_scroll_active: bool,
+    pub _pdf_scroll_settle_task: Option<Task<()>>,
+    pub preview_render_inflight_window: Option<std::ops::RangeInclusive<usize>>,
+    pub active_file_engine: TexEngine,
+    pub active_file_engine_reason: String,
+    pub downloading_packages: BTreeSet<String>,
+    pub failed_packages: BTreeSet<String>,
+    pub pkg_download_progress: Option<PackageDownloadProgress>,
+    pub pkg_download_hovered: bool,
+    pub _pkg_download_task: Option<Task<()>>,
+    pub _pkg_download_done_clear_task: Option<Task<()>>,
     pub last_window_width: f32,
     pub live_compile_inflight: bool,
     pub live_compile_pending: bool,
@@ -407,6 +460,32 @@ pub struct WorkspaceState {
     pub _voice_live_task: Option<Task<()>>,
     pub _voice_transcribe_task: Option<Task<()>>,
     pub _subscriptions: Vec<Subscription>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageDownloadProgress {
+    pub total: usize,
+    pub completed: usize,
+    pub succeeded: usize,
+    pub failed: usize,
+    pub current_package: Option<String>,
+    pub packages: Vec<String>,
+    pub completed_status: Vec<(String, bool)>,
+    pub active: bool,
+}
+
+impl PackageDownloadProgress {
+    pub fn fraction(&self) -> f32 {
+        if self.total == 0 {
+            return 1.0;
+        }
+        (self.completed as f32 / self.total as f32).clamp(0.0, 1.0)
+    }
+
+    #[allow(dead_code)]
+    pub fn percent(&self) -> u32 {
+        (self.fraction() * 100.0).round() as u32
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -551,17 +630,15 @@ impl WorkspaceState {
     pub fn preview_page_heights(&self, window_width: f32, cx: &App) -> Vec<f32> {
         let max_pages = self.total_preview_pages();
         let (desired_key, paper_w) = self.compute_preview_zoom_key(window_width, cx);
-        if let Some(snap) = self.preview_render_cache.find_best_for_display(&desired_key) {
+        if let Some(snap) = self.preview_render_cache.find_best_for_display(&desired_key)
+            && snap.page_sizes.len() == max_pages
+        {
             return snap
-                .pages
+                .page_sizes
                 .iter()
-                .map(|p| {
-                    let ratio = if p.logical_w > 0.0 {
-                        paper_w / p.logical_w
-                    } else {
-                        1.0
-                    };
-                    p.logical_h * ratio
+                .map(|&(lw, lh)| {
+                    let ratio = if lw > 0.0 { paper_w / lw } else { 1.0 };
+                    lh * ratio
                 })
                 .collect();
         }
@@ -685,6 +762,8 @@ pub struct PrismApp {
     pub update_manual_check: bool,
     _update_task: Option<Task<()>>,
     _update_poll_task: Option<Task<()>>,
+    pub changelog_popup: ChangelogPopupState,
+    pub root_focus: gpui::FocusHandle,
     pub projects: Vec<ProjectSummary>,
     pub screen: AppScreen,
     pub dashboard_view: ViewMode,
@@ -808,8 +887,9 @@ impl PrismApp {
                 }
             });
 
-        let force_onboarding = std::env::args().any(|a| a == "--onboarding")
-            || std::env::var("PRISM_FORCE_ONBOARDING").ok().as_deref() == Some("1");
+        let force_onboarding = crate::models::is_dev_build()
+            && (std::env::args().any(|a| a == "--onboarding")
+                || std::env::var("PRISM_FORCE_ONBOARDING").ok().as_deref() == Some("1"));
         let (initial_screen, onboarding_sub) =
             if force_onboarding || !settings.onboarding_completed {
                 let (state, sub) = Self::create_onboarding_screen(&settings, cx);
@@ -817,6 +897,15 @@ impl PrismApp {
             } else {
                 (AppScreen::Dashboard, None)
             };
+
+        let mut changelog_popup = ChangelogPopupState::new();
+        let current_ver = updater::current_app_version();
+        if settings.onboarding_completed
+            && !force_onboarding
+            && settings.last_seen_changelog_version != current_ver
+        {
+            changelog_popup.open_with_video();
+        }
 
         updater::cleanup_stale_old_exe();
         let update_boot_task = cx.spawn(async move |this, cx| {
@@ -857,6 +946,8 @@ impl PrismApp {
             update_manual_check: false,
             _update_task: Some(update_boot_task),
             _update_poll_task: None,
+            changelog_popup,
+            root_focus: cx.focus_handle(),
             projects,
             screen: initial_screen,
             dashboard_view: ViewMode::List,
@@ -915,14 +1006,43 @@ impl PrismApp {
     }
 
     pub fn start_onboarding(&mut self, cx: &mut Context<Self>) {
+        if !crate::models::is_dev_build() {
+            return;
+        }
         self.open_menu = None;
         self.modal = None;
         self.settings_open = false;
+        self.changelog_popup
+            .close_and_stop(&mut self.pending_dropped_images);
         self.voice_install_status = crate::services::voice::eloquent_install_status();
         let (state, sub) = Self::create_onboarding_screen(&self.settings, cx);
         self._onboarding_subscription = Some(sub);
         self.screen = AppScreen::Onboarding(Box::new(state));
         self.screen_transition_seq = self.screen_transition_seq.wrapping_add(1);
+        cx.notify();
+    }
+
+    pub fn open_changelog_popup(&mut self, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.settings_open = false;
+        if let Some(old) = self.settings_backdrop_blur.take() {
+            self.pending_dropped_images.push(old);
+        }
+        self.changelog_popup.open_with_video();
+        cx.notify();
+    }
+
+    pub fn close_changelog_popup(&mut self, cx: &mut Context<Self>) {
+        if !self.changelog_popup.open {
+            return;
+        }
+        self.changelog_popup
+            .close_and_stop(&mut self.pending_dropped_images);
+        let current_ver = updater::current_app_version();
+        if self.settings.last_seen_changelog_version != current_ver {
+            self.settings.last_seen_changelog_version = current_ver;
+            self.persist_settings_live(cx);
+        }
         cx.notify();
     }
 
@@ -1067,10 +1187,16 @@ impl PrismApp {
         if !skip && start_action == OnboardingStartAction::OpenSampleProject {
             if let Some(first_id) = self.projects.first().map(|p| p.id.clone()) {
                 self.open_project(&first_id, window, cx);
+                if self.settings.last_seen_changelog_version != updater::current_app_version() {
+                    self.changelog_popup.open_with_video();
+                }
                 return;
             }
         }
         self.screen = AppScreen::Dashboard;
+        if self.settings.last_seen_changelog_version != updater::current_app_version() {
+            self.changelog_popup.open_with_video();
+        }
         cx.notify();
     }
 
@@ -1385,7 +1511,7 @@ impl PrismApp {
         }
         let wrap_default = self.settings.default_word_wrap;
         let blur_default = self.settings.editor_progressive_blur;
-        let show_diag = self.settings.show_diagnostics;
+        let show_diag = self.settings.effective_show_diagnostics();
         if let AppScreen::Workspace(w) = &mut self.screen {
             if !show_diag && w.tools_tab == ToolsTab::AiDebug {
                 w.tools_tab = ToolsTab::ProjectInfo;
@@ -1643,48 +1769,6 @@ impl PrismApp {
                     self.show_toast("Project renamed", cx);
                 }
             }
-            ActiveModal::ImportFolder => {
-                if val.is_empty() {
-                    return;
-                }
-                let storage = self.storage.clone();
-                let path = PathBuf::from(&val);
-                let task = cx.spawn(async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { storage.import_folder(&path) })
-                        .await;
-                    let _ = this.update(cx, |this, cx| match res {
-                        Ok(data) => {
-                            this.refresh_projects();
-                            this.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
-                        }
-                        Err(e) => this.show_toast(format!("Import failed: {e}"), cx),
-                    });
-                });
-                self._io_task = Some(task);
-            }
-            ActiveModal::ImportTexFile => {
-                if val.is_empty() {
-                    return;
-                }
-                let storage = self.storage.clone();
-                let path = PathBuf::from(&val);
-                let task = cx.spawn(async move |this, cx| {
-                    let res = cx
-                        .background_executor()
-                        .spawn(async move { storage.import_tex_file(&path) })
-                        .await;
-                    let _ = this.update(cx, |this, cx| match res {
-                        Ok(data) => {
-                            this.refresh_projects();
-                            this.show_toast(format!("Imported \"{}\"", data.summary.name), cx);
-                        }
-                        Err(e) => this.show_toast(format!("Import failed: {e}"), cx),
-                    });
-                });
-                self._io_task = Some(task);
-            }
             ActiveModal::ExportProject(pid) => {
                 if val.is_empty() {
                     return;
@@ -1749,6 +1833,92 @@ impl PrismApp {
             }
             Err(e) => self.show_toast(format!("Failed to create example: {e}"), cx),
         }
+    }
+
+    pub fn import_tex_file_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Import".into()),
+        });
+        let storage = self.storage.clone();
+        let win_handle = window.window_handle();
+        let entity = cx.entity().clone();
+        let task = cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let res = cx
+                .background_executor()
+                .spawn(async move {
+                    if path.is_dir() {
+                        storage.import_folder(&path)
+                    } else {
+                        storage.import_tex_file(&path)
+                    }
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(data) => {
+                    this.refresh_projects();
+                    let pid = data.summary.id.clone();
+                    let name = data.summary.name.clone();
+                    this.show_toast(format!("Imported \"{name}\""), cx);
+                    let _ = cx.update_window(win_handle, |_, w, app_cx| {
+                        let _ = entity.update(app_cx, |this, cx| {
+                            this.open_project(&pid, w, cx);
+                        });
+                    });
+                }
+                Err(e) => this.show_toast(format!("Import failed: {e}"), cx),
+            });
+        });
+        self._io_task = Some(task);
+    }
+
+    pub fn import_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: false,
+            directories: true,
+            multiple: false,
+            prompt: Some("Import Folder".into()),
+        });
+        let storage = self.storage.clone();
+        let win_handle = window.window_handle();
+        let entity = cx.entity().clone();
+        let task = cx.spawn(async move |this, cx| {
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let res = cx
+                .background_executor()
+                .spawn(async move { storage.import_folder(&path) })
+                .await;
+            let _ = this.update(cx, |this, cx| match res {
+                Ok(data) => {
+                    this.refresh_projects();
+                    let pid = data.summary.id.clone();
+                    let name = data.summary.name.clone();
+                    this.show_toast(format!("Imported \"{name}\""), cx);
+                    let _ = cx.update_window(win_handle, |_, w, app_cx| {
+                        let _ = entity.update(app_cx, |this, cx| {
+                            this.open_project(&pid, w, cx);
+                        });
+                    });
+                }
+                Err(e) => this.show_toast(format!("Import failed: {e}"), cx),
+            });
+        });
+        self._io_task = Some(task);
     }
 
     pub fn duplicate_project(&mut self, pid: &str, cx: &mut Context<Self>) {
@@ -2010,7 +2180,21 @@ impl PrismApp {
             .cloned()
             .collect();
         let project_files = project.files.clone();
-        let project_engine = project.summary.tex_engine;
+        let mut project_meta_mut = project.meta.clone();
+        let mut project_summary_mut = project.summary.clone();
+        let (project_engine, project_engine_reason) = resolve_effective_engine_for_file(
+            &self.settings,
+            &mut project_meta_mut,
+            &mut project_summary_mut,
+            &main_file,
+            &main_text,
+        );
+        let mut project = project;
+        project.meta = project_meta_mut;
+        project.summary = project_summary_mut;
+        let _ = self
+            .storage
+            .save_project_meta(&project.summary.id, &project.meta);
         let project_id_owned = project_id.to_string();
         let init_pid_check = project_id.to_string();
 
@@ -2028,6 +2212,11 @@ impl PrismApp {
         let compile_result = CompileResult {
             status: CompileStatus::CompiledLivePreview,
             engine_label: "Preparing preview...".to_string(),
+            resolved_engine: project_engine,
+            engine_reason: project_engine_reason.clone(),
+            downloaded_packages: Vec::new(),
+            missing_packages: Vec::new(),
+            package_audit: Vec::new(),
             diagnostics: Vec::new(),
             doc: crate::latex::parser::LatexDoc::default(),
             existing_images: std::collections::HashSet::new(),
@@ -2342,12 +2531,28 @@ impl PrismApp {
             pdf_viewport_size: Rc::new(Cell::new([0.0, 0.0])),
             pdf_zoom_slider_bounds: Rc::new(Cell::new([0.0, 0.0])),
             dragging_zoom_slider: false,
+            pdf_scrollbar_track_bounds: Rc::new(Cell::new([0.0, 0.0])),
+            dragging_pdf_scrollbar: false,
+            pdf_scrollbar_grab_offset_y: 0.0,
+            pdf_scrollbar_thumb_h: 32.0,
             preview_zoom_debounce_active: false,
             pdf_scroll_target_x: None,
             pdf_scroll_target_y: None,
             pdf_scroll_from_page_jump: false,
             pdf_scroll_last_frame: None,
             pdf_scroll_frame_scheduled: false,
+            pdf_scroll_velocity_px_s: 0.0,
+            pdf_fast_scroll_active: false,
+            _pdf_scroll_settle_task: None,
+            preview_render_inflight_window: None,
+            active_file_engine: project_engine,
+            active_file_engine_reason: project_engine_reason.clone(),
+            downloading_packages: BTreeSet::new(),
+            failed_packages: BTreeSet::new(),
+            pkg_download_progress: None,
+            pkg_download_hovered: false,
+            _pkg_download_task: None,
+            _pkg_download_done_clear_task: None,
             last_window_width: initial_win_w,
             live_compile_inflight: false,
             live_compile_pending: false,
@@ -2403,12 +2608,13 @@ impl PrismApp {
                         .collect();
                     let outline = parse_outline(&main_text_bg);
                     let stats = compute_stats(&main_text_bg);
-                    let compile_result = compile_project(
+                    let compile_result = compile_project_with_reason(
                         &project_dir_bg,
                         &main_file_bg,
                         &main_text_bg,
                         &project_files,
                         project_engine,
+                        project_engine_reason,
                         false,
                     );
                     let pages = match initial_preview_layout {
@@ -2430,7 +2636,8 @@ impl PrismApp {
                             }
                         }
                     };
-                    let snapshot = render_document_snapshot_incremental(
+                    let init_window = compute_cull_window(0, 0, pages_for_render.len());
+                    let snapshot = render_document_snapshot_windowed(
                         &project_dir_bg,
                         &compile_result,
                         &pages_for_render,
@@ -2438,6 +2645,7 @@ impl PrismApp {
                         &blur_config_bg,
                         None,
                         false,
+                        Some(init_window),
                     );
                     (
                         loaded_secondary,
@@ -2485,6 +2693,7 @@ impl PrismApp {
                 if should_compute_ats {
                     this.ensure_ats_report_computed(cx);
                 }
+                this.maybe_download_missing_packages(cx);
             });
         });
         if let AppScreen::Workspace(w) = &mut self.screen {
@@ -2592,6 +2801,7 @@ impl PrismApp {
             comp_text,
             existing_files,
             engine,
+            engine_reason,
             page_size,
             rotation_deg,
             preview_layout,
@@ -2599,6 +2809,9 @@ impl PrismApp {
             desired_key,
             prev_snapshot,
             render_preview_live,
+            scroll_y,
+            viewport_h,
+            win_w,
         ) = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
@@ -2616,15 +2829,26 @@ impl PrismApp {
                 .get(&active_file)
                 .cloned()
                 .unwrap_or_else(|| w.editor.read(cx).text().to_string());
+            let (engine, engine_reason) = resolve_effective_engine_for_file(
+                &self.settings,
+                &mut w.project.meta,
+                &mut w.project.summary,
+                &active_file,
+                &comp_text,
+            );
+            w.active_file_engine = engine;
+            w.active_file_engine_reason = engine_reason.clone();
             let (desired_key, _) = w.compute_preview_zoom_key(w.last_window_width, cx);
             let prev_snapshot = w.preview_render_cache.find_best_for_display(&desired_key);
             let render_preview_live = !(w.tools_open && !w.preview_fullscreen);
+            let [_, vp_h_raw] = w.pdf_viewport_size.get();
             (
                 w.project.summary.id.clone(),
                 active_file,
                 comp_text,
                 w.project.files.clone(),
-                w.project.summary.tex_engine,
+                engine,
+                engine_reason,
                 w.page_size,
                 w.rotation_deg,
                 w.preview_layout,
@@ -2632,6 +2856,9 @@ impl PrismApp {
                 desired_key,
                 prev_snapshot,
                 render_preview_live,
+                w.pdf_scroll_y,
+                if vp_h_raw > 20.0 { vp_h_raw } else { 800.0 },
+                w.last_window_width,
             )
         };
 
@@ -2642,12 +2869,13 @@ impl PrismApp {
                 .spawn(async move {
                     let outline = parse_outline(&comp_text);
                     let stats = compute_stats(&comp_text);
-                    let compile_result = compile_project(
+                    let compile_result = compile_project_with_reason(
                         &project_dir,
                         &comp_file,
                         &comp_text,
                         &existing_files,
                         engine,
+                        engine_reason,
                         false,
                     );
                     let pages = match preview_layout {
@@ -2671,7 +2899,24 @@ impl PrismApp {
                                 }
                             }
                         };
-                        Some(render_document_snapshot_incremental(
+                        let (raw_pt_w, raw_pt_h) = page_size.dimensions_pt();
+                        let (pt_w, pt_h) = if rotation_deg % 180 == 0 {
+                            (raw_pt_w, raw_pt_h)
+                        } else {
+                            (raw_pt_h, raw_pt_w)
+                        };
+                        let est_h = (win_w.clamp(360.0, 820.0) * (pt_h / pt_w))
+                            + if preview_layout == PreviewLayout::Segmented
+                                && pages_for_render.len() > 1
+                            {
+                                24.0
+                            } else {
+                                0.0
+                            };
+                        let heights = vec![est_h; pages_for_render.len()];
+                        let (vs, ve) = visible_page_range(&heights, scroll_y, viewport_h, 20.0);
+                        let cull_win = compute_cull_window(vs, ve, pages_for_render.len());
+                        Some(render_document_snapshot_windowed(
                             &project_dir,
                             &compile_result,
                             &pages_for_render,
@@ -2679,6 +2924,7 @@ impl PrismApp {
                             &blur_config,
                             prev_snapshot.as_deref(),
                             false,
+                            Some(cull_win),
                         ))
                     } else {
                         None
@@ -2732,6 +2978,7 @@ impl PrismApp {
                     this.schedule_preview_idle_upgrade(cx);
                 }
                 this.ensure_ats_report_computed(cx);
+                this.maybe_download_missing_packages(cx);
             });
         });
 
@@ -2794,6 +3041,46 @@ impl PrismApp {
             crate::components::pdf_preview::zoom_percent_from_slider_x(mouse_x, track_x, track_w)
         };
         self.set_preview_zoom_percent(target_pct, cx);
+    }
+
+    pub fn start_pdf_scrollbar_drag(
+        &mut self,
+        event: &MouseDownEvent,
+        thumb_top: f32,
+        thumb_h: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let AppScreen::Workspace(w) = &mut self.screen else {
+            return;
+        };
+        let (_, max_y) = w.preview_scroll_bounds(window, cx);
+        let [track_top, track_h] = w.pdf_scrollbar_track_bounds.get();
+        let local_y = f32::from(event.position.y) - track_top;
+        w.pdf_scroll_target_y = None;
+        w.pdf_scroll_from_page_jump = false;
+        w.pdf_scroll_velocity_px_s = 0.0;
+        w.dragging_pdf_scrollbar = true;
+        w.pdf_scrollbar_thumb_h = thumb_h;
+        if local_y >= thumb_top && local_y <= thumb_top + thumb_h {
+            w.pdf_scrollbar_grab_offset_y = local_y - thumb_top;
+        } else {
+            w.pdf_scrollbar_grab_offset_y = thumb_h * 0.5;
+            let next_y = crate::components::pdf_preview::pdf_scroll_y_for_thumb_drag(
+                local_y,
+                w.pdf_scrollbar_grab_offset_y,
+                track_h,
+                max_y,
+                thumb_h,
+            );
+            w.pdf_scroll_y = next_y;
+            let win_w = f32::from(window.bounds().size.width).max(900.0);
+            let heights = w.preview_page_heights(win_w, cx);
+            w.current_page = page_for_scroll_y(&heights, next_y, 20.0);
+            // Single track-click jumps directly and settles immediately so the target page renders crisp.
+            w.pdf_fast_scroll_active = false;
+        }
+        cx.notify();
     }
 
     fn save_active_buffer(&mut self, cx: &mut Context<Self>) {
@@ -2864,6 +3151,17 @@ impl PrismApp {
             w.outline = parse_outline(&text);
             w.stats = compute_stats(&text);
             refresh_live_diagnostics_for_file(w, file_name, &text);
+            if file_name.ends_with(".tex") {
+                let (eng, reason) = resolve_effective_engine_for_file(
+                    &self.settings,
+                    &mut w.project.meta,
+                    &mut w.project.summary,
+                    file_name,
+                    &text,
+                );
+                w.active_file_engine = eng;
+                w.active_file_engine_reason = reason;
+            }
             window.focus(&w.editor.focus_handle(cx));
         }
         cx.notify();
@@ -2899,6 +3197,17 @@ impl PrismApp {
                     w.outline = parse_outline(&text);
                     w.stats = compute_stats(&text);
                     refresh_live_diagnostics_for_file(w, &fname, &text);
+                    if fname.ends_with(".tex") {
+                        let (eng, reason) = resolve_effective_engine_for_file(
+                            &self.settings,
+                            &mut w.project.meta,
+                            &mut w.project.summary,
+                            &fname,
+                            &text,
+                        );
+                        w.active_file_engine = eng;
+                        w.active_file_engine_reason = reason;
+                    }
                     window.focus(&w.editor.focus_handle(cx));
                 }
             }
@@ -3492,7 +3801,7 @@ impl PrismApp {
                 text
             };
 
-            let diags = if settings.show_diagnostics && w.ai_attach_diagnostics {
+            let diags = if settings.effective_show_diagnostics() && w.ai_attach_diagnostics {
                 w.compile_result
                     .diagnostics
                     .iter()
@@ -3729,7 +4038,7 @@ impl PrismApp {
     }
 
     pub fn open_ai_debug_tab(&mut self, cx: &mut Context<Self>) {
-        if !self.settings.show_diagnostics {
+        if !self.settings.effective_show_diagnostics() {
             return;
         }
         if let AppScreen::Workspace(w) = &mut self.screen {
@@ -4214,7 +4523,7 @@ impl PrismApp {
                 .and_then(|t| t.lock().ok())
                 .is_some_and(|t| t.ttft_ms.is_none())
         };
-        let (telemetry_pill, has_error) = if !self.settings.show_diagnostics {
+        let (telemetry_pill, has_error) = if !self.settings.effective_show_diagnostics() {
             (None, false)
         } else if let Some(first) = ws.ai_debug_traces.first()
             && let Ok(t) = first.lock()
@@ -4253,7 +4562,7 @@ impl PrismApp {
             active_file: active_file.to_string(),
             selection_lines,
             diagnostics_count: ws.compile_result.diagnostics.len(),
-            show_diagnostics: self.settings.show_diagnostics,
+            show_diagnostics: self.settings.effective_show_diagnostics(),
             attach_file: ws.ai_attach_file,
             attach_diagnostics: ws.ai_attach_diagnostics,
             reasoning_level: ws.ai_reasoning_level,
@@ -4292,6 +4601,8 @@ impl PrismApp {
             copied_key: ws.ai_copied_key.clone(),
             voice_state: ws.voice_state,
             voice_active_here: false,
+            pkg_download_progress: ws.pkg_download_progress.clone(),
+            pkg_download_hovered: ws.pkg_download_hovered,
         }
     }
 
@@ -5813,7 +6124,7 @@ impl PrismApp {
                 .get(&target_file)
                 .cloned()
                 .unwrap_or_else(|| w.editor.read(cx).text().to_string());
-            let diags = if settings.show_diagnostics && w.ai_attach_diagnostics {
+            let diags = if settings.effective_show_diagnostics() && w.ai_attach_diagnostics {
                 w.compile_result
                     .diagnostics
                     .iter()
@@ -5824,7 +6135,7 @@ impl PrismApp {
             };
             let selection_context = w.editor.read(cx).selected_line_context();
             let document_context = if w.ai_attach_file
-                || (settings.show_diagnostics && w.ai_attach_diagnostics)
+                || (settings.effective_show_diagnostics() && w.ai_attach_diagnostics)
                 || selection_context.is_some()
             {
                 Some(AiDocumentContext {
@@ -6523,12 +6834,16 @@ impl PrismApp {
             source,
             existing_files,
             engine,
+            engine_reason,
             page_size,
             rotation_deg,
             preview_layout,
             blur_config,
             desired_key,
             prev_snapshot,
+            scroll_y,
+            vp_h,
+            win_w,
         ) = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
@@ -6542,18 +6857,35 @@ impl PrismApp {
             w.preview_render_inflight = None;
             w.live_compile_inflight = true;
             w.live_compile_pending = false;
+            let (engine, engine_reason) = resolve_effective_engine_for_file(
+                &self.settings,
+                &mut w.project.meta,
+                &mut w.project.summary,
+                &main,
+                &source,
+            );
+            w.active_file_engine = engine;
+            w.active_file_engine_reason = engine_reason.clone();
+            let [_, vp_h_raw] = w.pdf_viewport_size.get();
+            let scroll_y = w.pdf_scroll_y;
+            let vp_h = if vp_h_raw > 20.0 { vp_h_raw } else { 800.0 };
+            let win_w = w.last_window_width;
             (
                 w.project.summary.id.clone(),
                 main,
                 source,
                 w.project.files.clone(),
-                w.project.summary.tex_engine,
+                engine,
+                engine_reason,
                 w.page_size,
                 w.rotation_deg,
                 w.preview_layout,
                 w.preview_blur_config,
                 desired_key,
                 prev_snapshot,
+                scroll_y,
+                vp_h,
+                win_w,
             )
         };
         let project_dir = self.storage.project_dir(&pid);
@@ -6561,12 +6893,13 @@ impl PrismApp {
             let (compile_result, pages, snapshot) = cx
                 .background_executor()
                 .spawn(async move {
-                    let compile_result = compile_project(
+                    let compile_result = compile_project_with_reason(
                         &project_dir,
                         &main,
                         &source,
                         &existing_files,
                         engine,
+                        engine_reason,
                         true,
                     );
                     let pages = match preview_layout {
@@ -6588,7 +6921,24 @@ impl PrismApp {
                             }
                         }
                     };
-                    let snapshot = render_document_snapshot_incremental(
+                    let (raw_pt_w, raw_pt_h) = page_size.dimensions_pt();
+                    let (pt_w, pt_h) = if rotation_deg % 180 == 0 {
+                        (raw_pt_w, raw_pt_h)
+                    } else {
+                        (raw_pt_h, raw_pt_w)
+                    };
+                    let est_h = (win_w.clamp(360.0, 820.0) * (pt_h / pt_w))
+                        + if preview_layout == PreviewLayout::Segmented
+                            && pages_for_render.len() > 1
+                        {
+                            24.0
+                        } else {
+                            0.0
+                        };
+                    let heights = vec![est_h; pages_for_render.len()];
+                    let (vs, ve) = visible_page_range(&heights, scroll_y, vp_h, 20.0);
+                    let cull_win = compute_cull_window(vs, ve, pages_for_render.len());
+                    let snapshot = render_document_snapshot_windowed(
                         &project_dir,
                         &compile_result,
                         &pages_for_render,
@@ -6596,6 +6946,7 @@ impl PrismApp {
                         &blur_config,
                         prev_snapshot.as_deref(),
                         false,
+                        Some(cull_win),
                     );
                     (compile_result, pages, snapshot)
                 })
@@ -6628,6 +6979,7 @@ impl PrismApp {
                 if let Some(l) = label {
                     this.show_toast(format!("Compiled with {l}"), cx);
                 }
+                this.maybe_download_missing_packages(cx);
             });
         });
         if let AppScreen::Workspace(w) = &mut self.screen {
@@ -6707,10 +7059,182 @@ impl PrismApp {
     pub fn set_engine(&mut self, engine: TexEngine, cx: &mut Context<Self>) {
         self.open_menu = None;
         if let AppScreen::Workspace(w) = &mut self.screen {
+            let active_file = match w.open_tabs.get(w.active_tab) {
+                Some(OpenTab::File(f)) if f.ends_with(".tex") => f.clone(),
+                _ => w.project.summary.active_main_file.clone(),
+            };
+            w.project
+                .meta
+                .file_tex_engines
+                .insert(active_file, engine);
             w.project.summary.tex_engine = engine;
+            w.active_file_engine = engine;
+            w.active_file_engine_reason = "Manual selection".to_string();
             let _ = self.storage.save_project_summary(&w.project.summary);
+            let _ = self
+                .storage
+                .save_project_meta(&w.project.summary.id, &w.project.meta);
         }
         self.run_compile(cx);
+    }
+
+    pub fn refresh_active_file_engine(&mut self, cx: &mut Context<Self>) {
+        let should_compile = if let AppScreen::Workspace(w) = &mut self.screen {
+            let active_file = match w.open_tabs.get(w.active_tab) {
+                Some(OpenTab::File(f)) if f.ends_with(".tex") => f.clone(),
+                _ => w.project.summary.active_main_file.clone(),
+            };
+            let source = w
+                .file_buffers
+                .get(&active_file)
+                .cloned()
+                .unwrap_or_default();
+            let (eng, reason) = resolve_effective_engine_for_file(
+                &self.settings,
+                &mut w.project.meta,
+                &mut w.project.summary,
+                &active_file,
+                &source,
+            );
+            w.active_file_engine = eng;
+            w.active_file_engine_reason = reason;
+            let _ = self
+                .storage
+                .save_project_meta(&w.project.summary.id, &w.project.meta);
+            let _ = self.storage.save_project_summary(&w.project.summary);
+            true
+        } else {
+            false
+        };
+        if should_compile {
+            self.dispatch_live_compile_and_render(cx);
+        }
+    }
+
+    pub fn maybe_download_missing_packages(&mut self, cx: &mut Context<Self>) {
+        let (pid, to_download) = {
+            let AppScreen::Workspace(w) = &mut self.screen else {
+                return;
+            };
+            if w._pkg_download_task.is_some() {
+                return;
+            }
+            let pending: Vec<String> = w
+                .compile_result
+                .missing_packages
+                .iter()
+                .filter(|pkg| {
+                    !w.downloading_packages.contains(*pkg) && !w.failed_packages.contains(*pkg)
+                })
+                .cloned()
+                .collect();
+            if pending.is_empty() {
+                return;
+            }
+            w._pkg_download_done_clear_task = None;
+            for pkg in &pending {
+                w.downloading_packages.insert(pkg.clone());
+            }
+            w.pkg_download_progress = Some(PackageDownloadProgress {
+                total: pending.len(),
+                completed: 0,
+                succeeded: 0,
+                failed: 0,
+                current_package: pending.first().cloned(),
+                packages: pending.clone(),
+                completed_status: Vec::new(),
+                active: true,
+            });
+            (w.project.summary.id.clone(), pending)
+        };
+
+        cx.notify();
+
+        let task = cx.spawn(async move |this, cx| {
+            let mut succeeded_count = 0usize;
+            for pkg in to_download {
+                let _ = this.update(cx, |this, cx| {
+                    if let AppScreen::Workspace(w) = &mut this.screen
+                        && w.project.summary.id == pid
+                        && let Some(prog) = w.pkg_download_progress.as_mut()
+                    {
+                        prog.current_package = Some(pkg.clone());
+                    }
+                    cx.notify();
+                });
+
+                let pkg_bg = pkg.clone();
+                let res = cx
+                    .background_executor()
+                    .spawn(async move { download_package_on_demand(&pkg_bg).map(|_| ()) })
+                    .await;
+
+                let ok = res.is_ok();
+                if ok {
+                    succeeded_count += 1;
+                }
+                let _ = this.update(cx, |this, cx| {
+                    if let AppScreen::Workspace(w) = &mut this.screen
+                        && w.project.summary.id == pid
+                    {
+                        w.downloading_packages.remove(&pkg);
+                        if !ok {
+                            w.failed_packages.insert(pkg.clone());
+                        }
+                        if let Some(prog) = w.pkg_download_progress.as_mut() {
+                            prog.completed += 1;
+                            if ok {
+                                prog.succeeded += 1;
+                            } else {
+                                prog.failed += 1;
+                            }
+                            prog.completed_status.push((pkg.clone(), ok));
+                        }
+                    }
+                    cx.notify();
+                });
+            }
+
+            let _ = this.update(cx, |this, cx| {
+                let mut recompile = false;
+                if let AppScreen::Workspace(w) = &mut this.screen
+                    && w.project.summary.id == pid
+                {
+                    w._pkg_download_task = None;
+                    if let Some(prog) = w.pkg_download_progress.as_mut() {
+                        prog.active = false;
+                        prog.current_package = None;
+                    }
+                    recompile = succeeded_count > 0;
+                    let clear_pid = pid.clone();
+                    let clear_task = cx.spawn(async move |this, cx| {
+                        cx.background_executor()
+                            .timer(Duration::from_secs(2))
+                            .await;
+                        let _ = this.update(cx, |this, cx| {
+                            if let AppScreen::Workspace(w) = &mut this.screen
+                                && w.project.summary.id == clear_pid
+                                && w.pkg_download_progress.as_ref().is_some_and(|p| !p.active)
+                            {
+                                w.pkg_download_progress = None;
+                                w.pkg_download_hovered = false;
+                                w._pkg_download_done_clear_task = None;
+                                cx.notify();
+                            }
+                        });
+                    });
+                    w._pkg_download_done_clear_task = Some(clear_task);
+                }
+                if recompile {
+                    this.dispatch_live_compile_and_render(cx);
+                }
+                cx.notify();
+            });
+        });
+
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w._pkg_download_task = Some(task);
+        }
     }
 
     pub fn create_workspace_snapshot(&mut self, cx: &mut Context<Self>) {
@@ -6942,6 +7466,10 @@ impl PrismApp {
         self.open_menu = None;
         self.modal = None;
         self.toast = None;
+        if self.changelog_popup.open {
+            self.close_changelog_popup(cx);
+            return;
+        }
         if self.settings_open {
             self.close_settings(cx);
             return;
@@ -7080,6 +7608,32 @@ impl PrismApp {
         let AppScreen::Workspace(w) = &mut self.screen else {
             return;
         };
+        if w.dragging_pdf_scrollbar {
+            let (_, max_y) = w.preview_scroll_bounds(window, cx);
+            let [track_top, track_h] = w.pdf_scrollbar_track_bounds.get();
+            let local_y = f32::from(event.position.y) - track_top;
+            let next_y = crate::components::pdf_preview::pdf_scroll_y_for_thumb_drag(
+                local_y,
+                w.pdf_scrollbar_grab_offset_y,
+                track_h,
+                max_y,
+                w.pdf_scrollbar_thumb_h,
+            );
+            w.pdf_scroll_y = next_y;
+            w.pdf_scroll_target_y = None;
+            w.pdf_scroll_from_page_jump = false;
+            let win_w = f32::from(window.bounds().size.width).max(900.0);
+            let heights = w.preview_page_heights(win_w, cx);
+            w.current_page = page_for_scroll_y(&heights, next_y, 20.0);
+            if w.cached_pages.len() > 8 {
+                w.pdf_fast_scroll_active = true;
+                w._preview_render_task = None;
+                w.preview_render_inflight = None;
+                w.preview_render_inflight_window = None;
+            }
+            cx.notify();
+            return;
+        }
         if let Some(drag) = w.pdf_selection_drag.clone() {
             let win_w = f32::from(window.bounds().size.width);
             if let Some(hit) =
@@ -7089,7 +7643,7 @@ impl PrismApp {
                 let rects = w
                     .preview_render_cache
                     .find_best_for_display(&desired_key)
-                    .and_then(|snap| snap.pages.get(drag.page_idx).cloned())
+                    .and_then(|snap| snap.page(drag.page_idx).cloned())
                     .and_then(|page| page.extract_selection(drag.anchor, hit))
                     .map(|sel| sel.rects_logical);
                 if let Some(d) = w.pdf_selection_drag.as_mut() {
@@ -7141,13 +7695,22 @@ impl PrismApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let had_dock_drag_hover = if let AppScreen::Workspace(w) = &mut self.screen {
+        let (had_dock_drag_hover, ended_pdf_sb) = if let AppScreen::Workspace(w) = &mut self.screen {
             w.dragging_splitter = None;
             w.dragging_zoom_slider = false;
-            w.ai_dock_drag_hover
+            let ended_sb = w.dragging_pdf_scrollbar;
+            if ended_sb {
+                w.dragging_pdf_scrollbar = false;
+                w.pdf_fast_scroll_active = false;
+                w.pdf_scroll_velocity_px_s = 0.0;
+            }
+            (w.ai_dock_drag_hover, ended_sb)
         } else {
-            false
+            (false, false)
         };
+        if ended_pdf_sb {
+            cx.notify();
+        }
         self.end_reasoning_slider_drag(cx);
         if had_dock_drag_hover {
             self.clear_ai_dock_drag_hover(cx);
@@ -7207,12 +7770,22 @@ impl PrismApp {
             w.file_buffers.insert(main_file.clone(), source.clone());
             w.outline = parse_outline(&source);
             w.stats = compute_stats(&source);
-            w.compile_result = compile_project(
+            let (eng, reason) = resolve_effective_engine_for_file(
+                &self.settings,
+                &mut w.project.meta,
+                &mut w.project.summary,
+                &main_file,
+                &source,
+            );
+            w.active_file_engine = eng;
+            w.active_file_engine_reason = reason.clone();
+            w.compile_result = compile_project_with_reason(
                 &project_dir,
                 &main_file,
                 &source,
                 &w.project.files,
-                w.project.summary.tex_engine,
+                eng,
+                reason,
                 true,
             );
             w.compile_revision = w.compile_revision.wrapping_add(1);
@@ -7223,6 +7796,7 @@ impl PrismApp {
             w._preview_idle_task = None;
             w._preview_render_task = None;
             w.preview_render_inflight = None;
+            w.preview_render_inflight_window = None;
             w.live_compile_inflight = false;
             w.live_compile_pending = false;
             w.last_window_width = window_width;
@@ -7239,7 +7813,12 @@ impl PrismApp {
                     }
                 }
             };
-            let fresh_snapshot = Arc::new(render_document_snapshot_incremental(
+            let [_, vp_h_raw] = w.pdf_viewport_size.get();
+            let vp_h = if vp_h_raw > 20.0 { vp_h_raw } else { 800.0 };
+            let heights = w.preview_page_heights(window_width, cx);
+            let (vs, ve) = visible_page_range(&heights, w.pdf_scroll_y, vp_h, 20.0);
+            let cull_win = compute_cull_window(vs, ve, pages_for_render.len());
+            let fresh_snapshot = Arc::new(render_document_snapshot_windowed(
                 &project_dir,
                 &w.compile_result,
                 &pages_for_render,
@@ -7247,11 +7826,13 @@ impl PrismApp {
                 &w.preview_blur_config,
                 None,
                 false,
+                Some(cull_win),
             ));
             w.preview_render_cache.insert(fresh_snapshot);
         }
 
         self.show_toast("Preview refreshed", cx);
+        self.maybe_download_missing_packages(cx);
         cx.notify();
     }
 
@@ -7269,7 +7850,7 @@ impl PrismApp {
         }
         let (desired_key, _) = ws.compute_preview_zoom_key(window_width, cx);
         let snapshot = ws.preview_render_cache.find_best_for_display(&desired_key)?;
-        let page_asset = snapshot.pages.get(page_idx)?;
+        let page_asset = snapshot.page(page_idx)?;
         if page_asset.logical_w <= 0.0 {
             return None;
         }
@@ -7311,7 +7892,7 @@ impl PrismApp {
             let page_opt = w
                 .preview_render_cache
                 .find_best_for_display(&desired_key)
-                .and_then(|snap| snap.pages.get(page_idx).cloned());
+                .and_then(|snap| snap.page(page_idx).cloned());
 
             if event.click_count >= 3 {
                 let line_len = page_opt
@@ -7375,7 +7956,7 @@ impl PrismApp {
             cx.notify();
             return;
         };
-        let Some(page_asset) = snapshot.pages.get(page_idx) else {
+        let Some(page_asset) = snapshot.page(page_idx) else {
             w.pdf_selection_rects = None;
             cx.notify();
             return;
@@ -7395,11 +7976,13 @@ impl PrismApp {
             .to_ascii_lowercase();
         let mut prefix_text = String::new();
         for p in 0..page_idx {
-            for line in snapshot.pages[p].text_lines.iter() {
-                if !prefix_text.is_empty() && !line.text.is_empty() {
-                    prefix_text.push(' ');
+            if let Some(prev_page) = snapshot.page(p) {
+                for line in prev_page.text_lines.iter() {
+                    if !prefix_text.is_empty() && !line.text.is_empty() {
+                        prefix_text.push(' ');
+                    }
+                    prefix_text.push_str(&line.text);
                 }
-                prefix_text.push_str(&line.text);
             }
         }
         for (li, line) in page_asset.text_lines.iter().enumerate() {
@@ -7656,6 +8239,7 @@ impl PrismApp {
             }
             return;
         }
+        let mut entered_fast_scroll = false;
         let should_schedule = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
@@ -7682,9 +8266,20 @@ impl PrismApp {
             if dy.abs() > 0.001 && max_y > 0.0 {
                 let next_target_y =
                     anim::accumulate_smooth_scroll_target(cur_y, w.pdf_scroll_target_y, dy, max_y);
-                if (next_target_y - cur_y).abs() > anim::SCROLL_SETTLE_EPSILON {
+                let delta_y = (next_target_y - cur_y).abs();
+                if delta_y > anim::SCROLL_SETTLE_EPSILON {
                     w.pdf_scroll_target_y = Some(next_target_y);
                     moved = true;
+                    let win_w = f32::from(window.bounds().size.width).max(900.0);
+                    let heights = w.preview_page_heights(win_w, cx);
+                    let avg_h = heights.first().copied().unwrap_or(720.0);
+                    if is_fast_scrolling(w.pdf_scroll_velocity_px_s, delta_y, avg_h) {
+                        w.pdf_fast_scroll_active = true;
+                        w._preview_render_task = None;
+                        w.preview_render_inflight = None;
+                        w.preview_render_inflight_window = None;
+                        entered_fast_scroll = true;
+                    }
                 }
             }
             if dx.abs() > 0.001 && max_x > 0.0 {
@@ -7705,6 +8300,9 @@ impl PrismApp {
             }
             !w.pdf_scroll_frame_scheduled
         };
+        if entered_fast_scroll {
+            self.schedule_preview_scroll_settle(cx);
+        }
         if should_schedule {
             self.schedule_preview_scroll_frame(window, cx);
         }
@@ -7762,8 +8360,31 @@ impl PrismApp {
         });
     }
 
+    fn schedule_preview_scroll_settle(&mut self, cx: &mut Context<Self>) {
+        let task = cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(90))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                if let AppScreen::Workspace(w) = &mut this.screen {
+                    w._pdf_scroll_settle_task = None;
+                    if w.pdf_fast_scroll_active
+                        && w.pdf_scroll_velocity_px_s < FAST_SCROLL_VELOCITY_PX_S
+                    {
+                        w.pdf_fast_scroll_active = false;
+                        cx.notify();
+                    }
+                }
+            });
+        });
+        if let AppScreen::Workspace(w) = &mut self.screen {
+            w._pdf_scroll_settle_task = Some(task);
+        }
+    }
+
     fn tick_preview_scroll(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let window_width = f32::from(window.bounds().size.width);
+        let mut entered_fast_scroll = false;
         let reschedule = {
             let AppScreen::Workspace(w) = &mut self.screen else {
                 return;
@@ -7771,6 +8392,8 @@ impl PrismApp {
             if w.pdf_scroll_target_x.is_none() && w.pdf_scroll_target_y.is_none() {
                 w.pdf_scroll_last_frame = None;
                 w.pdf_scroll_from_page_jump = false;
+                w.pdf_scroll_velocity_px_s = 0.0;
+                w.pdf_fast_scroll_active = false;
                 return;
             }
             let (max_x, max_y) = w.preview_scroll_bounds(window, cx);
@@ -7814,19 +8437,43 @@ impl PrismApp {
                 cur_y
             };
 
+            let inst_vel = (next_y - cur_y).abs() / dt;
+            w.pdf_scroll_velocity_px_s = w.pdf_scroll_velocity_px_s * 0.65 + inst_vel * 0.35;
+            let page_heights = w.preview_page_heights(window_width, cx);
+            let avg_h = page_heights.first().copied().unwrap_or(720.0);
+            let rem_dist = w
+                .pdf_scroll_target_y
+                .map(|ty| (ty - next_y).abs())
+                .unwrap_or(0.0);
+            if is_fast_scrolling(w.pdf_scroll_velocity_px_s, rem_dist, avg_h) {
+                if !w.pdf_fast_scroll_active {
+                    entered_fast_scroll = true;
+                }
+                w.pdf_fast_scroll_active = true;
+                w._preview_render_task = None;
+                w.preview_render_inflight = None;
+                w.preview_render_inflight_window = None;
+            } else if w.pdf_scroll_velocity_px_s < FAST_SCROLL_RESUME_VELOCITY_PX_S {
+                w.pdf_fast_scroll_active = false;
+            }
+
             w.pdf_scroll_x = next_x;
             w.pdf_scroll_y = next_y;
             if !w.pdf_scroll_from_page_jump && w.preview_layout == PreviewLayout::Segmented {
-                let page_heights = w.preview_page_heights(window_width, cx);
                 w.current_page = page_for_scroll_y(&page_heights, next_y, 20.0);
             }
 
             if !any_active {
                 w.pdf_scroll_last_frame = None;
                 w.pdf_scroll_from_page_jump = false;
+                w.pdf_scroll_velocity_px_s = 0.0;
+                w.pdf_fast_scroll_active = false;
             }
             any_active
         };
+        if entered_fast_scroll {
+            self.schedule_preview_scroll_settle(cx);
+        }
         cx.notify();
         if reschedule {
             self.schedule_preview_scroll_frame(window, cx);
@@ -8009,7 +8656,9 @@ impl PrismApp {
         let (
             project_id,
             desired_key,
-            missing_keys,
+            vis_window,
+            cull_window,
+            needs_visible_first,
             compile_result,
             pages_to_render,
             blur_config,
@@ -8023,22 +8672,12 @@ impl PrismApp {
             if w.tools_open && !w.preview_fullscreen {
                 return;
             }
-            let (desired_key, _) = w.compute_preview_zoom_key(window_width, cx);
-            if w.preview_render_cache.get(&desired_key).is_some() {
-                // Active zoom is already rendered (either full pyramid or live-editing fast strip).
-                // Let live typing or the 300ms idle upgrade handle pyramid upgrades and presets.
+            if w.pdf_fast_scroll_active {
                 return;
             }
             if w.live_compile_inflight || w.live_compile_pending || w.preview_zoom_debounce_active {
                 return;
             }
-
-            let missing = vec![desired_key.clone()];
-
-            if w.preview_render_inflight.as_ref() == Some(&missing[0]) {
-                return;
-            }
-            w.preview_render_inflight = Some(missing[0].clone());
 
             let pages_to_render: Vec<Vec<DocBlock>> = match w.preview_layout {
                 PreviewLayout::Continuous => vec![w.compile_result.doc.blocks.clone()],
@@ -8050,12 +8689,45 @@ impl PrismApp {
                     }
                 }
             };
-            let prev_snapshot = w.preview_render_cache.find_best_for_display(&desired_key);
+            let total_pages = pages_to_render.len().max(1);
+            let heights = w.preview_page_heights(window_width, cx);
+            let [_, vp_h_raw] = w.pdf_viewport_size.get();
+            let vp_h = if vp_h_raw > 20.0 { vp_h_raw } else { 800.0 };
+            let (vis_start, vis_end) = visible_page_range(&heights, w.pdf_scroll_y, vp_h, 20.0);
+            let vis_window = vis_start..=vis_end.min(total_pages - 1);
+            let cull_window = compute_cull_window(vis_start, vis_end, total_pages);
+            let max_allowed_loaded = cull_window.end() - cull_window.start() + 1;
+
+            let (desired_key, _) = w.compute_preview_zoom_key(window_width, cx);
+            let exact = w.preview_render_cache.get(&desired_key);
+            if let Some(ref snap) = exact
+                && snap.pages.len() == total_pages
+                && snap.covers_window(cull_window.clone())
+                && snap.loaded_count() <= max_allowed_loaded
+            {
+                return;
+            }
+
+            if w.preview_render_inflight.as_ref() == Some(&desired_key)
+                && w.preview_render_inflight_window.as_ref() == Some(&cull_window)
+            {
+                return;
+            }
+            w.preview_render_inflight = Some(desired_key.clone());
+            w.preview_render_inflight_window = Some(cull_window.clone());
+
+            let needs_visible_first = !exact
+                .as_ref()
+                .is_some_and(|s| s.covers_window(vis_window.clone()))
+                && total_pages > max_allowed_loaded.min(vis_window.end() - vis_window.start() + 1);
+            let prev_snapshot = exact.or_else(|| w.preview_render_cache.find_best_for_display(&desired_key));
 
             (
                 w.project.summary.id.clone(),
                 desired_key,
-                missing,
+                vis_window,
+                cull_window,
+                needs_visible_first,
                 w.compile_result.clone(),
                 pages_to_render,
                 w.preview_blur_config,
@@ -8065,17 +8737,25 @@ impl PrismApp {
 
         let project_dir = self.storage.project_dir(&project_id);
         let task = cx.spawn(async move |this, cx| {
-            let mut latest_reuse: Option<Arc<RenderedDocumentSnapshot>> = prev_snapshot;
-            for (idx, key) in missing_keys.into_iter().enumerate() {
+            let mut latest_reuse = prev_snapshot;
+            let stages: Vec<std::ops::RangeInclusive<usize>> = if needs_visible_first {
+                vec![vis_window, cull_window.clone()]
+            } else {
+                vec![cull_window.clone()]
+            };
+            let stage_count = stages.len();
+
+            for (stage_idx, stage_win) in stages.into_iter().enumerate() {
                 let dir = project_dir.clone();
                 let comp = compile_result.clone();
                 let pages = pages_to_render.clone();
-                let k = key.clone();
+                let k = desired_key.clone();
                 let reuse = latest_reuse.clone();
+                let win_for_render = stage_win.clone();
                 let snap = cx
                     .background_executor()
                     .spawn(async move {
-                        Arc::new(render_document_snapshot_incremental(
+                        Arc::new(render_document_snapshot_windowed(
                             &dir,
                             &comp,
                             &pages,
@@ -8083,12 +8763,12 @@ impl PrismApp {
                             &blur_config,
                             reuse.as_deref(),
                             false,
+                            Some(win_for_render),
                         ))
                     })
                     .await;
-                if idx == 0 {
-                    latest_reuse = Some(snap.clone());
-                }
+                latest_reuse = Some(snap.clone());
+                let is_last_stage = stage_idx + 1 == stage_count;
 
                 let mut should_continue = true;
                 let _ = this.update(cx, |this, cx| {
@@ -8100,21 +8780,21 @@ impl PrismApp {
                         || w.compile_revision != desired_key.compile_revision
                         || w.live_compile_inflight
                         || w.live_compile_pending
+                        || w.pdf_fast_scroll_active
                     {
-                        if w.preview_render_inflight.as_ref() == Some(&key) {
+                        if w.preview_render_inflight.as_ref() == Some(&desired_key) {
                             w.preview_render_inflight = None;
+                            w.preview_render_inflight_window = None;
                         }
                         should_continue = false;
                         return;
                     }
-                    let is_active = key == desired_key || idx == 0;
                     w.preview_render_cache.insert(snap);
-                    if w.preview_render_inflight.as_ref() == Some(&key) {
+                    if is_last_stage && w.preview_render_inflight.as_ref() == Some(&desired_key) {
                         w.preview_render_inflight = None;
+                        w.preview_render_inflight_window = None;
                     }
-                    if is_active {
-                        cx.notify();
-                    }
+                    cx.notify();
                 });
                 if !should_continue {
                     break;
@@ -8146,6 +8826,8 @@ impl PrismApp {
         if let AppScreen::Onboarding(onb) = &mut self.screen {
             onb.poll_video_frame(&mut self.pending_dropped_images);
         }
+        self.changelog_popup
+            .poll_video_frame(&mut self.pending_dropped_images);
         if !self.pending_dropped_images.is_empty() {
             for img in self.pending_dropped_images.drain(..) {
                 cx.drop_image(img, Some(window));
@@ -8176,9 +8858,10 @@ impl PrismApp {
 
         let modal_el = render_modal(self, cx);
         let settings_el = render_settings_modal(self, window_width, window_height, cx);
+        let changelog_el = render_changelog_popup(self, window_width, window_height, cx);
         let drop_overlay_el = render_external_drop_overlay(self, cx);
         let toast_text = self.toast.clone();
-        let (light_top_right, controls_top, controls_right) = if self.settings_open {
+        let (light_top_right, controls_top, controls_right) = if self.settings_open || self.changelog_popup.open {
             (false, 18.0, 16.0)
         } else {
             match &self.screen {
@@ -8191,7 +8874,12 @@ impl PrismApp {
             }
         };
 
+        if window.focused(cx).is_none() {
+            window.focus(&self.root_focus);
+        }
+
         div()
+            .track_focus(&self.root_focus)
             .font_family(ui_font_family())
             .relative()
             .size_full()
@@ -8266,6 +8954,7 @@ impl PrismApp {
             .when_some(overlay, |d, ov| d.child(ov))
             .when_some(modal_el, |d, m| d.child(m))
             .when_some(settings_el, |d, s| d.child(s))
+            .when_some(changelog_el, |d, c| d.child(c))
             .when_some(drop_overlay_el, |d, drop_el| d.child(drop_el))
             .when(
                 matches!(&self.screen, AppScreen::Workspace(w) if w.ai_dock_drag_hover),
@@ -8493,16 +9182,6 @@ fn render_modal(app: &PrismApp, cx: &mut Context<PrismApp>) -> Option<AnyElement
                 ("Rename file", "Enter new file name", "Rename")
             }
         }
-        ActiveModal::ImportFolder => (
-            "Import project folder",
-            "Paste local folder path (e.g. C:\\papers\\my_paper)",
-            "Import",
-        ),
-        ActiveModal::ImportTexFile => (
-            "Import .tex file",
-            "Paste path to .tex file (e.g. C:\\papers\\main.tex)",
-            "Import",
-        ),
         ActiveModal::ExportProject(_) => (
             "Export project files",
             "Paste destination directory path",
@@ -8666,5 +9345,50 @@ mod tests {
             remap_path_prefix("sections_extra/a.tex", "sections", "chapters", true),
             None
         );
+    }
+
+    #[test]
+    fn is_fast_scrolling_detects_high_velocity_and_large_jumps() {
+        assert!(!is_fast_scrolling(0.0, 120.0, 720.0));
+        assert!(!is_fast_scrolling(900.0, 600.0, 720.0));
+        assert!(is_fast_scrolling(FAST_SCROLL_VELOCITY_PX_S, 100.0, 720.0));
+        assert!(is_fast_scrolling(300.0, 720.0 * 3.0, 720.0));
+    }
+
+    #[test]
+    fn package_download_progress_computes_fraction_and_percent() {
+        let empty = PackageDownloadProgress {
+            total: 0,
+            completed: 0,
+            succeeded: 0,
+            failed: 0,
+            current_package: None,
+            packages: Vec::new(),
+            completed_status: Vec::new(),
+            active: false,
+        };
+        assert_eq!(empty.fraction(), 1.0);
+        assert_eq!(empty.percent(), 100);
+
+        let mut p = PackageDownloadProgress {
+            total: 12,
+            completed: 0,
+            succeeded: 0,
+            failed: 0,
+            current_package: Some("pgfplots".to_string()),
+            packages: Vec::new(),
+            completed_status: Vec::new(),
+            active: true,
+        };
+        assert_eq!(p.fraction(), 0.0);
+        assert_eq!(p.percent(), 0);
+
+        p.completed = 3;
+        assert!((p.fraction() - 0.25).abs() < 0.001);
+        assert_eq!(p.percent(), 25);
+
+        p.completed = 12;
+        assert_eq!(p.fraction(), 1.0);
+        assert_eq!(p.percent(), 100);
     }
 }

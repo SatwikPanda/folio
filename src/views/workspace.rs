@@ -92,6 +92,7 @@ pub fn render_workspace(
         let e_dbg = app_entity.clone();
         let e_voice = app_entity.clone();
         let e_voice_pause = app_entity.clone();
+        let e_hover_pkg = app_entity.clone();
         AiDockActions {
             on_submit_prompt: submit_cb,
             on_stop: Rc::new(move |_, cx| {
@@ -227,6 +228,16 @@ pub fn render_workspace(
             on_toggle_voice_pause: Rc::new(move |_, cx| {
                 e_voice_pause.update(cx, |this, cx| {
                     this.toggle_voice_pause(cx);
+                });
+            }),
+            on_hover_pkg_download: Rc::new(move |hovered, _, cx| {
+                e_hover_pkg.update(cx, |this, cx| {
+                    if let crate::app::AppScreen::Workspace(w) = &mut this.screen
+                        && w.pkg_download_hovered != hovered
+                    {
+                        w.pkg_download_hovered = hovered;
+                        cx.notify();
+                    }
                 });
             }),
         }
@@ -518,6 +529,11 @@ pub fn render_workspace(
                     render_tools_panel(
                         ws.tools_tab,
                         &ws.stats,
+                        &ws.compile_result.engine_label,
+                        &ws.active_file_engine_reason,
+                        &ws.compile_result.package_audit,
+                        &ws.downloading_packages,
+                        &ws.failed_packages,
                         &ats_report,
                         &ws.ats_jd_input,
                         &ws.project.meta.versions,
@@ -526,7 +542,7 @@ pub fn render_workspace(
                         &ws.comment_search_input,
                         &ws.comment_draft_input,
                         true,
-                        app.settings.show_diagnostics,
+                        app.settings.effective_show_diagnostics(),
                         &ws.compile_result.diagnostics,
                         &ai_debug_state,
                         app.smooth_scrolls.get("tools-body"),
@@ -729,6 +745,8 @@ pub fn render_workspace(
                             viewport_size: ws.pdf_viewport_size.clone(),
                             zoom_slider_bounds: ws.pdf_zoom_slider_bounds.clone(),
                             effective_zoom_pct: ws.effective_zoom_percent(window_width),
+                            scrollbar_track_bounds: ws.pdf_scrollbar_track_bounds.clone(),
+                            dragging_scrollbar: ws.dragging_pdf_scrollbar,
                             page_placements: ws.pdf_page_placements.clone(),
                             selection_highlights: ws
                                 .pdf_selection_rects
@@ -746,6 +764,7 @@ pub fn render_workspace(
                                     input: &ws.preview_edit_input,
                                 }
                             }),
+                            fast_scroll_active: ws.pdf_fast_scroll_active,
                         },
                         PdfPreviewActions {
                             on_toggle_page_style_menu: {
@@ -953,6 +972,16 @@ pub fn render_workspace(
                                 Rc::new(move |event, window, cx| {
                                     e.update(cx, |this, cx| {
                                         this.on_preview_scroll_wheel(event, window, cx);
+                                    });
+                                })
+                            },
+                            on_pdf_scrollbar_mouse_down: {
+                                let e = app_entity.clone();
+                                Rc::new(move |event, thumb_top, thumb_h, window, cx| {
+                                    e.update(cx, |this, cx| {
+                                        this.start_pdf_scrollbar_drag(
+                                            event, thumb_top, thumb_h, window, cx,
+                                        );
                                     });
                                 })
                             },
@@ -2492,7 +2521,22 @@ pub fn render_workspace_overlays(
                             }))),
                     )
                     .child(div().my(px(4.0)).w_full().h(px(1.0)).bg(color(BORDER_DIVIDER)))
-                    .child(
+                    .child(if app.settings.auto_select_tex_engine {
+                        let eng_label: &'static str = match ws.active_file_engine {
+                            TexEngine::PdfLaTeX => "Auto: pdfLaTeX",
+                            TexEngine::XeLaTeX => "Auto: XeLaTeX",
+                            TexEngine::LuaLaTeX => "Auto: LuaLaTeX",
+                        };
+                        div()
+                            .px(px(4.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(menu_row(eng_label, "sparkles", cx.listener(|this, _, w, cx| {
+                                this.open_menu = None;
+                                this.open_settings(crate::components::settings_panel::SettingsTab::General, w, cx);
+                            })))
+                    } else {
                         div()
                             .px(px(4.0))
                             .flex()
@@ -2506,8 +2550,8 @@ pub fn render_workspace_overlays(
                             })))
                             .child(menu_row("LuaLaTeX", "sparkles", cx.listener(|this, _, _, cx| {
                                 this.set_engine(TexEngine::LuaLaTeX, cx);
-                            }))),
-                    ),
+                            })))
+                    }),
             ))
         }
         ActiveMenu::PageStyleOptions => {

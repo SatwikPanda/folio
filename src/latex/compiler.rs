@@ -1,7 +1,10 @@
 use std::collections::HashSet;
 use std::path::Path;
-use std::process::Command;
 
+use crate::latex::packages::{
+    build_texinputs_env, collect_cached_preamble_for_source, inject_preamble_for_parse,
+    package_cache_dir,
+};
 use crate::latex::parser::{DocBlock, LatexDoc, lint_latex, parse_document};
 use crate::models::{DiagnosticItem, DiagnosticSeverity, TexEngine};
 
@@ -19,6 +22,13 @@ pub struct CompileResult {
     #[allow(dead_code)]
     pub status: CompileStatus,
     pub engine_label: String,
+    #[allow(dead_code)]
+    pub resolved_engine: TexEngine,
+    #[allow(dead_code)]
+    pub engine_reason: String,
+    pub downloaded_packages: Vec<String>,
+    pub missing_packages: Vec<String>,
+    pub package_audit: Vec<crate::latex::packages::PackageAuditEntry>,
     pub diagnostics: Vec<DiagnosticItem>,
     pub doc: LatexDoc,
     pub existing_images: HashSet<String>,
@@ -60,7 +70,7 @@ fn collect_existing_images<'a>(
 }
 
 fn command_exists(cmd: &str) -> bool {
-    Command::new(cmd)
+    crate::latex::packages::hidden_command(cmd)
         .arg("--version")
         .output()
         .map(|o| o.status.success())
@@ -75,7 +85,44 @@ pub fn compile_project(
     engine: TexEngine,
     prefer_external: bool,
 ) -> CompileResult {
-    let doc = parse_document(source);
+    compile_project_with_reason(
+        project_dir,
+        main_file,
+        source,
+        existing_files,
+        engine,
+        String::new(),
+        prefer_external,
+    )
+}
+
+pub fn compile_project_with_reason(
+    project_dir: &Path,
+    main_file: &str,
+    source: &str,
+    existing_files: &[String],
+    engine: TexEngine,
+    engine_reason: String,
+    prefer_external: bool,
+) -> CompileResult {
+    let pkg_state = collect_cached_preamble_for_source(source, project_dir);
+    let engine_explicit = engine_reason.contains("!TEX program") || engine_reason == "Manual selection";
+    let effective_engine = if engine_explicit {
+        engine
+    } else {
+        pkg_state.upgraded_engine.unwrap_or(engine)
+    };
+    let effective_reason = if !engine_explicit && pkg_state.upgraded_engine.is_some() && engine_reason.is_empty() {
+        "Required by downloaded package".to_string()
+    } else {
+        engine_reason
+    };
+    let parse_source = if pkg_state.macro_preamble.is_empty() {
+        std::borrow::Cow::Borrowed(source)
+    } else {
+        std::borrow::Cow::Owned(inject_preamble_for_parse(source, &pkg_state.macro_preamble))
+    };
+    let doc = parse_document(&parse_source);
     let mut existing_images = HashSet::new();
     let mut visited_images = HashSet::new();
     collect_existing_images(
@@ -86,11 +133,14 @@ pub fn compile_project(
     );
     let mut diagnostics = lint_latex(main_file, source, existing_files);
 
-    if prefer_external && command_exists(engine.command_name()) {
+    if prefer_external && command_exists(effective_engine.command_name()) {
         let build_dir = project_dir.join("build");
         let _ = std::fs::create_dir_all(&build_dir);
-        let output = Command::new(engine.command_name())
+        let cache_root = package_cache_dir();
+        let texinputs = build_texinputs_env(&cache_root, std::env::var("TEXINPUTS").ok().as_deref());
+        let output = crate::latex::packages::hidden_command(effective_engine.command_name())
             .current_dir(project_dir)
+            .env("TEXINPUTS", texinputs)
             .arg("-interaction=nonstopmode")
             .arg("-halt-on-error")
             .arg("-output-directory=build")
@@ -104,7 +154,7 @@ pub fn compile_project(
                     severity: DiagnosticSeverity::Error,
                     file: main_file.to_string(),
                     line: 1,
-                    message: format!("{} exited with non-zero status", engine.label()),
+                    message: format!("{} exited with non-zero status", effective_engine.label()),
                 });
             }
             return CompileResult {
@@ -113,7 +163,12 @@ pub fn compile_project(
                 } else {
                     CompileStatus::CompiledExternalPdf
                 },
-                engine_label: engine.label().to_string(),
+                engine_label: effective_engine.label().to_string(),
+                resolved_engine: effective_engine,
+                engine_reason: effective_reason,
+                downloaded_packages: pkg_state.loaded_packages,
+                missing_packages: pkg_state.missing_packages,
+                package_audit: pkg_state.audit,
                 diagnostics,
                 doc,
                 existing_images,
@@ -137,7 +192,12 @@ pub fn compile_project(
 
     CompileResult {
         status,
-        engine_label: format!("{} (Live)", engine.label()),
+        engine_label: format!("{} (Live)", effective_engine.label()),
+        resolved_engine: effective_engine,
+        engine_reason: effective_reason,
+        downloaded_packages: pkg_state.loaded_packages,
+        missing_packages: pkg_state.missing_packages,
+        package_audit: pkg_state.audit,
         diagnostics,
         doc,
         existing_images,

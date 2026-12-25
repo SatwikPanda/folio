@@ -16,6 +16,8 @@ Do **not** scan the entire repository up front. Follow the hierarchical `AGENTS.
 | `src/` | Rust application source, GPUI views/components, LaTeX engine, PDF rasterizer, services | [src/AGENTS.md](src/AGENTS.md) |
 | `assets/` | Bundled DM Sans fonts, SVG UI icons, AI provider PNGs, and Windows app `.ico` | [assets/AGENTS.md](assets/AGENTS.md) |
 | `packaging/` | Windows Inno Setup script (`prism-local.iss`), release bundler (`build-release.ps1`), and Eloquent GPU voice installer (`install-eloquent.ps1`) | [packaging/AGENTS.md](packaging/AGENTS.md) |
+| `changelog/` | Human-readable release changelog (`changelog.md`) shown on first startup popup and in Settings → Changelog | — |
+| `examples/` | Open-source large LaTeX sample documents (`maths-book-200p.tex`) for stress-testing pagination and ±2 page culling | — |
 | `runtime/` | Local offline GPU voice runtime (`eloquent/`: LiteRT-LM DLLs + Gemma 4 E2B model, gitignored) | — |
 | `.github/` | GitHub Actions CI (`ci.yml`) and tag/main Release (`release.yml`) workflows | [.github/AGENTS.md](.github/AGENTS.md) |
 | `.cargo/` | Cargo target flags (`config.toml`: 8 MB `/STACK:8388608` on Windows MSVC) | — |

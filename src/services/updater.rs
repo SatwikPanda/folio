@@ -429,6 +429,17 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     Ok(hasher.finalize_hex())
 }
 
+/// Public crate helper to perform an HTTP/HTTPS GET using the shared WinHTTP client.
+#[cfg(target_os = "windows")]
+pub(crate) fn http_get_bytes(url: &str) -> Result<Vec<u8>> {
+    winhttp_upd::fetch_bytes(url, false)
+}
+
+#[cfg(not(target_os = "windows"))]
+pub(crate) fn http_get_bytes(_url: &str) -> Result<Vec<u8>> {
+    bail!("WinHTTP downloads are only supported on Windows")
+}
+
 // =============================================================================
 // WinHTTP Client (zero external crates)
 // =============================================================================

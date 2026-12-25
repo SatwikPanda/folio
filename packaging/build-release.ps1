@@ -142,6 +142,12 @@ try {
 
     Copy-Item -LiteralPath $exeSrc -Destination (Join-Path $stageDir "prism-local.exe") -Force
     Copy-Item -LiteralPath (Join-Path $Root "README.md") -Destination (Join-Path $stageDir "README.md") -Force
+    $changelogSrc = Join-Path $Root "changelog\changelog.md"
+    if (Test-Path -LiteralPath $changelogSrc) {
+        $changelogStage = Join-Path $stageDir "changelog"
+        New-Item -ItemType Directory -Path $changelogStage -Force | Out-Null
+        Copy-Item -LiteralPath $changelogSrc -Destination (Join-Path $changelogStage "changelog.md") -Force
+    }
 
     $videosSrc = Join-Path $Root "assets\videos"
     if (Test-Path -LiteralPath $videosSrc) {

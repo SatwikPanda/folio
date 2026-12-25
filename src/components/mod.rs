@@ -1,4 +1,5 @@
 pub mod ai_dock;
+pub mod changelog_modal;
 pub mod code_editor;
 pub mod pdf_preview;
 pub mod settings_panel;

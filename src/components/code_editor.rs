@@ -184,6 +184,9 @@ pub struct LatexCodeEditor {
     shaped_num_cache: HashMap<(usize, bool), ShapedLine>,
     cached_hint_line: Option<ShapedLine>,
     is_selecting: bool,
+    scrollbar_dragging: bool,
+    scrollbar_drag_grab_y: f32,
+    scrollbar_hovered: bool,
     bottom_padding_px: f32,
     word_wrap: bool,
     visual_rows: Vec<VisualRow>,
@@ -237,6 +240,9 @@ impl LatexCodeEditor {
             shaped_num_cache: HashMap::new(),
             cached_hint_line: None,
             is_selecting: false,
+            scrollbar_dragging: false,
+            scrollbar_drag_grab_y: 0.0,
+            scrollbar_hovered: false,
             bottom_padding_px: 190.0,
             word_wrap: false,
             visual_rows: Vec::new(),
@@ -690,13 +696,16 @@ impl LatexCodeEditor {
         row.start + rel_byte
     }
 
+    fn total_content_height(&self) -> f32 {
+        self.total_display_rows() as f32 * self.line_height + self.bottom_padding_px
+    }
+
     fn max_scroll_y(&self) -> f32 {
         let viewport_h = self
             .last_bounds
             .map(|b| f32::from(b.size.height))
             .unwrap_or(500.0);
-        let total_h = self.total_display_rows() as f32 * self.line_height + self.bottom_padding_px;
-        (total_h - viewport_h).max(0.0)
+        (self.total_content_height() - viewport_h).max(0.0)
     }
 
     fn clamp_scroll(&mut self) {
@@ -1366,6 +1375,35 @@ impl LatexCodeEditor {
     ) {
         window.focus(&self.focus_handle);
         self.stop_smooth_scroll();
+        if let Some(bounds) = self.last_bounds {
+            let viewport_h = f32::from(bounds.size.height);
+            let content_h = self.total_content_height();
+            if event.position.x >= bounds.right() - px(16.0)
+                && let Some((thumb_y, thumb_h)) =
+                    compute_editor_scrollbar_geometry(viewport_h, content_h, self.scroll_y)
+            {
+                let local_y = f32::from(event.position.y - bounds.top());
+                self.scrollbar_dragging = true;
+                self.is_selecting = false;
+                cx.stop_propagation();
+                if local_y >= thumb_y && local_y <= thumb_y + thumb_h {
+                    self.scrollbar_drag_grab_y = local_y - thumb_y;
+                } else {
+                    self.scrollbar_drag_grab_y = thumb_h * 0.5;
+                    let next_y = editor_scroll_y_for_thumb_drag(
+                        local_y,
+                        self.scrollbar_drag_grab_y,
+                        viewport_h,
+                        content_h,
+                        thumb_h,
+                    );
+                    self.scroll_y = next_y;
+                    self.target_scroll_y = next_y;
+                }
+                cx.notify();
+                return;
+            }
+        }
         self.is_selecting = true;
         let offset = self.offset_for_mouse_position(event.position);
         if event.modifiers.shift {
@@ -1375,11 +1413,51 @@ impl LatexCodeEditor {
         }
     }
 
-    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, _: &mut Context<Self>) {
+    fn on_mouse_up(&mut self, _: &MouseUpEvent, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.scrollbar_dragging {
+            self.scrollbar_dragging = false;
+            cx.notify();
+        }
         self.is_selecting = false;
     }
 
     fn on_mouse_move(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+        if self.scrollbar_dragging
+            && let Some(bounds) = self.last_bounds
+        {
+            let viewport_h = f32::from(bounds.size.height);
+            let content_h = self.total_content_height();
+            if let Some((_, thumb_h)) =
+                compute_editor_scrollbar_geometry(viewport_h, content_h, self.scroll_y)
+            {
+                let local_y = f32::from(event.position.y - bounds.top());
+                let next_y = editor_scroll_y_for_thumb_drag(
+                    local_y,
+                    self.scrollbar_drag_grab_y,
+                    viewport_h,
+                    content_h,
+                    thumb_h,
+                );
+                self.scroll_y = next_y;
+                self.target_scroll_y = next_y;
+                cx.notify();
+            }
+            return;
+        }
+        let hovered = self.last_bounds.is_some_and(|b| {
+            event.position.x >= b.right() - px(16.0)
+                && event.position.x <= b.right()
+                && compute_editor_scrollbar_geometry(
+                    f32::from(b.size.height),
+                    self.total_content_height(),
+                    self.scroll_y,
+                )
+                .is_some()
+        });
+        if hovered != self.scrollbar_hovered {
+            self.scrollbar_hovered = hovered;
+            cx.notify();
+        }
         if self.is_selecting {
             let offset = self.offset_for_mouse_position(event.position);
             if offset != self.cursor_offset() {
@@ -1565,7 +1643,6 @@ struct CodePrepaintState {
     lines: Vec<PaintedLine>,
     quads: Vec<PaintQuad>,
     cursor: Option<PaintQuad>,
-    scrollbar: Option<PaintQuad>,
     has_diff: bool,
     new_num_shapes: Vec<((usize, bool), ShapedLine)>,
     new_code_shapes: Vec<((usize, usize), u64, ShapedLine)>,
@@ -1716,7 +1793,7 @@ impl Element for CodeEditorElement {
         } else {
             ed.line_ranges.len()
         };
-        let total_rows = row_count.max(1);
+        let _total_rows = row_count.max(1);
 
         let viewport_h = f32::from(bounds.size.height).max(1.0);
         let first_row = (ed.scroll_y / lh).floor().max(0.0) as usize;
@@ -2064,29 +2141,10 @@ impl Element for CodeEditorElement {
             });
         }
 
-        // Subtle scrollbar thumb on right edge
-        let total_h = total_rows as f32 * lh + ed.bottom_padding_px;
-        let scrollbar = if total_h > viewport_h {
-            let ratio = (viewport_h / total_h).clamp(0.08, 1.0);
-            let thumb_h = viewport_h * ratio;
-            let max_scroll = (total_h - viewport_h).max(1.0);
-            let thumb_y = (ed.scroll_y / max_scroll) * (viewport_h - thumb_h);
-            Some(fill(
-                Bounds::new(
-                    point(bounds.right() - px(6.0), bounds.top() + px(thumb_y)),
-                    size(px(4.0), px(thumb_h)),
-                ),
-                color_alpha(0xffffff28),
-            ))
-        } else {
-            None
-        };
-
         CodePrepaintState {
             lines: painted_lines,
             quads,
             cursor: cursor_quad,
-            scrollbar,
             has_diff,
             new_num_shapes,
             new_code_shapes,
@@ -2161,9 +2219,6 @@ impl Element for CodeEditorElement {
             if let Some(cursor) = prepaint.cursor.take() {
                 window.paint_quad(cursor);
             }
-            if let Some(sb) = prepaint.scrollbar.take() {
-                window.paint_quad(sb);
-            }
         });
 
         self.editor.update(cx, |ed, _| {
@@ -2210,7 +2265,7 @@ impl Element for CodeEditorElement {
         });
 
         // Stage 2: Overlay EditorBlurCache top & bottom progressive blur strips here.
-        let (blur_enabled, has_diff, scroll_y, viewport_w, viewport_h) = {
+        let (blur_enabled, has_diff, scroll_y, viewport_w, viewport_h, sb_content_h, sb_dragging, sb_hovered) = {
             let ed = self.editor.read(cx);
             (
                 ed.progressive_blur_enabled,
@@ -2218,6 +2273,9 @@ impl Element for CodeEditorElement {
                 ed.scroll_y,
                 f32::from(bounds.size.width),
                 f32::from(bounds.size.height),
+                ed.total_content_height(),
+                ed.scrollbar_dragging,
+                ed.scrollbar_hovered,
             )
         };
 
@@ -2225,12 +2283,7 @@ impl Element for CodeEditorElement {
             let mut cache = self.editor.update(cx, |ed, _| std::mem::take(&mut ed.blur_cache));
             cache.clear(window, cx);
             self.editor.update(cx, |ed, _| ed.blur_cache = cache);
-            return;
-        }
-
-        if viewport_w < 16.0 || viewport_h < 16.0 {
-            return;
-        }
+        } else if viewport_w >= 16.0 && viewport_h >= 16.0 {
 
         let bottom_h = if has_diff { 242.0_f32 } else { 206.0_f32 }.min(viewport_h);
         let bottom_cfg = editor_bottom_blur_config(bottom_h);
@@ -2459,6 +2512,49 @@ impl Element for CodeEditorElement {
             );
             let _ = window.paint_image(strip_bounds, Corners::default(), img, 0, false);
         }
+        }
+
+        // Paint crisp interactive vertical scrollbar above blur strips.
+        if let Some((thumb_y, thumb_h)) =
+            compute_editor_scrollbar_geometry(viewport_h, sb_content_h, scroll_y)
+        {
+            let active = sb_dragging || sb_hovered;
+            let bar_w = if active { 6.0 } else { 5.0 };
+            let bar_x = bounds.right() - px(bar_w + 4.0);
+            let track_h = (viewport_h - 12.0).max(20.0);
+            let corner_r = Corners::all(px(bar_w * 0.5));
+            window.with_content_mask(Some(ContentMask { bounds }), |window| {
+                window.paint_quad(gpui::PaintQuad {
+                    bounds: Bounds::new(
+                        point(bar_x, bounds.top() + px(6.0)),
+                        size(px(bar_w), px(track_h)),
+                    ),
+                    corner_radii: corner_r,
+                    background: color_alpha(if active { 0xffffff1c } else { 0xffffff0e }).into(),
+                    border_widths: Default::default(),
+                    border_color: Default::default(),
+                    border_style: Default::default(),
+                });
+                window.paint_quad(gpui::PaintQuad {
+                    bounds: Bounds::new(
+                        point(bar_x, bounds.top() + px(thumb_y)),
+                        size(px(bar_w), px(thumb_h)),
+                    ),
+                    corner_radii: corner_r,
+                    background: color_alpha(if sb_dragging {
+                        0xffffffa8
+                    } else if sb_hovered {
+                        0xffffff78
+                    } else {
+                        0xffffff4c
+                    })
+                    .into(),
+                    border_widths: Default::default(),
+                    border_color: Default::default(),
+                    border_style: Default::default(),
+                });
+            });
+        }
     }
 }
 
@@ -2554,7 +2650,7 @@ impl LatexCodeEditor {
                     div()
                         .absolute()
                         .top(px(8.0))
-                        .right(px(14.0))
+                        .right(px(20.0))
                         .px(px(8.0))
                         .py(px(2.0))
                         .rounded(radius_pill())
@@ -3156,6 +3252,37 @@ fn slice_text_runs(runs: &[TextRun], start: usize, end: usize) -> Vec<TextRun> {
     sliced
 }
 
+pub(crate) fn compute_editor_scrollbar_geometry(
+    viewport_h: f32,
+    content_h: f32,
+    scroll_y: f32,
+) -> Option<(f32, f32)> {
+    if viewport_h <= 12.0 || content_h <= viewport_h + 1.0 {
+        return None;
+    }
+    let track_h = (viewport_h - 12.0).max(20.0);
+    let min_thumb = 28.0_f32.min(track_h);
+    let thumb_h = ((viewport_h / content_h) * track_h).clamp(min_thumb, track_h);
+    let max_scroll = (content_h - viewport_h).max(1.0);
+    let t = (scroll_y / max_scroll).clamp(0.0, 1.0);
+    let thumb_y = 6.0 + t * (track_h - thumb_h);
+    Some((thumb_y, thumb_h))
+}
+
+pub(crate) fn editor_scroll_y_for_thumb_drag(
+    local_y: f32,
+    grab_offset_y: f32,
+    viewport_h: f32,
+    content_h: f32,
+    thumb_h: f32,
+) -> f32 {
+    let max_scroll = (content_h - viewport_h).max(0.0);
+    let track_h = (viewport_h - 12.0).max(20.0);
+    let usable = (track_h - thumb_h).max(1.0);
+    let desired_top = (local_y - grab_offset_y - 6.0).clamp(0.0, usable);
+    ((desired_top / usable) * max_scroll).clamp(0.0, max_scroll)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3371,5 +3498,35 @@ mod tests {
         assert!(removed_h0_count >= 2);
         assert_eq!(wrapped.vis_to_display.len(), vis_rows.len());
         assert_eq!(wrapped.hunk_first_display_row[0], (0, 1));
+    }
+
+    #[test]
+    fn editor_scrollbar_geometry_and_drag_mapping() {
+        assert_eq!(compute_editor_scrollbar_geometry(500.0, 400.0, 0.0), None);
+        assert_eq!(compute_editor_scrollbar_geometry(500.0, 500.5, 0.0), None);
+        assert_eq!(compute_editor_scrollbar_geometry(10.0, 1000.0, 0.0), None);
+
+        // Very tall 11,375-line file: thumb clamps to 28px min height
+        let vp_h = 600.0;
+        let content_h = 250_000.0;
+        let (y_top, th) = compute_editor_scrollbar_geometry(vp_h, content_h, 0.0).unwrap();
+        assert!((y_top - 6.0).abs() < 0.01);
+        assert!((th - 28.0).abs() < 0.01);
+
+        let (y_bot, _) =
+            compute_editor_scrollbar_geometry(vp_h, content_h, content_h - vp_h).unwrap();
+        assert!((y_bot - (vp_h - 6.0 - th)).abs() < 0.01);
+
+        let track_h = vp_h - 12.0;
+        let usable = track_h - th;
+        let s_top = editor_scroll_y_for_thumb_drag(6.0, 0.0, vp_h, content_h, th);
+        assert!(s_top.abs() < 0.1);
+
+        let s_mid =
+            editor_scroll_y_for_thumb_drag(6.0 + usable * 0.5 + 14.0, 14.0, vp_h, content_h, th);
+        assert!((s_mid - (content_h - vp_h) * 0.5).abs() < 10.0);
+
+        let s_bot = editor_scroll_y_for_thumb_drag(vp_h + 100.0, 0.0, vp_h, content_h, th);
+        assert!((s_bot - (content_h - vp_h)).abs() < 0.1);
     }
 }

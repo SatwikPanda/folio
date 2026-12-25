@@ -100,6 +100,11 @@ pub struct ToolsPanelActions {
 pub fn render_tools_panel(
     active_tab: ToolsTab,
     stats: &DocumentStats,
+    engine_label: &str,
+    engine_reason: &str,
+    package_audit: &[crate::latex::packages::PackageAuditEntry],
+    downloading_packages: &std::collections::BTreeSet<String>,
+    failed_packages: &std::collections::BTreeSet<String>,
     ats_report: &AtsReport,
     ats_jd_input: &Entity<TextInput>,
     versions: &[VersionSnapshot],
@@ -132,7 +137,14 @@ pub fn render_tools_panel(
     };
 
     let body: Div = match effective_tab {
-        ToolsTab::ProjectInfo => render_project_info(stats),
+        ToolsTab::ProjectInfo => render_project_info(
+            stats,
+            engine_label,
+            engine_reason,
+            package_audit,
+            downloading_packages,
+            failed_packages,
+        ),
         ToolsTab::AtsScore => render_ats_score(ats_report, ats_jd_input, actions.on_improve_ats_ai),
         ToolsTab::Versions => render_versions(
             versions,
@@ -254,7 +266,14 @@ pub fn render_tools_panel(
         )
 }
 
-fn render_project_info(stats: &DocumentStats) -> Div {
+fn render_project_info(
+    stats: &DocumentStats,
+    engine_label: &str,
+    engine_reason: &str,
+    package_audit: &[crate::latex::packages::PackageAuditEntry],
+    downloading_packages: &std::collections::BTreeSet<String>,
+    failed_packages: &std::collections::BTreeSet<String>,
+) -> Div {
     let rows: [(&str, usize); 8] = [
         ("Words", stats.words),
         ("Words in Text", stats.words_in_text),
@@ -324,6 +343,98 @@ fn render_project_info(stats: &DocumentStats) -> Div {
                             .child(val.to_string()),
                     )
             })),
+        )
+        .child(
+            div()
+                .w_full()
+                .mt(px(4.0))
+                .text_size(px(16.0))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(color(TEXT_PRIMARY))
+                .child("LaTeX Engine & Packages"),
+        )
+        .child(
+            tools_grouped_card()
+                .child(
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(16.0))
+                        .py(px(12.0))
+                        .when(!package_audit.is_empty(), |d| {
+                            d.border_b_1().border_color(color(SETTINGS_ROW_DIVIDER))
+                        })
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(
+                            div()
+                                .text_size(px(14.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(TEXT_PRIMARY))
+                                .child(engine_label.to_string()),
+                        )
+                        .when(!engine_reason.is_empty(), |d| {
+                            d.child(
+                                div()
+                                    .text_size(px(12.0))
+                                    .text_color(color(TEXT_TERTIARY))
+                                    .child(engine_reason.to_string()),
+                            )
+                        }),
+                )
+                .children(package_audit.iter().enumerate().map(|(idx, entry)| {
+                    use crate::latex::packages::PackageSupportStatus;
+                    let is_last = idx + 1 == package_audit.len();
+                    let (badge, badge_color) = if downloading_packages.contains(&entry.name) {
+                        ("Downloading…", 0x6ea8fe)
+                    } else if failed_packages.contains(&entry.name) {
+                        ("Failed", 0xf87171)
+                    } else {
+                        match entry.status {
+                            PackageSupportStatus::BuiltIn => ("Built-in", 0x8a919e),
+                            PackageSupportStatus::ProjectLocal => ("Local", 0x60a5fa),
+                            PackageSupportStatus::SystemTex => ("System TeX", 0x4ade80),
+                            PackageSupportStatus::DownloadedCtan => ("CTAN", 0x4ade80),
+                            PackageSupportStatus::Missing => ("Queued", 0xfbbf24),
+                        }
+                    };
+                    div()
+                        .w_full()
+                        .min_w_0()
+                        .px(px(16.0))
+                        .py(px(9.0))
+                        .when(!is_last, |d| {
+                            d.border_b_1().border_color(color(SETTINGS_ROW_DIVIDER))
+                        })
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(10.0))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(13.0))
+                                .text_color(color(TEXT_SECONDARY))
+                                .child(if entry.inferred_from_body {
+                                    format!("{} (body)", entry.name)
+                                } else {
+                                    entry.name.clone()
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .text_size(px(11.5))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(color(badge_color))
+                                .child(badge),
+                        )
+                })),
         )
 }
 

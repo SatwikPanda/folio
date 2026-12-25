@@ -449,38 +449,64 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                             .into_any_element(),
                                     ],
                                 ))
-                                // Import button
+                                // Import split pill (clicking Import opens File Explorer directly; chevron opens Folder option)
                                 .child(
                                     div()
-                                        .id("dash-import-btn")
                                         .h(px(36.0))
-                                        .px(px(14.0))
                                         .rounded(radius_pill())
                                         .bg(color(BG_ACTIVE))
                                         .border_1()
                                         .border_color(color(BORDER_DIVIDER))
+                                        .overflow_hidden()
                                         .flex()
                                         .flex_row()
                                         .items_center()
-                                        .gap(px(6.0))
-                                        .cursor_pointer()
-                                        .hover(|s| s.bg(color(0x323436)))
-                                        .active(|s| s.opacity(0.78))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_menu(ActiveMenu::DashboardImport, cx);
-                                            }),
-                                        )
                                         .child(
                                             div()
-                                                .text_size(px(13.0))
-                                                .font_weight(FontWeight::MEDIUM)
-                                                .text_color(color(TEXT_PRIMARY))
-                                                .child("Import"),
+                                                .id("dash-import-btn")
+                                                .h_full()
+                                                .pl(px(14.0))
+                                                .pr(px(10.0))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(color(0x323436)))
+                                                .active(|s| s.opacity(0.78))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, w, cx| {
+                                                        cx.stop_propagation();
+                                                        this.import_tex_file_dialog(w, cx);
+                                                    }),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .text_size(px(13.0))
+                                                        .font_weight(FontWeight::MEDIUM)
+                                                        .text_color(color(TEXT_PRIMARY))
+                                                        .child("Import"),
+                                                ),
                                         )
-                                        .child(icon("chevron_down", 13.0, color(TEXT_SECONDARY))),
+                                        .child(div().w(px(1.0)).h(px(16.0)).bg(color(BORDER_DIVIDER)))
+                                        .child(
+                                            div()
+                                                .id("dash-import-menu-btn")
+                                                .h_full()
+                                                .px(px(9.0))
+                                                .flex()
+                                                .items_center()
+                                                .cursor_pointer()
+                                                .hover(|s| s.bg(color(0x323436)))
+                                                .active(|s| s.opacity(0.78))
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.toggle_menu(ActiveMenu::DashboardImport, cx);
+                                                    }),
+                                                )
+                                                .child(icon("chevron_down", 13.0, color(TEXT_SECONDARY))),
+                                        ),
                                 )
                                 // + New brand-blue GPU squircle CTA
                                 .child(
@@ -1090,11 +1116,11 @@ pub fn render_dashboard_overlays(app: &PrismApp, cx: &mut Context<PrismApp>) -> 
                         .flex()
                         .flex_col()
                         .gap(px(2.0))
-                        .child(menu_row("Import Folder", "folder", cx.listener(|this, _, w, cx| {
-                            this.open_modal(ActiveModal::ImportFolder, "", w, cx);
+                        .child(menu_row("Import .tex File...", "file_tex", cx.listener(|this, _, w, cx| {
+                            this.import_tex_file_dialog(w, cx);
                         })))
-                        .child(menu_row("Import .tex File", "file_tex", cx.listener(|this, _, w, cx| {
-                            this.open_modal(ActiveModal::ImportTexFile, "", w, cx);
+                        .child(menu_row("Import Folder...", "folder", cx.listener(|this, _, w, cx| {
+                            this.import_folder_dialog(w, cx);
                         }))),
                 ),
         )),

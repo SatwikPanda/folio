@@ -41,6 +41,7 @@ pub enum SettingsTab {
     Models,
     Voice,
     Export,
+    Changelog,
     Project,
 }
 
@@ -51,6 +52,7 @@ impl SettingsTab {
             Self::Models => "Models",
             Self::Voice => "Voice",
             Self::Export => "Export & Paths",
+            Self::Changelog => "Changelog",
             Self::Project => "Active Project",
         }
     }
@@ -67,6 +69,9 @@ impl SettingsTab {
             Self::Export => {
                 "Configure default folders for exported project files and compiled PDFs."
             }
+            Self::Changelog => {
+                "All changes from the current version through upcoming releases."
+            }
             Self::Project => {
                 "Manage compiler settings, main file, and exports for the open project."
             }
@@ -76,7 +81,11 @@ impl SettingsTab {
     fn search_keywords(self) -> &'static str {
         match self {
             Self::General => {
-                "general app defaults tex engine pdflatex xelatex lualatex page size letter a4 a3 a5 legal layout segmented continuous word wrap progressive blur fade editor diagnostics ai debug stream debugger storage local data directory software update updates version check release download restart upgrade current welcome onboarding guide replay"
+                if crate::models::is_dev_build() {
+                    "general app defaults auto select latex provider tex engine pdflatex xelatex lualatex page size letter a4 a3 a5 legal layout segmented continuous word wrap progressive blur fade editor diagnostics ai debug stream debugger storage local data directory software update updates version check release download restart upgrade current welcome onboarding guide replay"
+                } else {
+                    "general app defaults auto select latex provider tex engine pdflatex xelatex lualatex page size letter a4 a3 a5 legal layout segmented continuous word wrap progressive blur fade editor storage local data directory software update updates version check release download restart upgrade current"
+                }
             }
             Self::Models => {
                 "models ai provider gemini openai openrouter groq deepseek anthropic claude ollama local api key endpoint base url verify test connection temperature max output tokens context system prompt"
@@ -85,6 +94,9 @@ impl SettingsTab {
                 "voice eloquent gemma audio mic microphone speech dictation offline gpu download model litert"
             }
             Self::Export => "export paths folder directory pdf download save output locations",
+            Self::Changelog => {
+                "changelog release notes history whats new updates changes video version"
+            }
             Self::Project => "project active main file engine compile export pdf download",
         }
     }
@@ -95,6 +107,7 @@ impl SettingsTab {
             Self::Models => "sparkles",
             Self::Voice => "mic",
             Self::Export => "download",
+            Self::Changelog => "info",
             Self::Project => "folder",
         }
     }
@@ -102,7 +115,9 @@ impl SettingsTab {
     fn scope_label(self) -> &'static str {
         match self {
             Self::Project => "Project Settings",
-            Self::General | Self::Models | Self::Voice | Self::Export => "Global Settings",
+            Self::General | Self::Models | Self::Voice | Self::Export | Self::Changelog => {
+                "Global Settings"
+            }
         }
     }
 }
@@ -143,12 +158,15 @@ struct SearchFlags {
     // Export
     export_dir: bool,
     pdf_dir: bool,
+    // Changelog
+    changelog: bool,
     // Project
     project: bool,
 }
 
 impl SearchFlags {
     fn from_query(q: &str, active_project_name: Option<&str>) -> Self {
+        let is_dev = crate::models::is_dev_build();
         let project_name_match = active_project_name
             .map(|n| contains_ci(n, q))
             .unwrap_or(false);
@@ -158,7 +176,7 @@ impl SearchFlags {
                 q,
             ),
             engine: contains_ci(
-                "default tex engine pdflatex xelatex lualatex compiler",
+                "auto select latex provider default tex engine pdflatex xelatex lualatex compiler ctan package download",
                 q,
             ),
             wrap: contains_ci("word wrap alt+z editor lines automatic", q),
@@ -166,10 +184,11 @@ impl SearchFlags {
                 "editor progressive blur fade top bottom bars visual",
                 q,
             ),
-            diagnostics: contains_ci(
-                "diagnostics ai debug issues compiler stream debugger",
-                q,
-            ),
+            diagnostics: is_dev
+                && contains_ci(
+                    "diagnostics ai debug issues compiler stream debugger",
+                    q,
+                ),
             page_size: contains_ci(
                 "default pdf page size letter a4 a3 a5 legal paper geometry",
                 q,
@@ -179,10 +198,11 @@ impl SearchFlags {
                 "software update updates version check release download restart upgrade current",
                 q,
             ),
-            onboarding: contains_ci(
-                "welcome guide onboarding replay intro setup tour first run",
-                q,
-            ),
+            onboarding: is_dev
+                && contains_ci(
+                    "welcome guide onboarding replay intro setup tour first run",
+                    q,
+                ),
             provider: contains_ci(
                 "provider ai gemini openai openrouter groq deepseek anthropic claude ollama local model",
                 q,
@@ -222,6 +242,10 @@ impl SearchFlags {
                 "pdf download folder directory path output locations destination preview",
                 q,
             ),
+            changelog: contains_ci(
+                "changelog release notes history whats new changes video version",
+                q,
+            ),
             project: project_name_match
                 || contains_ci(
                     "active project settings tex engine compiler main latex file export pdf download",
@@ -255,7 +279,12 @@ impl SearchFlags {
     }
 
     fn any_match(&self) -> bool {
-        self.any_general() || self.any_models() || self.voice || self.any_export() || self.project
+        self.any_general()
+            || self.any_models()
+            || self.voice
+            || self.any_export()
+            || self.changelog
+            || self.project
     }
 }
 
@@ -553,6 +582,7 @@ pub fn render_settings_modal(
         SettingsTab::Models,
         SettingsTab::Voice,
         SettingsTab::Export,
+        SettingsTab::Changelog,
     ];
     let visible_tabs: Vec<SettingsTab> = nav_tabs
         .into_iter()
@@ -565,6 +595,7 @@ pub fn render_settings_modal(
                     SettingsTab::Models => flags.any_models(),
                     SettingsTab::Voice => flags.voice,
                     SettingsTab::Export => flags.any_export(),
+                    SettingsTab::Changelog => flags.changelog,
                     SettingsTab::Project => flags.project,
                 }
         })
@@ -936,6 +967,7 @@ pub fn render_settings_modal(
             SettingsTab::Models => render_models_tab(app, cx),
             SettingsTab::Voice => render_voice_tab(app, cx),
             SettingsTab::Export => render_export_tab(app, cx),
+            SettingsTab::Changelog => render_changelog_tab(app, cx),
             SettingsTab::Project => render_project_tab(app, cx),
         }
     };
@@ -1260,7 +1292,7 @@ fn render_search_results(
     if flags.updates {
         container = container.child(render_general_updates_section(app, cx));
     }
-    if flags.onboarding {
+    if flags.onboarding && crate::models::is_dev_build() {
         container = container.child(render_general_onboarding_section(cx));
     }
     if flags.provider {
@@ -1297,6 +1329,9 @@ fn render_search_results(
             cx,
         ));
     }
+    if flags.changelog {
+        container = container.child(render_changelog_tab(app, cx));
+    }
     if flags.project {
         container = container.child(render_project_tab(app, cx));
     }
@@ -1313,11 +1348,13 @@ fn render_general_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
         .gap(px(26.0))
         .child(render_general_preview_layout_section(app, cx))
         .child(render_general_editor_section(
-            app, true, true, true, true, true, cx,
+            app, true, true, true, crate::models::is_dev_build(), true, cx,
         ))
         .child(render_general_storage_section(app))
         .child(render_general_updates_section(app, cx))
-        .child(render_general_onboarding_section(cx))
+        .when(crate::models::is_dev_build(), |d| {
+            d.child(render_general_onboarding_section(cx))
+        })
 }
 
 fn render_general_preview_layout_section(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
@@ -1455,61 +1492,91 @@ fn render_general_editor_section(
     let mut rows: Vec<Div> = Vec::new();
 
     if show_engine {
-        let active_idx = engines
-            .iter()
-            .position(|e| *e == app.settings.default_tex_engine)
-            .unwrap_or(0);
-        let cells = engines
-            .into_iter()
-            .enumerate()
-            .map(|(idx, eng)| {
-                let active = idx == active_idx;
-                div()
-                    .id(("set-def-eng", idx))
-                    .size_full()
-                    .cursor_pointer()
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(12.0))
-                    .font_weight(if active {
-                        FontWeight::SEMIBOLD
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(color(if active { N50 } else { TEXT_TERTIARY }))
-                    .when(!active, |d| d.hover(|s| s.text_color(color(TEXT_PRIMARY))))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.settings.default_tex_engine = eng;
-                            this.persist_settings_live(cx);
-                            cx.notify();
-                        }),
-                    )
-                    .child(eng.label())
-                    .into_any_element()
-            })
-            .collect();
         rows.push(
             grouped_row(false).child(
                 row_header_between(
-                    "Default TeX engine",
-                    "Compiler selected when creating new projects.",
+                    "Automatically select LaTeX provider",
+                    "Detect pdfLaTeX, XeLaTeX, or LuaLaTeX per file and download missing CTAN packages on demand.",
                 )
-                .child(render_squircle_segmented_track(
-                    "set-def-eng-track",
-                    active_idx,
-                    78.0,
-                    34.0,
-                    3.0,
-                    SETTINGS_SEG_TRACK_BG,
-                    SquircleButtonStyle::segment_active(),
-                    cells,
-                )),
+                .child(
+                    toggle_switch(
+                        "set-auto-tex-engine-toggle",
+                        app.settings.auto_select_tex_engine,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.settings.auto_select_tex_engine =
+                                !this.settings.auto_select_tex_engine;
+                            this.persist_settings_live(cx);
+                            if this.settings.auto_select_tex_engine {
+                                this.refresh_active_file_engine(cx);
+                            }
+                            cx.notify();
+                        }),
+                    ),
+                ),
             ),
         );
+
+        if !app.settings.auto_select_tex_engine {
+            let active_idx = engines
+                .iter()
+                .position(|e| *e == app.settings.default_tex_engine)
+                .unwrap_or(0);
+            let cells = engines
+                .into_iter()
+                .enumerate()
+                .map(|(idx, eng)| {
+                    let active = idx == active_idx;
+                    div()
+                        .id(("set-def-eng", idx))
+                        .size_full()
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_size(px(12.0))
+                        .font_weight(if active {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(color(if active { N50 } else { TEXT_TERTIARY }))
+                        .when(!active, |d| d.hover(|s| s.text_color(color(TEXT_PRIMARY))))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.settings.default_tex_engine = eng;
+                                this.persist_settings_live(cx);
+                                cx.notify();
+                            }),
+                        )
+                        .child(eng.label())
+                        .into_any_element()
+                })
+                .collect();
+            rows.push(
+                grouped_row(false).child(
+                    row_header_between(
+                        "Default TeX engine",
+                        "Manual compiler selected when automatic provider detection is turned off.",
+                    )
+                    .child(render_squircle_segmented_track(
+                        "set-def-eng-track",
+                        active_idx,
+                        78.0,
+                        34.0,
+                        3.0,
+                        SETTINGS_SEG_TRACK_BG,
+                        SquircleButtonStyle::segment_active(),
+                        cells,
+                    )),
+                ),
+            );
+        }
     }
 
     if show_wrap {
@@ -1562,7 +1629,7 @@ fn render_general_editor_section(
         );
     }
 
-    if show_diagnostics {
+    if show_diagnostics && crate::models::is_dev_build() {
         rows.push(
             grouped_row(false).child(
                 row_header_between(
@@ -1768,7 +1835,11 @@ fn render_general_updates_section(app: &PrismApp, cx: &mut Context<PrismApp>) ->
                         .text_size(px(13.5))
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(color(TEXT_PRIMARY))
-                        .child(format!("Folio v{current_ver}")),
+                        .child(if crate::models::is_dev_build() {
+                            format!("Folio v{current_ver} (Dev)")
+                        } else {
+                            format!("Folio v{current_ver}")
+                        }),
                 )
                 .child(
                     div()
@@ -3654,6 +3725,66 @@ fn render_export_locations_section(
         .child(grouped_card_from_rows(rows))
 }
 
+fn render_changelog_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
+    let current_ver = updater::current_app_version();
+    div()
+        .w_full()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(22.0))
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .pb(px(14.0))
+                .border_b_1()
+                .border_color(color(ROW_DIVIDER))
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(12.0))
+                .child(
+                    div()
+                        .text_size(px(13.0))
+                        .text_color(color(TEXT_TERTIARY))
+                        .child(format!("Folio v{current_ver}")),
+                )
+                .child(
+                    div()
+                        .id("settings-watch-launch-video-btn")
+                        .flex_shrink_0()
+                        .h(px(30.0))
+                        .px(px(12.0))
+                        .rounded(radius_pill())
+                        .bg(color(SEGMENT_TRACK_BG))
+                        .border_1()
+                        .border_color(color(INPUT_BORDER))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(color(NAV_HOVER_BG)))
+                        .active(|s| s.opacity(0.84))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.open_changelog_popup(cx);
+                            }),
+                        )
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(TEXT_PRIMARY))
+                        .child("Watch Launch Video"),
+                ),
+        )
+        .child(crate::components::changelog_modal::render_changelog_content(
+            &app.changelog_popup.sections,
+        ))
+}
+
 fn render_project_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
     let engines = [TexEngine::PdfLaTeX, TexEngine::XeLaTeX, TexEngine::LuaLaTeX];
 
@@ -3699,7 +3830,43 @@ fn render_project_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                         .child(project_dir),
                                 ),
                         )
-                        .child(
+                        .child(if app.settings.auto_select_tex_engine {
+                            let reason = if ws.active_file_engine_reason.is_empty() {
+                                "Automatically detected for active file".to_string()
+                            } else {
+                                ws.active_file_engine_reason.clone()
+                            };
+                            let mut desc = format!("{} · {reason}", ws.active_file_engine.label());
+                            if !ws.downloading_packages.is_empty() {
+                                let list: Vec<&str> = ws
+                                    .downloading_packages
+                                    .iter()
+                                    .map(String::as_str)
+                                    .collect();
+                                desc.push_str(&format!(" · Downloading: {}", list.join(", ")));
+                            } else if !ws.compile_result.downloaded_packages.is_empty() {
+                                desc.push_str(&format!(
+                                    " · On-demand pkgs: {}",
+                                    ws.compile_result.downloaded_packages.join(", ")
+                                ));
+                            }
+                            grouped_row(true).child(
+                                row_header_between("TeX engine (Automatic)", desc).child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .h(px(26.0))
+                                        .px(px(10.0))
+                                        .rounded(radius_pill())
+                                        .bg(color_alpha(0x4b8df826))
+                                        .flex()
+                                        .items_center()
+                                        .text_size(px(11.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(color(0x6ea8fe))
+                                        .child(ws.active_file_engine.label()),
+                                ),
+                            )
+                        } else {
                             grouped_row(true).child(
                                 row_header_between(
                                     "TeX engine",
@@ -3758,8 +3925,8 @@ fn render_project_tab(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                                         proj_eng_cells,
                                     )
                                 }),
-                            ),
-                        )
+                            )
+                        })
                         .child(
                             grouped_row(true)
                                 .child(

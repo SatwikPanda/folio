@@ -19,9 +19,27 @@ use crate::models::{PageSize, PreviewLayout};
 use crate::ui::theme::{BG_PREVIEW_SURROUND, N50, N200, N300, N600, N950};
 
 pub const RENDER_SUPERSAMPLE: u32 = 2;
+/// Number of extra pages kept rendered before the first visible page and after the last visible page.
+pub const PAGE_CULL_MARGIN: usize = 2;
 #[allow(dead_code)]
 pub const PREWARM_ZOOM_PERCENTS: [u32; 4] = [75, 100, 150, 200];
 const MAX_CACHED_ZOOM_SNAPSHOTS: usize = 8;
+
+/// Computes the inclusive 0-based page window to keep rendered around `first_visible..=last_visible`,
+/// retaining [`PAGE_CULL_MARGIN`] pages before and after.
+pub fn compute_cull_window(
+    first_visible: usize,
+    last_visible: usize,
+    total_pages: usize,
+) -> std::ops::RangeInclusive<usize> {
+    if total_pages == 0 {
+        return 0..=0;
+    }
+    let last_valid = total_pages - 1;
+    let first = first_visible.min(last_valid);
+    let last = last_visible.max(first).min(last_valid);
+    first.saturating_sub(PAGE_CULL_MARGIN)..=(last + PAGE_CULL_MARGIN).min(last_valid)
+}
 
 static NEXT_SNAPSHOT_ID: AtomicU64 = AtomicU64::new(1);
 
@@ -293,13 +311,40 @@ impl RenderedPageAsset {
 pub struct RenderedDocumentSnapshot {
     pub id: u64,
     pub key: PreviewZoomKey,
-    pub pages: Vec<Arc<RenderedPageAsset>>,
+    /// Sparse page assets aligned with `0..total_pages`; pages outside the active cull window are `None`.
+    pub pages: Vec<Option<Arc<RenderedPageAsset>>>,
+    /// Logical `(width, height)` for every page `0..total_pages` so scroll height and spacers stay exact.
+    pub page_sizes: Vec<(f32, f32)>,
 }
 
 impl RenderedDocumentSnapshot {
+    pub fn page(&self, idx: usize) -> Option<&Arc<RenderedPageAsset>> {
+        self.pages.get(idx).and_then(|opt| opt.as_ref())
+    }
+
+    pub fn loaded_count(&self) -> usize {
+        self.pages.iter().filter(|p| p.is_some()).count()
+    }
+
+    pub fn covers_window(&self, window: std::ops::RangeInclusive<usize>) -> bool {
+        if self.pages.is_empty() {
+            return true;
+        }
+        let max_idx = self.pages.len() - 1;
+        let start = (*window.start()).min(max_idx);
+        let end = (*window.end()).min(max_idx);
+        if start > end {
+            return true;
+        }
+        (start..=end).all(|i| self.pages[i].is_some())
+    }
+
     #[allow(dead_code)]
     pub fn has_missing_pyramids(&self) -> bool {
-        self.pages.iter().any(|p| p.blur_pyramid.is_none())
+        self.pages
+            .iter()
+            .flatten()
+            .any(|p| p.blur_pyramid.is_none())
     }
 }
 
@@ -387,10 +432,11 @@ impl PreviewRenderCache {
         }
 
         for removed in removed_snaps {
-            for p in &removed.pages {
+            for p in removed.pages.iter().flatten() {
                 let still_used = self.entries.iter().any(|snap| {
                     snap.pages
                         .iter()
+                        .flatten()
                         .any(|kept| Arc::ptr_eq(&kept.sharp_image, &p.sharp_image))
                 });
                 let already_queued = self
@@ -412,7 +458,7 @@ impl PreviewRenderCache {
 
     pub fn clear(&mut self) {
         for snap in self.entries.drain(..) {
-            for p in &snap.pages {
+            for p in snap.pages.iter().flatten() {
                 let already_queued = self
                     .pending_drop
                     .iter()
@@ -738,6 +784,16 @@ fn hash_doc_block(
             arrows.hash(hasher);
             raw.hash(hasher);
         }
+        DocBlock::Diagram {
+            kind,
+            title,
+            labels,
+        } => {
+            0xD1A6u16.hash(hasher);
+            kind.hash(hasher);
+            title.hash(hasher);
+            labels.hash(hasher);
+        }
     }
 }
 
@@ -807,6 +863,7 @@ pub fn render_document_snapshot(
 /// Incrementally renders a document snapshot, reusing unchanged pages (`Arc<RenderedPageAsset>`)
 /// from `reuse_from` via deterministic per-page content hashing, and optionally skipping eager
 /// full-page `GaussianPyramid` construction (`build_pyramids = false`) for instant live updates.
+#[allow(dead_code)]
 pub fn render_document_snapshot_incremental(
     project_dir: &Path,
     compile: &CompileResult,
@@ -815,6 +872,32 @@ pub fn render_document_snapshot_incremental(
     blur_config: &ProgressiveBlurConfig,
     reuse_from: Option<&RenderedDocumentSnapshot>,
     build_pyramids: bool,
+) -> RenderedDocumentSnapshot {
+    render_document_snapshot_windowed(
+        project_dir,
+        compile,
+        pages,
+        key,
+        blur_config,
+        reuse_from,
+        build_pyramids,
+        None,
+    )
+}
+
+/// Renders only pages inside `page_window` (or all pages when `None`), storing `None` for culled
+/// pages outside the window while preserving exact `(logical_w, logical_h)` in `page_sizes` so
+/// scroll height and virtual spacers remain exact even for 200+ page documents.
+#[allow(clippy::too_many_arguments)]
+pub fn render_document_snapshot_windowed(
+    project_dir: &Path,
+    compile: &CompileResult,
+    pages: &[Vec<DocBlock>],
+    key: PreviewZoomKey,
+    blur_config: &ProgressiveBlurConfig,
+    reuse_from: Option<&RenderedDocumentSnapshot>,
+    build_pyramids: bool,
+    page_window: Option<std::ops::RangeInclusive<usize>>,
 ) -> RenderedDocumentSnapshot {
     let (raw_pt_w, raw_pt_h) = key.page_size.dimensions_pt();
     let (pt_w, pt_h) = if key.rotation_deg % 180 == 0 {
@@ -835,6 +918,31 @@ pub fn render_document_snapshot_incremental(
 
     let total_pages = pages.len().max(1);
     let show_page_footer = key.preview_layout == PreviewLayout::Segmented && total_pages > 1;
+    let canon_footer_h = if show_page_footer { 24.0 } else { 0.0 };
+    let default_page_size = (paper_w, (canon_min_h + canon_footer_h) * zoom_ratio);
+
+    let mut page_sizes: Vec<(f32, f32)> = vec![default_page_size; pages.len()];
+    if let Some(prev) = reuse_from
+        && prev.key.page_size == key.page_size
+        && prev.key.rotation_deg == key.rotation_deg
+        && prev.key.preview_layout == key.preview_layout
+        && prev.page_sizes.len() == pages.len()
+    {
+        for (i, &(pw, ph)) in prev.page_sizes.iter().enumerate() {
+            if pw > 1.0 && ph > 1.0 {
+                let ratio = paper_w / pw;
+                page_sizes[i] = (paper_w, ph * ratio);
+            }
+        }
+    }
+
+    let in_window = |idx: usize| -> bool {
+        match &page_window {
+            Some(r) => r.contains(&idx),
+            None => true,
+        }
+    };
+
     let query_lower = key.search_query.trim().to_ascii_lowercase();
     let mut search_state = SearchRasterState {
         query_lower: query_lower.clone(),
@@ -854,12 +962,14 @@ pub fn render_document_snapshot_incremental(
         .map(|prev| {
             prev.pages
                 .iter()
+                .flatten()
                 .map(|p| (p.content_hash, p.clone()))
                 .collect()
         })
         .unwrap_or_default();
 
     enum PagePlan {
+        Culled,
         Ready(Arc<RenderedPageAsset>),
         NeedsPyramid(Arc<RenderedPageAsset>),
         NeedsRender {
@@ -994,9 +1104,13 @@ pub fn render_document_snapshot_incremental(
         })
     };
 
-    let rendered_pages = if query_lower.is_empty() {
+    let rendered_pages: Vec<Option<Arc<RenderedPageAsset>>> = if query_lower.is_empty() {
         let mut plans = Vec::with_capacity(pages.len());
         for (p_idx, page_blocks) in pages.iter().enumerate() {
+            if !in_window(p_idx) {
+                plans.push(PagePlan::Culled);
+                continue;
+            }
             let page_num = p_idx + 1;
             let footer_label = if show_page_footer {
                 Some(format!("Page {page_num} of {total_pages}"))
@@ -1031,20 +1145,21 @@ pub fn render_document_snapshot_incremental(
 
         let dirty_count = plans
             .iter()
-            .filter(|p| !matches!(p, PagePlan::Ready(_)))
+            .filter(|p| !matches!(p, PagePlan::Ready(_) | PagePlan::Culled))
             .count();
         if dirty_count >= 2 {
             plans
                 .into_par_iter()
                 .map(|plan| match plan {
-                    PagePlan::Ready(existing) => existing,
+                    PagePlan::Culled => None,
+                    PagePlan::Ready(existing) => Some(existing),
                     PagePlan::NeedsPyramid(existing) => {
                         let pyr = Arc::new(build_page_gaussian_pyramid_from_base(
                             &existing.base_bitmap,
                             BG_PREVIEW_SURROUND,
                             blur_config,
                         ));
-                        Arc::new(RenderedPageAsset {
+                        Some(Arc::new(RenderedPageAsset {
                             content_hash: existing.content_hash,
                             search_seen_delta: existing.search_seen_delta,
                             logical_w: existing.logical_w,
@@ -1053,7 +1168,7 @@ pub fn render_document_snapshot_incremental(
                             base_bitmap: existing.base_bitmap.clone(),
                             blur_pyramid: Some(pyr),
                             text_lines: existing.text_lines.clone(),
-                        })
+                        }))
                     }
                     PagePlan::NeedsRender {
                         page_blocks,
@@ -1063,14 +1178,14 @@ pub fn render_document_snapshot_incremental(
                     } => {
                         let mut local_measurer = FontMeasurer::new();
                         let mut local_image_cache = HashMap::new();
-                        render_single_page(
+                        Some(render_single_page(
                             &pages[page_blocks],
                             content_hash,
                             footer_label.as_deref(),
                             search_seen_before,
                             &mut local_measurer,
                             &mut local_image_cache,
-                        )
+                        ))
                     }
                 })
                 .collect()
@@ -1080,14 +1195,15 @@ pub fn render_document_snapshot_incremental(
             plans
                 .into_iter()
                 .map(|plan| match plan {
-                    PagePlan::Ready(existing) => existing,
+                    PagePlan::Culled => None,
+                    PagePlan::Ready(existing) => Some(existing),
                     PagePlan::NeedsPyramid(existing) => {
                         let pyr = Arc::new(build_page_gaussian_pyramid_from_base(
                             &existing.base_bitmap,
                             BG_PREVIEW_SURROUND,
                             blur_config,
                         ));
-                        Arc::new(RenderedPageAsset {
+                        Some(Arc::new(RenderedPageAsset {
                             content_hash: existing.content_hash,
                             search_seen_delta: existing.search_seen_delta,
                             logical_w: existing.logical_w,
@@ -1096,7 +1212,7 @@ pub fn render_document_snapshot_incremental(
                             base_bitmap: existing.base_bitmap.clone(),
                             blur_pyramid: Some(pyr),
                             text_lines: existing.text_lines.clone(),
-                        })
+                        }))
                     }
                     PagePlan::NeedsRender {
                         page_blocks,
@@ -1105,14 +1221,14 @@ pub fn render_document_snapshot_incremental(
                         search_seen_before,
                     } => {
                         let fm = measurer.get_or_insert_with(FontMeasurer::new);
-                        render_single_page(
+                        Some(render_single_page(
                             &pages[page_blocks],
                             content_hash,
                             footer_label.as_deref(),
                             search_seen_before,
                             fm,
                             &mut image_cache,
-                        )
+                        ))
                     }
                 })
                 .collect()
@@ -1122,6 +1238,14 @@ pub fn render_document_snapshot_incremental(
         let mut image_cache: HashMap<String, Arc<RgbaImage>> = HashMap::new();
         let mut out = Vec::with_capacity(pages.len());
         for (p_idx, page_blocks) in pages.iter().enumerate() {
+            if !in_window(p_idx) {
+                search_state.seen += crate::components::pdf_preview::count_pdf_search_matches_in_blocks(
+                    page_blocks,
+                    &query_lower,
+                );
+                out.push(None);
+                continue;
+            }
             let page_num = p_idx + 1;
             let footer_label = if show_page_footer {
                 Some(format!("Page {page_num} of {total_pages}"))
@@ -1144,14 +1268,14 @@ pub fn render_document_snapshot_incremental(
             if let Some(existing) = reuse_map.get(&content_hash) {
                 search_state.seen += existing.search_seen_delta;
                 if !build_pyramids || existing.blur_pyramid.is_some() {
-                    out.push(existing.clone());
+                    out.push(Some(existing.clone()));
                 } else {
                     let pyr = Arc::new(build_page_gaussian_pyramid_from_base(
                         &existing.base_bitmap,
                         BG_PREVIEW_SURROUND,
                         blur_config,
                     ));
-                    out.push(Arc::new(RenderedPageAsset {
+                    out.push(Some(Arc::new(RenderedPageAsset {
                         content_hash: existing.content_hash,
                         search_seen_delta: existing.search_seen_delta,
                         logical_w: existing.logical_w,
@@ -1160,7 +1284,7 @@ pub fn render_document_snapshot_incremental(
                         base_bitmap: existing.base_bitmap.clone(),
                         blur_pyramid: Some(pyr),
                         text_lines: existing.text_lines.clone(),
-                    }));
+                    })));
                 }
                 continue;
             }
@@ -1175,19 +1299,26 @@ pub fn render_document_snapshot_incremental(
                 &mut image_cache,
             );
             search_state.seen += page.search_seen_delta;
-            out.push(page);
+            out.push(Some(page));
         }
         out
     };
+
+    for (i, page_opt) in rendered_pages.iter().enumerate() {
+        if let Some(p) = page_opt {
+            page_sizes[i] = (p.logical_w, p.logical_h);
+        }
+    }
 
     RenderedDocumentSnapshot {
         id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
         key,
         pages: rendered_pages,
+        page_sizes,
     }
 }
 
-/// Builds full-page `GaussianPyramid`s for any pages in `snapshot` that currently have
+/// Builds full-page `GaussianPyramid`s for any loaded pages in `snapshot` that currently have
 /// `blur_pyramid == None`, preserving every existing `sharp_image` `Arc` without GPU re-upload.
 #[allow(dead_code)]
 pub fn upgrade_snapshot_pyramids(
@@ -1197,16 +1328,17 @@ pub fn upgrade_snapshot_pyramids(
     let pages = snapshot
         .pages
         .par_iter()
-        .map(|page| {
+        .map(|page_opt| {
+            let page = page_opt.as_ref()?;
             if page.blur_pyramid.is_some() {
-                page.clone()
+                Some(page.clone())
             } else {
                 let pyr = Arc::new(build_page_gaussian_pyramid_from_base(
                     &page.base_bitmap,
                     BG_PREVIEW_SURROUND,
                     blur_config,
                 ));
-                Arc::new(RenderedPageAsset {
+                Some(Arc::new(RenderedPageAsset {
                     content_hash: page.content_hash,
                     search_seen_delta: page.search_seen_delta,
                     logical_w: page.logical_w,
@@ -1215,7 +1347,7 @@ pub fn upgrade_snapshot_pyramids(
                     base_bitmap: page.base_bitmap.clone(),
                     blur_pyramid: Some(pyr),
                     text_lines: page.text_lines.clone(),
-                })
+                }))
             }
         })
         .collect();
@@ -1224,6 +1356,7 @@ pub fn upgrade_snapshot_pyramids(
         id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
         key: snapshot.key.clone(),
         pages,
+        page_sizes: snapshot.page_sizes.clone(),
     }
 }
 
@@ -2744,6 +2877,139 @@ fn layout_doc_block(
             }
             cy + 4.0 * scale
         }
+        DocBlock::Diagram {
+            kind,
+            title,
+            labels,
+        } => {
+            let pad_x = 12.0 * scale;
+            let pad_y = 9.0 * scale;
+            let header_fs = (7.2 * scale).clamp(5.8, 12.0);
+            let title_fs = (8.8 * scale).clamp(6.8, 15.0);
+            let label_fs = (7.8 * scale).clamp(6.2, 13.0);
+
+            let mut content_h = pad_y + header_fs * 1.4;
+            if title.is_some() {
+                content_h += title_fs * 1.45;
+            }
+            content_h += labels.len() as f32 * label_fs * 1.4;
+            if labels.is_empty() && title.is_none() {
+                content_h += label_fs * 1.3;
+            }
+            content_h += pad_y;
+
+            let box_y = y + 3.0 * scale;
+            // Subtle framed scientific figure card
+            cmds.push(PageDrawCmd::FillRect {
+                x,
+                y: box_y,
+                w: avail_w,
+                h: content_h,
+                rgb: 0xf6f7f9,
+            });
+            cmds.push(PageDrawCmd::StrokeRect {
+                x,
+                y: box_y,
+                w: avail_w,
+                h: content_h,
+                rgb: 0xd0d5dd,
+                thickness: 0.75 * scale,
+            });
+
+            let mut cy = box_y + pad_y;
+            let inner_w = (avail_w - pad_x * 2.0).max(20.0);
+            cy = emit_wrapped_lines(
+                &[StyledSpanRun {
+                    text: kind.to_uppercase(),
+                    font_family: RasterFontFamily::Serif,
+                    font_size: header_fs,
+                    bold: true,
+                    italic: false,
+                    rgb: 0x475467,
+                    bg_rgb: None,
+                    underline: false,
+                    strike: false,
+                }],
+                x + pad_x,
+                cy,
+                inner_w,
+                header_fs,
+                1.35,
+                TextAlign::Left,
+                ctx.measurer,
+                cmds,
+            );
+            if let Some(t) = title {
+                cy = emit_wrapped_lines(
+                    &[StyledSpanRun {
+                        text: t.clone(),
+                        font_family: RasterFontFamily::Serif,
+                        font_size: title_fs,
+                        bold: true,
+                        italic: false,
+                        rgb: N950,
+                        bg_rgb: None,
+                        underline: false,
+                        strike: false,
+                    }],
+                    x + pad_x,
+                    cy,
+                    inner_w,
+                    title_fs,
+                    1.35,
+                    TextAlign::Left,
+                    ctx.measurer,
+                    cmds,
+                );
+            }
+            for lbl in labels {
+                cy = emit_wrapped_lines(
+                    &[StyledSpanRun {
+                        text: lbl.clone(),
+                        font_family: RasterFontFamily::Mono,
+                        font_size: label_fs,
+                        bold: false,
+                        italic: false,
+                        rgb: N600,
+                        bg_rgb: None,
+                        underline: false,
+                        strike: false,
+                    }],
+                    x + pad_x,
+                    cy,
+                    inner_w,
+                    label_fs,
+                    1.35,
+                    TextAlign::Left,
+                    ctx.measurer,
+                    cmds,
+                );
+            }
+            if labels.is_empty() && title.is_none() {
+                let _ = emit_wrapped_lines(
+                    &[StyledSpanRun {
+                        text: "Vector figure rendered with external TeX engine".to_string(),
+                        font_family: RasterFontFamily::Serif,
+                        font_size: label_fs,
+                        bold: false,
+                        italic: true,
+                        rgb: N600,
+                        bg_rgb: None,
+                        underline: false,
+                        strike: false,
+                    }],
+                    x + pad_x,
+                    cy,
+                    inner_w,
+                    label_fs,
+                    1.3,
+                    TextAlign::Left,
+                    ctx.measurer,
+                    cmds,
+                );
+            }
+            box_y + content_h + 4.0 * scale
+        }
     }
 }
 
@@ -3864,7 +4130,7 @@ Hello world from \textbf{Prism} local preview!
         let pages = vec![compile.doc.blocks.clone()];
         let snap = render_document_snapshot(Path::new("."), &compile, &pages, key, &cfg);
         assert_eq!(snap.pages.len(), 1);
-        let p0 = &snap.pages[0];
+        let p0 = snap.page(0).unwrap();
         assert_eq!(p0.logical_w, 512.0);
         assert!(p0.logical_h > 600.0);
         assert_eq!(p0.blur_pyramid.as_ref().unwrap().content_w, 512);
@@ -3956,11 +4222,12 @@ Hello world from \textbf{Prism} local preview!
         let pyramids: Vec<&GaussianPyramid> = snap
             .pages
             .iter()
+            .flatten()
             .map(|p| p.blur_pyramid.as_deref().unwrap())
             .collect();
         let placements = [PagePlacement {
             page_index: 0,
-            bounds: [16.0, 20.0, snap.pages[0].logical_w, snap.pages[0].logical_h],
+            bounds: [16.0, 20.0, snap.page(0).unwrap().logical_w, snap.page(0).unwrap().logical_h],
         }];
         let (ow, oh, strip) = composite_progressive_blur_strip(
             [0.0, 200.0, 432.0, cfg.height_px],
@@ -4059,7 +4326,7 @@ Hello world from \textbf{Prism} local preview!
             key,
             &cfg,
         );
-        let top_left = snap.pages[0].sharp_image.as_bytes(0).unwrap();
+        let top_left = snap.page(0).unwrap().sharp_image.as_bytes(0).unwrap();
         assert_eq!(&top_left[0..4], &[255, 255, 255, 255]);
     }
 
@@ -4115,7 +4382,7 @@ Hello world from \textbf{Prism} local preview!
             None,
             true,
         ));
-        assert!(snap1.pages.iter().all(|p| p.blur_pyramid.is_some()));
+        assert!(snap1.pages.iter().flatten().all(|p| p.blur_pyramid.is_some()));
 
         let comp2 = make_doc("beta");
         let pages2 = crate::components::pdf_preview::paginate_blocks(
@@ -4139,18 +4406,18 @@ Hello world from \textbf{Prism} local preview!
         ));
 
         // Page 1 changed -> re-rendered with blur_pyramid deferred (None)
-        assert!(!Arc::ptr_eq(&snap1.pages[0], &snap2.pages[0]));
-        assert!(snap2.pages[0].blur_pyramid.is_none());
+        assert!(!Arc::ptr_eq(snap1.page(0).unwrap(), snap2.page(0).unwrap()));
+        assert!(snap2.page(0).unwrap().blur_pyramid.is_none());
         // Last page unchanged -> exact Arc reused (0ms, pyramid preserved)
         let last = snap1.pages.len() - 1;
-        assert!(Arc::ptr_eq(&snap1.pages[last], &snap2.pages[last]));
+        assert!(Arc::ptr_eq(snap1.page(last).unwrap(), snap2.page(last).unwrap()));
 
         // Idle upgrade builds missing pyramids while preserving sharp_image Arc (no GPU re-upload)
         let snap2_upgraded = Arc::new(upgrade_snapshot_pyramids(&snap2, &cfg));
-        assert!(snap2_upgraded.pages[0].blur_pyramid.is_some());
+        assert!(snap2_upgraded.page(0).unwrap().blur_pyramid.is_some());
         assert!(Arc::ptr_eq(
-            &snap2.pages[0].sharp_image,
-            &snap2_upgraded.pages[0].sharp_image
+            &snap2.page(0).unwrap().sharp_image,
+            &snap2_upgraded.page(0).unwrap().sharp_image
         ));
 
         // Cache eviction must NOT enqueue sharp_images still referenced by remaining snapshots
@@ -4170,7 +4437,7 @@ Hello world from \textbf{Prism} local preview!
             Some(&snap2_upgraded),
             true,
         ));
-        let shared_last_img = snap2_upgraded.pages[last].sharp_image.clone();
+        let shared_last_img = snap2_upgraded.page(last).unwrap().sharp_image.clone();
         cache.insert(snap3);
         assert!(
             cache
@@ -4216,7 +4483,7 @@ Second line of text here.
             key,
             &cfg,
         );
-        let page = &snap.pages[0];
+        let page = snap.page(0).unwrap();
         assert!(page.text_lines.len() >= 2);
         let body_idx = page
             .text_lines
@@ -4313,14 +4580,17 @@ Second line of text here.
             key,
             &cfg,
         );
-        let has_three_spaces = snap.pages[0]
+        let has_three_spaces = snap
+            .page(0)
+            .unwrap()
             .text_lines
             .iter()
             .any(|l| l.text.contains("Hello   world."));
         assert!(
             has_three_spaces,
             "expected explicit spaces to render as three spaces, got: {:?}",
-            snap.pages[0]
+            snap.page(0)
+                .unwrap()
                 .text_lines
                 .iter()
                 .map(|l| l.text.as_str())
@@ -4358,7 +4628,7 @@ Second line of text here.
             key,
             &cfg,
         );
-        let page = &snap.pages[0];
+        let page = snap.page(0).unwrap();
         let line_idx = page
             .text_lines
             .iter()
@@ -4431,7 +4701,7 @@ Tech generalist and computer science student with hands-on experience across fro
                 None,
                 false,
             );
-            let p = &snap.pages[0];
+            let p = snap.page(0).unwrap();
             let texts: Vec<String> = p.text_lines.iter().map(|l| l.text.clone()).collect();
             let aspect = p.logical_h / p.logical_w;
             let norm: Vec<(f32, f32, f32)> = p
@@ -4461,5 +4731,99 @@ Tech generalist and computer science student with hands-on experience across fro
                 baseline_norm = Some(norm);
             }
         }
+    }
+
+    #[test]
+    fn compute_cull_window_retains_two_pages_before_and_after() {
+        assert_eq!(compute_cull_window(0, 0, 200), 0..=2);
+        assert_eq!(compute_cull_window(100, 100, 200), 98..=102);
+        assert_eq!(compute_cull_window(199, 199, 200), 197..=199);
+        assert_eq!(compute_cull_window(0, 1, 2), 0..=1);
+    }
+
+    #[test]
+    fn windowed_render_on_200_page_example_culls_and_evicts_correctly() {
+        let example_path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("examples")
+            .join("maths-book-200p.tex");
+        let tex = std::fs::read_to_string(&example_path)
+            .expect("examples/maths-book-200p.tex should exist");
+        let compile = compile_project(
+            Path::new("."),
+            "maths-book-200p.tex",
+            &tex,
+            &["maths-book-200p.tex".to_string()],
+            TexEngine::PdfLaTeX,
+            false,
+        );
+        let pages = crate::components::pdf_preview::paginate_blocks(
+            &compile.doc.blocks,
+            &compile.doc.style,
+            PageSize::Letter,
+            0,
+        );
+        println!("maths-book-200p.tex paginated to {} pages", pages.len());
+        // Clean DocBlock::Diagram cards replace raw TikZ/PGFPlots lines, paginating to ~177 pages.
+        assert!(
+            pages.len() >= 150,
+            "expected >= 150 pages from examples/maths-book-200p.tex, got {}",
+            pages.len()
+        );
+
+        let cfg = ProgressiveBlurConfig::default();
+        let key = PreviewZoomKey {
+            compile_revision: 1,
+            page_size: PageSize::Letter,
+            rotation_deg: 0,
+            preview_layout: PreviewLayout::Segmented,
+            paper_w_bucket: 512,
+            search_query: String::new(),
+            search_match_idx: 0,
+            highlighted_heading: None,
+            blur_config_hash: cfg.config_hash(),
+        };
+
+        let win_start = compute_cull_window(0, 0, pages.len());
+        let snap1 = Arc::new(render_document_snapshot_windowed(
+            Path::new("."),
+            &compile,
+            &pages,
+            key.clone(),
+            &cfg,
+            None,
+            false,
+            Some(win_start),
+        ));
+        assert_eq!(snap1.page_sizes.len(), pages.len());
+        assert_eq!(snap1.loaded_count(), 3);
+        assert!(snap1.page(0).is_some());
+        assert!(snap1.page(2).is_some());
+        assert!(snap1.page(3).is_none());
+
+        let mut cache = PreviewRenderCache::new();
+        cache.insert(snap1.clone());
+
+        let mid = 100usize.min(pages.len() - 1);
+        let win_mid = compute_cull_window(mid, mid, pages.len());
+        let snap2 = Arc::new(render_document_snapshot_windowed(
+            Path::new("."),
+            &compile,
+            &pages,
+            key,
+            &cfg,
+            Some(&snap1),
+            false,
+            Some(win_mid.clone()),
+        ));
+        assert_eq!(snap2.loaded_count(), win_mid.end() - win_mid.start() + 1);
+        assert!(snap2.page(0).is_none());
+        assert!(snap2.page(mid).is_some());
+
+        cache.insert(snap2);
+        assert_eq!(
+            cache.pending_drop.len(),
+            3,
+            "evicted pages 0..=2 should be queued for GPU drop"
+        );
     }
 }

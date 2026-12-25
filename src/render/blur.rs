@@ -203,7 +203,7 @@ impl PreviewBlurCache {
         placements: &[PagePlacement],
         snapshot_id: u64,
         pyramids: &[Option<&GaussianPyramid>],
-        bases: &[&PageBaseBitmap],
+        bases: &[Option<&PageBaseBitmap>],
         bg_rgb: u32,
         config: &ProgressiveBlurConfig,
         window: &mut Window,
@@ -916,7 +916,7 @@ pub fn blit_preview_band_from_bases(
     band_h: usize,
     ds: f32,
     placements: &[PagePlacement],
-    bases: &[&PageBaseBitmap],
+    bases: &[Option<&PageBaseBitmap>],
     bg_rgb: u32,
 ) -> Vec<u8> {
     let bg_b = (bg_rgb & 0xff) as u8;
@@ -935,7 +935,7 @@ pub fn blit_preview_band_from_bases(
         let screen_y = band_top_screen + ((sy as f32) + 0.5) * ds;
 
         for pl in placements {
-            let Some(&base) = bases.get(pl.page_index) else {
+            let Some(Some(base)) = bases.get(pl.page_index) else {
                 continue;
             };
             if base.width == 0
@@ -997,7 +997,7 @@ pub fn blit_preview_band_from_bases(
 pub fn composite_progressive_blur_strip_from_bases(
     blur_bounds: [f32; 4],
     placements: &[PagePlacement],
-    bases: &[&PageBaseBitmap],
+    bases: &[Option<&PageBaseBitmap>],
     bg_rgb: u32,
     config: &ProgressiveBlurConfig,
 ) -> (usize, usize, Vec<u8>) {
@@ -1025,7 +1025,7 @@ pub fn composite_progressive_blur_strip_from_bases(
         let screen_y = by + ((rel_oy as f32) + 0.5) * ds;
 
         for pl in placements {
-            let Some(&base) = bases.get(pl.page_index) else {
+            let Some(Some(base)) = bases.get(pl.page_index) else {
                 continue;
             };
             if base.width == 0 || base.height == 0 || base.bgra.len() < base.width * base.height * 4 {
@@ -1841,7 +1841,7 @@ mod tests {
         let (bw, bh, live_strip) = composite_progressive_blur_strip_from_bases(
             blur_bounds,
             &placements,
-            &[&base],
+            &[Some(&base)],
             0xf5f5f7,
             &cfg,
         );
@@ -1875,7 +1875,7 @@ mod tests {
             page_index: 0,
             bounds: [10.0, 0.0, 80.0, 120.0],
         }];
-        let band = blit_preview_band_from_bases(0.0, 0.0, 100, 128, 1.0, &placements, &[&base], 0xf5f5f7);
+        let band = blit_preview_band_from_bases(0.0, 0.0, 100, 128, 1.0, &placements, &[Some(&base)], 0xf5f5f7);
         assert_eq!(band.len(), 100 * 128 * 4);
         // Inside page (x=20, y=20) should be page color 240
         let inside = (20 * 100 + 20) * 4;

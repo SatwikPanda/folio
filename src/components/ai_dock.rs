@@ -137,6 +137,8 @@ pub struct AiComposerState {
     pub copied_key: Option<String>,
     pub voice_state: VoiceInputState,
     pub voice_active_here: bool,
+    pub pkg_download_progress: Option<crate::app::PackageDownloadProgress>,
+    pub pkg_download_hovered: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -459,6 +461,7 @@ pub struct AiDockActions {
     pub on_open_ai_debug: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_voice: Rc<dyn Fn(&mut Window, &mut App)>,
     pub on_toggle_voice_pause: Rc<dyn Fn(&mut Window, &mut App)>,
+    pub on_hover_pkg_download: Rc<dyn Fn(bool, &mut Window, &mut App)>,
 }
 
 fn popover_anim_key(pop: AiDockPopover) -> usize {
@@ -468,6 +471,256 @@ fn popover_anim_key(pop: AiDockPopover) -> usize {
         AiDockPopover::ReasoningPicker => 2,
         AiDockPopover::ModelPicker => 3,
     }
+}
+
+/// Compact circular progress ring + `downloaded/total` counter for the chatbox upper context tray.
+fn render_circular_pkg_progress(
+    id_prefix: &'static str,
+    prog: &crate::app::PackageDownloadProgress,
+    on_hover: Rc<dyn Fn(bool, &mut Window, &mut App)>,
+) -> gpui::Stateful<Div> {
+    let active = prog.active;
+    let fill_frac = if active {
+        prog.fraction().clamp(0.08, 1.0)
+    } else {
+        1.0
+    };
+    let accent = if active {
+        0x4b8df8
+    } else if prog.failed > 0 && prog.succeeded == 0 {
+        0xf87171
+    } else {
+        0x4ade80
+    };
+
+    div()
+        .id((id_prefix, 106u64))
+        .h(px(26.0))
+        .px(px(6.0))
+        .rounded(px(8.0))
+        .cursor_default()
+        .hover(|s| s.bg(color(AI_DOCK_TRAY_HOVER)))
+        .on_hover(move |hovered, w, cx| {
+            on_hover(*hovered, w, cx);
+        })
+        .flex()
+        .flex_row()
+        .items_center()
+        .gap(px(6.0))
+        .flex_shrink_0()
+        .child(
+            canvas(
+                |_, _, _| {},
+                move |bounds, (), window, _| {
+                    let cx_p = bounds.origin.x + bounds.size.width * 0.5;
+                    let cy_p = bounds.origin.y + bounds.size.height * 0.5;
+                    let r = 5.5_f32;
+                    let track_pts: Vec<_> = (0..28)
+                        .map(|i| {
+                            let a = (i as f32 / 28.0) * std::f32::consts::TAU;
+                            point(cx_p + px(a.cos() * r), cy_p + px(a.sin() * r))
+                        })
+                        .collect();
+                    let mut tb = gpui::PathBuilder::stroke(px(1.8));
+                    tb.add_polygon(&track_pts, true);
+                    if let Ok(tp) = tb.build() {
+                        window.paint_path(tp, color_alpha(0xffffff28));
+                    }
+
+                    let is_full = fill_frac >= 0.999;
+                    let start_angle = -std::f32::consts::FRAC_PI_2;
+                    let sweep = fill_frac * std::f32::consts::TAU;
+                    let segs = ((fill_frac * 28.0).ceil() as usize).clamp(4, 28);
+                    let arc_pts: Vec<_> = (0..=segs)
+                        .map(|i| {
+                            let a = start_angle + sweep * (i as f32 / segs as f32);
+                            point(cx_p + px(a.cos() * r), cy_p + px(a.sin() * r))
+                        })
+                        .collect();
+                    let mut ab = gpui::PathBuilder::stroke(px(1.8));
+                    ab.add_polygon(&arc_pts, is_full);
+                    if let Ok(ap) = ab.build() {
+                        window.paint_path(ap, color(accent));
+                    }
+                },
+            )
+            .size(px(15.0))
+            .flex_shrink_0(),
+        )
+        .child(
+            div()
+                .text_size(px(12.0))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(color(TEXT_SECONDARY))
+                .whitespace_nowrap()
+                .child(format!("{}/{}", prog.completed, prog.total)),
+        )
+}
+
+/// Floating hover tooltip above the chatbox right side listing active, completed, and queued packages.
+fn render_pkg_download_tooltip(prog: &crate::app::PackageDownloadProgress) -> Div {
+    let title = if prog.active {
+        "Downloading packages"
+    } else if prog.failed > 0 && prog.succeeded == 0 {
+        "Package downloads failed"
+    } else {
+        "Packages ready"
+    };
+
+    // Build up to 5 compact rows prioritizing: active, latest completed, upcoming queued.
+    let mut rows: Vec<(String, &'static str, u32)> = Vec::new();
+    let max_rows = 5usize;
+    let cur_name = prog.current_package.as_deref();
+    if prog.active
+        && let Some(cur) = cur_name
+    {
+        rows.push((cur.to_string(), "downloading", 0x6ea8fe));
+    }
+    for (name, ok) in prog.completed_status.iter().rev() {
+        if rows.len() >= max_rows {
+            break;
+        }
+        if *ok {
+            rows.push((name.clone(), "check", 0x4ade80));
+        } else {
+            rows.push((name.clone(), "close", 0xf87171));
+        }
+    }
+    let done_count = prog.completed_status.len();
+    let queued: Vec<&String> = prog
+        .packages
+        .iter()
+        .filter(|p| {
+            cur_name != Some(p.as_str())
+                && !prog.completed_status.iter().any(|(d, _)| d == *p)
+        })
+        .collect();
+    let mut shown_queued = 0usize;
+    for q in &queued {
+        if rows.len() >= max_rows {
+            break;
+        }
+        rows.push(((*q).clone(), "queued", TEXT_TERTIARY));
+        shown_queued += 1;
+    }
+    let hidden_count = prog
+        .total
+        .saturating_sub(done_count + usize::from(prog.active && cur_name.is_some()) + shown_queued);
+
+    div()
+        .w(px(248.0))
+        .rounded(px(12.0))
+        .bg(color(AI_POPOVER_BG))
+        .border_1()
+        .border_color(color(AI_COMPOSER_BORDER))
+        .shadow(popover_shadow())
+        .px(px(12.0))
+        .py(px(10.0))
+        .flex()
+        .flex_col()
+        .gap(px(6.0))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .text_size(px(12.0))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(color(TEXT_PRIMARY))
+                        .child(title),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(color(TEXT_SECONDARY))
+                        .child(format!("{}/{}", prog.completed, prog.total)),
+                ),
+        )
+        .children(rows.into_iter().map(|(name, kind, col)| {
+            let status_txt = match kind {
+                "downloading" => "downloading…",
+                "check" => "done",
+                "close" => "failed",
+                _ => "queued",
+            };
+            div()
+                .w_full()
+                .flex()
+                .flex_row()
+                .items_center()
+                .justify_between()
+                .gap(px(8.0))
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(6.0))
+                        .min_w_0()
+                        .overflow_hidden()
+                        .when(kind == "downloading", |r| {
+                            r.child(icon("download", 11.5, color(col)))
+                        })
+                        .when(kind == "check", |r| {
+                            r.child(icon("check", 11.5, color(col)))
+                        })
+                        .when(kind == "close", |r| {
+                            r.child(icon("close", 10.0, color(col)))
+                        })
+                        .when(kind == "queued", |r| {
+                            r.child(
+                                div()
+                                    .size(px(5.0))
+                                    .mx(px(3.0))
+                                    .rounded(radius_pill())
+                                    .bg(color_alpha(0xffffff38)),
+                            )
+                        })
+                        .child(
+                            div()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .whitespace_nowrap()
+                                .text_size(px(11.5))
+                                .text_color(if kind == "queued" {
+                                    color(TEXT_TERTIARY)
+                                } else {
+                                    color(TEXT_PRIMARY)
+                                })
+                                .child(name),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .text_size(px(10.5))
+                        .text_color(color(col))
+                        .child(status_txt),
+                )
+        }))
+        .when(hidden_count > 0, |col| {
+            col.child(
+                div()
+                    .text_size(px(10.5))
+                    .text_color(color(TEXT_TERTIARY))
+                    .child(format!("+{hidden_count} more")),
+            )
+        })
+        .child(
+            div()
+                .pt(px(4.0))
+                .border_t_1()
+                .border_color(color(AI_COMPOSER_BORDER))
+                .text_size(px(10.5))
+                .text_color(color(TEXT_TERTIARY))
+                .child("Sandboxed in app cache"),
+        )
 }
 
 /// Floating bottom AI composer rendered over the LaTeX code editor.
@@ -499,6 +752,20 @@ pub fn render_floating_ai_dock(
                 10.0,
                 render_composer_popover("dock", pop, state, &actions),
             ))
+        })
+        // Right-aligned hover tooltip above the chatbox context tray during package downloads.
+        .when(state.pkg_download_hovered && state.popover.is_none(), |col| {
+            col.when_some(state.pkg_download_progress.as_ref(), |col, prog| {
+                col.child(
+                    div()
+                        .w_full()
+                        .pr(px(14.0))
+                        .flex()
+                        .flex_row()
+                        .justify_end()
+                        .child(render_pkg_download_tooltip(prog)),
+                )
+            })
         })
         // Main elevated composer card
         .child(render_composer_card(
@@ -788,6 +1055,7 @@ fn render_composer_card(
     let on_debug = actions.on_open_ai_debug.clone();
     let on_toggle_voice = actions.on_toggle_voice.clone();
     let on_toggle_voice_pause = actions.on_toggle_voice_pause.clone();
+    let on_hover_pkg_download = actions.on_hover_pkg_download.clone();
     let on_settings = actions.on_open_ai_settings.clone();
     let on_drop_sidebar = actions.on_drop_sidebar_file.clone();
     let on_drop_external = actions.on_drop_external_files.clone();
@@ -1013,41 +1281,56 @@ fn render_composer_card(
                             )
                         }),
                 )
-                // Right optional telemetry pill (hidden when diagnostics setting is off)
-                .when(state.show_diagnostics, |tray| {
-                    tray.when_some(state.telemetry_pill.as_ref(), |tray, pill| {
-                        let on_dbg = on_debug.clone();
-                        let pill_col = if state.has_error {
-                            ACCENT_ERROR
-                        } else if state.slow_warning {
-                            ACCENT_WARNING
-                        } else {
-                            TEXT_TERTIARY
-                        };
-                        tray.child(
-                            div()
-                                .id((id_prefix, 104u64))
-                                .h(px(24.0))
-                                .px(px(7.0))
-                                .rounded(px(7.0))
-                                .flex()
-                                .items_center()
-                                .flex_shrink_0()
-                                .cursor_pointer()
-                                .hover(|s| s.bg(color(AI_DOCK_TRAY_HOVER)))
-                                .active(|s| s.opacity(0.8))
-                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
-                                    cx.stop_propagation();
-                                    on_dbg(w, cx);
-                                })
-                                .text_size(px(11.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(color(pill_col))
-                                .whitespace_nowrap()
-                                .child(pill.clone()),
-                        )
-                    })
-                }),
+                // Right side: package download circular progress ring + optional telemetry pill
+                .child(
+                    div()
+                        .flex()
+                        .flex_row()
+                        .items_center()
+                        .gap(px(4.0))
+                        .flex_shrink_0()
+                        .when_some(state.pkg_download_progress.as_ref(), |right, prog| {
+                            right.child(render_circular_pkg_progress(
+                                id_prefix,
+                                prog,
+                                on_hover_pkg_download.clone(),
+                            ))
+                        })
+                        .when(state.show_diagnostics, |right| {
+                            right.when_some(state.telemetry_pill.as_ref(), |right, pill| {
+                                let on_dbg = on_debug.clone();
+                                let pill_col = if state.has_error {
+                                    ACCENT_ERROR
+                                } else if state.slow_warning {
+                                    ACCENT_WARNING
+                                } else {
+                                    TEXT_TERTIARY
+                                };
+                                right.child(
+                                    div()
+                                        .id((id_prefix, 104u64))
+                                        .h(px(24.0))
+                                        .px(px(7.0))
+                                        .rounded(px(7.0))
+                                        .flex()
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .hover(|s| s.bg(color(AI_DOCK_TRAY_HOVER)))
+                                        .active(|s| s.opacity(0.8))
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cx.stop_propagation();
+                                            on_dbg(w, cx);
+                                        })
+                                        .text_size(px(11.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(color(pill_col))
+                                        .whitespace_nowrap()
+                                        .child(pill.clone()),
+                                )
+                            })
+                        }),
+                ),
         )
         // Child 2 (painted in front): Main elevated composer card
         .child(
