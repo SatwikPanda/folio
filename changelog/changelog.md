@@ -1,5 +1,11 @@
 # Folio Changelog
 
+## v0.1.1
+
+### Fixed
+- **Windows Window Control Buttons**: Fixed Minimize, Maximize/Restore, and Close buttons not responding after `v0.1.0` due to root focus tracking intercepting non-client mouse-down events and underlying drag areas winning hit-testing.
+- **Window Titlebar Dragging & Double-Click Maximize**: Fixed titlebar drag regions and double-click maximize/restore across Onboarding, Dashboard, and Workspace headers.
+
 ## v0.1.0
 
 ### Added

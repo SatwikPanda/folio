@@ -1230,7 +1230,8 @@ fn render_left_sidebar(
                             div()
                                 .flex_1()
                                 .h_full()
-                                .window_control_area(WindowControlArea::Drag),
+                                .window_control_area(WindowControlArea::Drag)
+                                .occlude(),
                         )
                         .child(
                             div()
@@ -2417,7 +2418,8 @@ fn render_editor_tab_bar(ws: &WorkspaceState, cx: &mut Context<PrismApp>) -> Div
                     div()
                         .flex_1()
                         .h_full()
-                        .window_control_area(WindowControlArea::Drag),
+                        .window_control_area(WindowControlArea::Drag)
+                        .occlude(),
                 ),
         )
         // Right: Tools / Close × pill button

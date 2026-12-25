@@ -370,7 +370,8 @@ fn render_top_bar(step: OnboardingStep, cx: &mut Context<PrismApp>) -> Div {
             div()
                 .flex_1()
                 .h_full()
-                .window_control_area(WindowControlArea::Drag),
+                .window_control_area(WindowControlArea::Drag)
+                .occlude(),
         )
         // Subtle Skip button on steps 0-2 (matches 30px window control height & centerline)
         .when(step != OnboardingStep::Ready, |d| {

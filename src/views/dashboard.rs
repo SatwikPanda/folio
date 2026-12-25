@@ -319,7 +319,8 @@ pub fn render_dashboard(app: &PrismApp, cx: &mut Context<PrismApp>) -> Div {
                             div()
                                 .flex_1()
                                 .h_full()
-                                .window_control_area(WindowControlArea::Drag),
+                                .window_control_area(WindowControlArea::Drag)
+                                .occlude(),
                         )
                         // Right toolbar controls: Settings + Search + List/Grid + Import + + New
                         .child(

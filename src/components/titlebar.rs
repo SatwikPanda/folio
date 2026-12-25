@@ -50,6 +50,7 @@ pub fn render_floating_window_controls(
         .items_center()
         .justify_center()
         .window_control_area(WindowControlArea::Min)
+        .occlude()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(active_bg))
         .child(icon("window_minimize", 11.0, icon_color));
@@ -66,6 +67,7 @@ pub fn render_floating_window_controls(
         .items_center()
         .justify_center()
         .window_control_area(WindowControlArea::Max)
+        .occlude()
         .hover(move |s| s.bg(hover_bg))
         .active(move |s| s.bg(active_bg))
         .child(icon(
@@ -90,6 +92,7 @@ pub fn render_floating_window_controls(
         .items_center()
         .justify_center()
         .window_control_area(WindowControlArea::Close)
+        .occlude()
         .hover(move |s| s.bg(close_hover_bg))
         .active(move |s| s.bg(close_active_bg))
         .child(icon("window_close", 11.0, close_icon_color));
@@ -106,6 +109,7 @@ pub fn render_floating_window_controls(
         .flex_row()
         .items_center()
         .gap(px(2.0))
+        .occlude()
         .child(min_btn)
         .child(max_btn)
         .child(close_btn)

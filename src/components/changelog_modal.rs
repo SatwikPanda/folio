@@ -440,12 +440,20 @@ mod tests {
         let sections = parse_changelog_markdown(&md);
         assert!(!sections.is_empty(), "expected at least one changelog section");
         assert!(
-            sections[0].heading.contains("v0.1.0"),
-            "expected v0.1.0 heading, got: {}",
+            sections[0].heading.contains("v0.1.1"),
+            "expected v0.1.1 heading, got: {}",
             sections[0].heading
         );
         assert!(
-            sections[0].groups.iter().flat_map(|g| &g.items).count() >= 4,
+            sections[0].groups.iter().flat_map(|g| &g.items).count() >= 1,
+            "expected v0.1.1 changelog items to be parsed"
+        );
+        let v010 = sections
+            .iter()
+            .find(|s| s.heading.contains("v0.1.0"))
+            .expect("expected v0.1.0 section to remain in changelog");
+        assert!(
+            v010.groups.iter().flat_map(|g| &g.items).count() >= 4,
             "expected v0.1.0 changelog items to be parsed"
         );
     }

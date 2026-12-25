@@ -1078,7 +1078,8 @@ fn render_preview_toolbar(
                 .flex_1()
                 .min_w(px(8.0))
                 .h_full()
-                .window_control_area(WindowControlArea::Drag),
+                .window_control_area(WindowControlArea::Drag)
+                .occlude(),
         )
         .child(
             div()

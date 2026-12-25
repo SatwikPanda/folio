@@ -248,7 +248,8 @@ pub fn render_tools_panel(
                     div()
                         .flex_1()
                         .h_full()
-                        .window_control_area(WindowControlArea::Drag),
+                        .window_control_area(WindowControlArea::Drag)
+                        .occlude(),
                 ),
         )
         .child(
